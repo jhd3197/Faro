@@ -314,30 +314,178 @@ pub fn is_expired(tokens: &TokenSet) -> bool {
     tokens.expires_at == 0 || tokens.expires_at <= now_secs() + 60
 }
 
-// ---- Token storage (OS keychain) ----
+// ---- Token storage (OS keychain, private file where there is none) ----
 
-/// Persist a provider's tokens for a profile in the OS keychain.
-pub fn store_tokens(service: &str, profile_id: &str, tokens: &TokenSet) -> Result<()> {
-    let entry = keyring::Entry::new(service, profile_id).context("open keychain entry")?;
-    let json = serde_json::to_string(tokens).context("serialize tokens")?;
-    entry.set_password(&json).context("write tokens to keychain")?;
-    Ok(())
+/// Windows Credential Manager caps one secret at 2560 bytes of UTF-16 (1280
+/// units), and a Microsoft token pair alone runs past that. Longer values are
+/// split over numbered entries, with the count kept in the main one.
+const CHUNK_UNITS: usize = 1200;
+const CHUNK_MARK: &str = "faro-chunks:";
+
+static FALLBACK_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Where tokens go on a machine whose keychain stores nothing (a Linux box
+/// with no Secret Service): `<dir>/oauth-tokens/`, readable by the user only.
+/// Set once at startup; without it a failed keychain write is an error.
+pub fn set_fallback_dir(dir: std::path::PathBuf) {
+    let _ = FALLBACK_DIR.set(dir);
 }
 
-/// Load a profile's tokens, or `None` if it was never authorized.
-pub fn load_tokens(service: &str, profile_id: &str) -> Result<Option<TokenSet>> {
-    let entry = keyring::Entry::new(service, profile_id).context("open keychain entry")?;
-    match entry.get_password() {
-        Ok(json) => Ok(Some(serde_json::from_str(&json).context("parse stored tokens")?)),
+/// Split `s` into pieces of at most `max` UTF-16 units, on char boundaries.
+fn split_units(s: &str, max: usize) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut units) = (0, 0);
+    for (i, c) in s.char_indices() {
+        if units + c.len_utf16() > max {
+            parts.push(&s[start..i]);
+            start = i;
+            units = 0;
+        }
+        units += c.len_utf16();
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn chunk_account(account: &str, i: usize) -> String {
+    format!("{account}#{i}")
+}
+
+fn entry(service: &str, account: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new(service, account).context("open keychain entry")
+}
+
+fn keychain_raw(service: &str, account: &str) -> Result<Option<String>> {
+    match entry(service, account)?.get_password() {
+        Ok(v) => Ok(Some(v)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => Err(anyhow!("read tokens from keychain: {e}")),
     }
 }
 
+/// How many numbered entries the value under `account` is split over.
+fn chunk_count(service: &str, account: &str) -> usize {
+    match keychain_raw(service, account) {
+        Ok(Some(head)) => head.strip_prefix(CHUNK_MARK).and_then(|n| n.parse().ok()).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn keychain_put(service: &str, account: &str, value: &str) -> Result<()> {
+    let before = chunk_count(service, account);
+    let parts = split_units(value, CHUNK_UNITS);
+    let now = if parts.len() == 1 { 0 } else { parts.len() };
+    if now == 0 {
+        entry(service, account)?.set_password(value)?;
+    } else {
+        for (i, part) in parts.iter().enumerate() {
+            entry(service, &chunk_account(account, i + 1))?.set_password(part)?;
+        }
+        entry(service, account)?.set_password(&format!("{CHUNK_MARK}{now}"))?;
+    }
+    for i in now + 1..=before {
+        if let Ok(e) = entry(service, &chunk_account(account, i)) {
+            let _ = e.delete_credential();
+        }
+    }
+    Ok(())
+}
+
+fn keychain_get(service: &str, account: &str) -> Result<Option<String>> {
+    let Some(head) = keychain_raw(service, account)? else {
+        return Ok(None);
+    };
+    let Some(n) = head.strip_prefix(CHUNK_MARK).and_then(|n| n.parse::<usize>().ok()) else {
+        return Ok(Some(head));
+    };
+    let mut value = String::new();
+    for i in 1..=n {
+        let part = keychain_raw(service, &chunk_account(account, i))?
+            .ok_or_else(|| anyhow!("stored tokens are incomplete; re-authorize this connection"))?;
+        value.push_str(&part);
+    }
+    Ok(Some(value))
+}
+
+fn keychain_delete(service: &str, account: &str) {
+    for i in 1..=chunk_count(service, account) {
+        if let Ok(e) = entry(service, &chunk_account(account, i)) {
+            let _ = e.delete_credential();
+        }
+    }
+    if let Ok(e) = entry(service, account) {
+        let _ = e.delete_credential();
+    }
+}
+
+fn fallback_file(dir: &std::path::Path, service: &str, profile_id: &str) -> std::path::PathBuf {
+    let safe = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+            .collect()
+    };
+    dir.join("oauth-tokens").join(format!("{}--{}.json", safe(service), safe(profile_id)))
+}
+
+fn write_fallback(path: &std::path::Path, json: &str) -> Result<()> {
+    let dir = path.parent().context("token file has no folder")?;
+    std::fs::create_dir_all(dir).context("create the token folder")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    crate::fsutil::write_atomic(path, json.as_bytes()).context("write the token file")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Persist a provider's tokens for a profile: in the OS keychain, or in a
+/// private file when this machine's keychain stores nothing at all.
+pub fn store_tokens(service: &str, profile_id: &str, tokens: &TokenSet) -> Result<()> {
+    let json = serde_json::to_string(tokens).context("serialize tokens")?;
+    let file = FALLBACK_DIR.get().map(|d| fallback_file(d, service, profile_id));
+    match keychain_put(service, profile_id, &json) {
+        Ok(()) => {
+            if let Some(f) = file {
+                let _ = std::fs::remove_file(f);
+            }
+            Ok(())
+        }
+        Err(e) => match file {
+            Some(f) if !crate::credentials::keychain_works() => {
+                tracing::warn!("no working keychain ({e:#}); keeping tokens in {}", f.display());
+                write_fallback(&f, &json)
+            }
+            _ => Err(e.context("write tokens to keychain")),
+        },
+    }
+}
+
+/// Load a profile's tokens, or `None` if it was never authorized.
+pub fn load_tokens(service: &str, profile_id: &str) -> Result<Option<TokenSet>> {
+    let parse = |json: &str| serde_json::from_str(json).context("parse stored tokens");
+    let kept = keychain_get(service, profile_id);
+    if let Ok(Some(json)) = &kept {
+        return Ok(Some(parse(json)?));
+    }
+    if let Some(dir) = FALLBACK_DIR.get() {
+        if let Ok(json) = std::fs::read_to_string(fallback_file(dir, service, profile_id)) {
+            return Ok(Some(parse(&json)?));
+        }
+    }
+    kept.map(|_| None)
+}
+
 /// Remove a profile's tokens (best-effort — a missing entry is not an error).
 pub fn delete_tokens(service: &str, profile_id: &str) {
-    if let Ok(entry) = keyring::Entry::new(service, profile_id) {
-        let _ = entry.delete_credential();
+    keychain_delete(service, profile_id);
+    if let Some(dir) = FALLBACK_DIR.get() {
+        let _ = std::fs::remove_file(fallback_file(dir, service, profile_id));
     }
 }
 
@@ -401,6 +549,63 @@ mod tests {
             pkce_challenge(verifier),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    #[test]
+    fn split_units_keeps_every_piece_under_the_cap() {
+        assert_eq!(split_units("short", 1200), vec!["short"]);
+        assert_eq!(split_units("", 4), vec![""]);
+        assert_eq!(split_units("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        // A surrogate pair is two units and never straddles a piece.
+        let parts = split_units("ab😀cd", 3);
+        assert_eq!(parts, vec!["ab", "😀c", "d"]);
+        assert!(parts.iter().all(|p| p.encode_utf16().count() <= 3));
+    }
+
+    #[test]
+    fn fallback_file_roundtrip_and_safe_name() {
+        let dir = std::env::temp_dir().join(format!("faro-oauth-test-{}", uuid::Uuid::new_v4()));
+        let path = fallback_file(&dir, "com.faro.one/drive", "../evil id");
+        assert_eq!(path.parent().unwrap(), dir.join("oauth-tokens"));
+        assert_eq!(path.file_name().unwrap().to_str().unwrap(), "com.faro.one_drive--.._evil_id.json");
+        write_fallback(&path, r#"{"access_token":"a","expires_at":1}"#).unwrap();
+        let back: TokenSet = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back.access_token, "a");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Microsoft-sized token pair survives the real OS keychain, shrinks
+    /// back to one entry, and leaves nothing behind. `#[ignore]`d: touches
+    /// the credential store. `cargo test -p faro -- --ignored long_tokens`.
+    #[test]
+    #[ignore = "touches the OS keychain"]
+    fn long_tokens_roundtrip_through_the_keychain() {
+        let service = "com.faro.oauth-test";
+        let pid = format!("oauth-test-{}", uuid::Uuid::new_v4());
+        let long = TokenSet {
+            access_token: "a".repeat(2600),
+            refresh_token: Some("r".repeat(1400)),
+            expires_at: 42,
+        };
+        store_tokens(service, &pid, &long).unwrap();
+        assert_eq!(chunk_count(service, &pid), 4);
+        assert_eq!(load_tokens(service, &pid).unwrap().as_ref(), Some(&long));
+
+        let short = TokenSet { access_token: "a".into(), refresh_token: None, expires_at: 7 };
+        store_tokens(service, &pid, &short).unwrap();
+        assert_eq!(chunk_count(service, &pid), 0);
+        assert!(keychain_raw(service, &chunk_account(&pid, 1)).unwrap().is_none());
+        assert_eq!(load_tokens(service, &pid).unwrap().as_ref(), Some(&short));
+
+        store_tokens(service, &pid, &long).unwrap();
+        delete_tokens(service, &pid);
+        assert!(load_tokens(service, &pid).unwrap().is_none());
+        assert!(keychain_raw(service, &chunk_account(&pid, 4)).unwrap().is_none());
     }
 
     #[test]

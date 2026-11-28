@@ -218,10 +218,13 @@ pub fn run() {
 
             // Local crash log: <app data>/logs/faro.log (+ two older sessions).
             match app.path().app_data_dir() {
-                Ok(dir) => match applog::open(&dir) {
-                    Ok(path) => tracing::info!("logging to {}", path.display()),
-                    Err(e) => tracing::warn!("couldn't open the log file: {e}"),
-                },
+                Ok(dir) => {
+                    match applog::open(&dir) {
+                        Ok(path) => tracing::info!("logging to {}", path.display()),
+                        Err(e) => tracing::warn!("couldn't open the log file: {e}"),
+                    }
+                    oauth::set_fallback_dir(dir);
+                }
                 Err(e) => tracing::warn!("no app data dir for the log file: {e}"),
             }
 
