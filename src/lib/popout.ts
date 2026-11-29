@@ -15,6 +15,9 @@ export interface TerminalWindowOpts {
   /** Key for the inline-suggestion history (the profile id) — passed along so
    *  the popped-out shell keeps suggesting from the same server's history. */
   historyKey?: string;
+  /** A local shell profile id for a window that opens its own terminal on
+   *  this computer (an AI agent: `agent:<agent>:<session>`). */
+  shell?: string;
 }
 
 /** localStorage key used to pass the serialized scrollback to the new window
@@ -47,6 +50,7 @@ export async function openTerminalWindow(
   });
   if (opts.terminalId) qs.set("terminal", opts.terminalId);
   if (opts.historyKey) qs.set("histkey", opts.historyKey);
+  if (opts.shell) qs.set("shell", opts.shell);
 
   const win = new WebviewWindow(`terminal-${crypto.randomUUID().slice(0, 8)}`, {
     url: `index.html?${qs.toString()}`,

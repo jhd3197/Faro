@@ -345,6 +345,9 @@ fn spawn_local_pty(
     }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
+    for (key, value) in &shell.env {
+        cmd.env(key, value);
+    }
 
     let mut child = pair
         .slave
@@ -491,6 +494,7 @@ mod tests {
                 name: "sh".into(),
                 program: "/bin/sh".into(),
                 args: vec![],
+                env: vec![],
             }
         };
         let out = Arc::new(Mutex::new(String::new()));

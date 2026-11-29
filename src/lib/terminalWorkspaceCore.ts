@@ -79,7 +79,8 @@ function cleanNode(node: SavedNode): SavedNode {
 export function serializeWorkspace(tabs: TabLike[]): SavedWorkspace {
   return {
     v: 1,
-    tabs: tabs.map((t) => {
+    // An agent tab belongs to one live connection; it is not restored.
+    tabs: tabs.filter((t) => !t.shell?.startsWith("agent:")).map((t) => {
       const saved: SavedTab = {
         title: t.title,
         root: cleanNode(t.root),

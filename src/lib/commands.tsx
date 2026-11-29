@@ -59,6 +59,7 @@ import { useSkills } from "@/stores/skillsStore";
 import { useSnippets } from "@/stores/snippetsStore";
 import { useTerminals, dockTabsOf } from "@/stores/terminalsStore";
 import { openLocalTerminal } from "@/lib/localTerminal";
+import { localAgents, openAgentOnServer } from "@/lib/localAgents";
 import { imageMime, looksEditable } from "@/lib/editorLang";
 import { useViewer } from "@/stores/viewerStore";
 import {
@@ -281,6 +282,27 @@ export function useCommands(): Command[] {
       keywords: "terminal shell local powershell bash zsh cmd wsl this computer",
       bindable: true,
       run: () => void openLocalTerminal(),
+    },
+    {
+      id: "open-ai-agent",
+      title: "Start AI Agent on This Server",
+      group: "View",
+      icon: <Radio size={14} />,
+      keywords: "ai agent claude code codex gemini assistant chat server local bridge mcp",
+      bindable: true,
+      enabled: !!activeSessionId,
+      run: () => {
+        if (!activeSessionId) return;
+        void localAgents(true).then((agents) => {
+          const agent = agents.find((a) => a.installed);
+          if (agent) void openAgentOnServer(agent.id, activeSessionId);
+          else
+            toast.info(
+              "No AI agent found on this computer",
+              "Install Claude Code, Codex CLI, Gemini CLI or Kimi Code, then try again."
+            );
+        });
+      },
     },
     {
       id: "open-terminal-here",

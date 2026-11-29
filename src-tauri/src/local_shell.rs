@@ -15,6 +15,10 @@ pub struct LocalShell {
     pub name: String,
     pub program: String,
     pub args: Vec<String>,
+    /// Extra environment for the program. Never sent to the UI: an agent's
+    /// bridge token travels here.
+    #[serde(skip)]
+    pub env: Vec<(String, String)>,
 }
 
 impl LocalShell {
@@ -24,6 +28,7 @@ impl LocalShell {
             name: name.to_string(),
             program: program.into(),
             args: args.iter().map(|a| a.to_string()).collect(),
+            env: Vec::new(),
         }
     }
 }
@@ -149,6 +154,7 @@ fn wsl_profile(distro: &str) -> LocalShell {
         name: format!("{distro} (WSL)"),
         program: "wsl.exe".into(),
         args: vec!["-d".into(), distro.into()],
+        env: Vec::new(),
     }
 }
 

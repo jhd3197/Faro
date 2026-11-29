@@ -935,6 +935,24 @@ pub async fn open_terminal(
     state: State<'_, AppState>,
 ) -> Result<String, String> {
     if session_id == LOCAL_SESSION {
+        // An agent tab: a local program wired to the bridge for one connection.
+        if let Some((agent, target)) = shell.as_deref().and_then(crate::local_agents::parse_shell_id) {
+            let sess = state
+                .sessions
+                .get(target)
+                .await
+                .ok_or_else(|| "That connection is no longer open".to_string())?;
+            let bridge = state.bridge.status().await;
+            let data_dir = app_data_dir(&app).map_err(err)?;
+            let launch = crate::local_agents::prepare(agent, sess.profile(), target, &bridge, &data_dir)
+                .map_err(err)?;
+            let cwd = Some(launch.cwd.to_string_lossy().into_owned());
+            return state
+                .ptys
+                .open_local(&launch.shell, cwd, cols, rows, app)
+                .await
+                .map_err(err);
+        }
         let profile = crate::local_shell::resolve(shell.as_deref().unwrap_or(""));
         return state
             .ptys
@@ -1038,6 +1056,46 @@ pub async fn write_base64_file(path: String, data: String) -> Result<(), String>
     tokio::fs::write(&path, bytes)
         .await
         .map_err(|e| format!("Couldn't write {path}: {e}"))
+}
+
+/// An open connection, for a window that has no connection list of its own
+/// (a terminal window's "new tab" menu). No secrets.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenSession {
+    session_id: String,
+    profile_id: String,
+    name: String,
+    protocol: serde_json::Value,
+}
+
+#[tauri::command]
+pub async fn list_open_sessions(state: State<'_, AppState>) -> Result<Vec<OpenSession>, String> {
+    let mut out: Vec<OpenSession> = state
+        .sessions
+        .open_sessions()
+        .await
+        .into_iter()
+        .map(|(session_id, s)| {
+            let p = s.profile();
+            OpenSession {
+                session_id,
+                profile_id: p.id.clone(),
+                name: p.name.clone(),
+                protocol: serde_json::to_value(&p.protocol).unwrap_or_default(),
+            }
+        })
+        .collect();
+    out.sort_by_key(|a| a.name.to_lowercase());
+    Ok(out)
+}
+
+/// AI agents on this machine that can be opened against a connection.
+#[tauri::command]
+pub async fn list_local_agents() -> Result<Vec<crate::local_agents::LocalAgent>, String> {
+    tokio::task::spawn_blocking(crate::local_agents::list)
+        .await
+        .map_err(err)
 }
 
 /// Shells installed on this machine, the default first (Plan 36 Phase 1).

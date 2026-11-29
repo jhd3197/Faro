@@ -396,6 +396,15 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
     case "write_base64_file":
     case "write_text_file":
       return null;
+    case "list_open_sessions":
+      return [];
+    case "list_local_agents":
+      return [
+        { id: "claude", name: "Claude Code", installed: true, path: "claude.exe", installUrl: "https://docs.claude.com/en/docs/claude-code/setup" },
+        { id: "codex", name: "Codex CLI", installed: true, path: "codex.exe", installUrl: "https://developers.openai.com/codex/cli" },
+        { id: "gemini", name: "Gemini CLI", installed: false, installUrl: "https://github.com/google-gemini/gemini-cli" },
+        { id: "kimi", name: "Kimi Code", installed: false, installUrl: "https://moonshotai.github.io/kimi-code/" },
+      ];
     case "list_local_shells":
       return [
         { id: "pwsh", name: "PowerShell", program: "pwsh.exe", args: ["-NoLogo"] },
@@ -740,10 +749,15 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
     case "bridge_start":
     case "bridge_stop":
     case "bridge_set_enabled":
-    case "bridge_set_session_access":
     case "bridge_set_policy":
     case "bridge_register_mcp":
       return data.bridgeStatus;
+    case "bridge_set_session_access": {
+      const st = data.bridgeStatus;
+      const rest = st.enabledSessions.filter((s) => s !== a.sessionId);
+      st.enabledSessions = a.enabled ? [...rest, a.sessionId] : rest;
+      return { ...st };
+    }
     case "bridge_set_profile_access": {
       const st = data.bridgeStatus;
       const acc = a.access as import("@/lib/types").ProfileAccess;

@@ -2248,6 +2248,16 @@ impl SessionManager {
             .cloned()
     }
 
+    /// Every open session, by id.
+    pub async fn open_sessions(&self) -> Vec<(String, Arc<Session>)> {
+        self.sessions
+            .lock()
+            .await
+            .iter()
+            .map(|(id, s)| (id.clone(), s.clone()))
+            .collect()
+    }
+
     /// Ids of every open session of the saved connection `profile_id`.
     pub async fn ids_for_profile(&self, profile_id: &str) -> Vec<String> {
         self.sessions

@@ -108,6 +108,7 @@ const SECTION_SETTING_KEYS: Partial<Record<SettingsSectionId, (keyof PersistedSe
     "terminalScrollback",
     "terminalCopyOnSelect",
     "terminalSuggestions",
+    "agentOwnWindow",
     "terminalLocalShell",
     "terminalPersist",
     "terminalRestoreWorkspace",
@@ -743,6 +744,13 @@ export function Settings({ onClose }: Props) {
               checked={s.terminalSuggestions}
               onChange={s.setTerminalSuggestions}
             />
+            <CheckRow
+              label="AI agents open in their own window"
+              keywords="claude codex gemini agent popout"
+              help="An agent opened on a connection gets its own window instead of a terminal tab."
+              checked={s.agentOwnWindow}
+              onChange={s.setAgentOwnWindow}
+            />
             <TerminalExtras />
           </>
         );
@@ -1021,6 +1029,15 @@ export function Settings({ onClose }: Props) {
                     setQuery(label);
                   }}
                 />
+              </div>
+            ) : active === "clis" ? (
+              // A list and a detail pane, not a column of rows: it takes the
+              // whole content area instead of the reading-width column.
+              <div className="flex h-full min-h-0 flex-col px-7 pb-5 pt-4">
+                <h2 className="sr-only" data-settings-heading={active}>
+                  {activeSection.label}
+                </h2>
+                <CliHub embedded fill />
               </div>
             ) : (
               <div className="max-w-[48rem] px-7 pb-8 pt-4">

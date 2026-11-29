@@ -110,7 +110,8 @@ function sortRows(rows: Row[]): { main: Row[]; more: Row[] } {
   return { main, more };
 }
 
-export function CliHub({ onClose, embedded }: { onClose?: () => void; embedded?: boolean }) {
+/** `fill`: the embedded hub takes its parent's whole height instead of a fixed one. */
+export function CliHub({ onClose, embedded, fill }: { onClose?: () => void; embedded?: boolean; fill?: boolean }) {
   const statuses = useClis((s) => s.statuses);
   const order = useClis((s) => s.order);
   const loaded = useClis((s) => s.loaded);
@@ -188,7 +189,7 @@ export function CliHub({ onClose, embedded }: { onClose?: () => void; embedded?:
 
   if (embedded) {
     return (
-      <div className="flex h-[30rem] flex-col gap-2" data-testid="cli-hub" data-settings-focus="clis">
+      <div className={cn("flex flex-col gap-2", fill ? "min-h-[22rem] flex-1" : "h-[30rem]")} data-testid="cli-hub" data-settings-focus="clis">
         <div className="flex items-center gap-2 text-xs text-text-muted">
           <span className="flex-1">
             {ready} ready{attention > 0 ? ` · ${attention} need attention` : ""}

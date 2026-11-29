@@ -100,6 +100,8 @@ import type {
   SyncRecoveryEntry,
   SyncStrategy,
   TerminalDataEvent,
+  LocalAgent,
+  OpenSession,
   LocalShell,
   PersistedSession,
   EditorFile,
@@ -448,6 +450,11 @@ export const ipc = {
 
   /** Shells installed on this machine, the default first. */
   listLocalShells: () => invoke<LocalShell[]>("list_local_shells"),
+
+  /** AI agent CLIs on this machine, installed or not. */
+  listLocalAgents: () => invoke<LocalAgent[]>("list_local_agents"),
+  /** Open connections, for a window without the app's connection list. */
+  listOpenSessions: () => invoke<OpenSession[]>("list_open_sessions"),
 
   terminalWrite: (terminalId: string, data: string) =>
     invoke<void>("terminal_write", { terminalId, data }),

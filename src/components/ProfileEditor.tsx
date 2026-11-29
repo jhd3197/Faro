@@ -3751,9 +3751,11 @@ function ProtocolButton({
       {note && (
         <span
           title="This build has no built-in app for this provider: bring your own app's Client ID"
-          className="ml-auto shrink-0 rounded border border-border px-1 text-[9.5px] font-normal text-text-dim"
+          className="ml-auto flex shrink-0 items-center text-text-dim"
         >
-          {note}
+          {/* An icon, not a chip: the rail is too narrow for name + words. */}
+          <KeyRound size={11} aria-hidden />
+          <span className="sr-only">{note}</span>
         </span>
       )}
     </button>

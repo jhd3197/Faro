@@ -295,19 +295,25 @@ export function TitleBar() {
 
       {/* Command palette entry, centred on the window (not the leftover
           space) so it sits still as menus/controls change width. Hidden on
-          narrow windows where it would collide with the menu bar. */}
-      <button
-        onClick={togglePalette}
-        className="absolute left-1/2 hidden h-6 w-[22rem] max-w-[34vw] -translate-x-1/2 items-center gap-2 rounded-md border border-border bg-bg px-2 text-[12px] text-text-dim hover:border-text-dim/50 hover:text-text-muted md:flex"
-        title="Command palette"
-      >
-        <Search size={12} className="shrink-0" />
-        <span className="truncate">Go to server, path or command</span>
-        <span className="flex-1" />
-        <kbd className="shrink-0 rounded border border-border px-1 font-mono text-[10px] text-text-dim">
-          {formatCombo("mod+k")}
-        </kbd>
-      </button>
+          narrow windows where it would collide with the menu bar. Centred by
+          a flex wrapper, not a translate: the press effect on buttons sets
+          `transform`, which would drop the translate and move the button out
+          from under the pointer mid-click. */}
+      <div className="pointer-events-none absolute inset-0 hidden items-center justify-center md:flex">
+        <button
+          onClick={togglePalette}
+          data-palette-entry
+          className="pointer-events-auto flex h-6 w-[22rem] max-w-[34vw] items-center gap-2 rounded-md border border-border bg-bg px-2 text-[12px] text-text-dim hover:border-text-dim/50 hover:text-text-muted"
+          title="Command palette"
+        >
+          <Search size={12} className="shrink-0" />
+          <span className="truncate">Go to server, path or command</span>
+          <span className="flex-1" />
+          <kbd className="shrink-0 rounded border border-border px-1 font-mono text-[10px] text-text-dim">
+            {formatCombo("mod+k")}
+          </kbd>
+        </button>
+      </div>
 
       {/* Light/dark now lives in Settings → Appearance (Mode); the View menu
           item + Ctrl+Shift+T still toggle it for quick access. */}

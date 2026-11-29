@@ -80,6 +80,7 @@ import { Popover } from "./components/ui/Popover";
 import { OverwriteDialogHost } from "./components/OverwriteModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { KeyboardShortcutsDialog } from "./components/KeyboardShortcutsDialog";
+import { AgentLaunchConfirm } from "./components/AgentLaunchConfirm";
 import { AgentBridgeHost } from "./components/AgentBridge";
 import { AgentBridgePage } from "./components/AgentBridgePage";
 import { AgentConsoleDock } from "./components/AgentConsole";
@@ -275,6 +276,7 @@ export default function App() {
       <SnippetsHost />
       <CommandPalette />
       <KeyboardShortcutsDialog />
+      <AgentLaunchConfirm />
       <div className="flex flex-1 overflow-hidden">
         {!zen && <ServerRail />}
         <div ref={columnRef} className="flex min-w-0 flex-1 flex-col">

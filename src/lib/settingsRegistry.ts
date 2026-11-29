@@ -207,6 +207,7 @@ export const SETTINGS_REGISTRY: readonly SettingEntry[] = [
   { key: "terminalScrollback", section: "terminal", label: "Scrollback", keywords: "history lines buffer", kind: "number", unit: " lines" },
   onOff("terminalCopyOnSelect", "terminal", "Copy on select", "clipboard"),
   onOff("terminalSuggestions", "terminal", "Inline suggestions", "autocomplete history ghost"),
+  onOff("agentOwnWindow", "terminal", "AI agents open in their own window", "claude codex gemini agent popout"),
   {
     key: "terminalCursorStyle",
     section: "terminal",

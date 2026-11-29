@@ -49,6 +49,7 @@ pub mod importers;
 pub mod keys;
 pub mod managed_tools;
 mod known_hosts;
+mod local_agents;
 mod local_shell;
 pub mod oauth;
 pub mod password_managers;
@@ -218,10 +219,13 @@ pub fn run() {
 
             // Local crash log: <app data>/logs/faro.log (+ two older sessions).
             match app.path().app_data_dir() {
-                Ok(dir) => match applog::open(&dir) {
-                    Ok(path) => tracing::info!("logging to {}", path.display()),
-                    Err(e) => tracing::warn!("couldn't open the log file: {e}"),
-                },
+                Ok(dir) => {
+                    match applog::open(&dir) {
+                        Ok(path) => tracing::info!("logging to {}", path.display()),
+                        Err(e) => tracing::warn!("couldn't open the log file: {e}"),
+                    }
+                    oauth::set_fallback_dir(dir);
+                }
                 Err(e) => tracing::warn!("no app data dir for the log file: {e}"),
             }
 
@@ -699,6 +703,8 @@ pub fn run() {
             cache::cache_clear,
             commands::open_terminal,
             commands::list_local_shells,
+            commands::list_local_agents,
+            commands::list_open_sessions,
             commands::write_text_file,
             commands::write_base64_file,
             commands::terminal_paste_image,

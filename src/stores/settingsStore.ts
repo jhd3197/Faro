@@ -203,6 +203,8 @@ interface SettingsState {
   /** Inline ghost-text history suggestions while typing a command (fish/VS
    *  Code style, → to accept). On by default. */
   terminalSuggestions: boolean;
+  /** Open an AI agent in its own window instead of a terminal tab. */
+  agentOwnWindow: boolean;
   terminalCursorStyle: "block" | "bar" | "underline";
   terminalCursorBlink: boolean;
   /** Line height as a multiple of the font size (1 = tight). */
@@ -288,6 +290,7 @@ interface SettingsState {
   setTerminalScrollback: (n: number) => void;
   setTerminalCopyOnSelect: (v: boolean) => void;
   setTerminalSuggestions: (v: boolean) => void;
+  setAgentOwnWindow: (v: boolean) => void;
   setDefaultPort: (n: number) => void;
   /** Resolves once the passwords have moved; rejects (value unchanged) if the keychain refuses. */
   setStorePasswordsInKeychain: (v: boolean) => Promise<void>;
@@ -352,6 +355,7 @@ type Persisted = Omit<
   | "setTerminalScrollback"
   | "setTerminalCopyOnSelect"
   | "setTerminalSuggestions"
+  | "setAgentOwnWindow"
   | "setDefaultPort"
   | "setStorePasswordsInKeychain"
   | "setNotifications"
@@ -400,6 +404,7 @@ const DEFAULTS: Persisted = {
   terminalScrollback: 5000,
   terminalCopyOnSelect: true,
   terminalSuggestions: true,
+  agentOwnWindow: false,
   terminalCursorStyle: "block",
   terminalCursorBlink: true,
   terminalLineHeight: 1,
@@ -677,6 +682,7 @@ export const useSettings = create<SettingsState>((set, get) => ({
     mutate(set, get, "terminalCopyOnSelect", v),
   setTerminalSuggestions: (v) =>
     mutate(set, get, "terminalSuggestions", v),
+  setAgentOwnWindow: (v) => mutate(set, get, "agentOwnWindow", v),
   setDefaultPort: (n) => mutate(set, get, "defaultPort", n),
   setStorePasswordsInKeychain: async (v) => {
     await ipc.setProfilePasswordKeychain(v);

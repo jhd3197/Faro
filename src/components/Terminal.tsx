@@ -25,6 +25,7 @@ import {
   History,
   RotateCw,
   Check,
+  Bot,
 } from "lucide-react";
 import {
   clearTerminal,
@@ -33,6 +34,7 @@ import {
 } from "@/lib/terminalActions";
 import { LOCAL_SESSION, type LocalShell, type SessionId } from "@/lib/types";
 import { localShells, openLocalTerminal } from "@/lib/localTerminal";
+import { localAgents, openAgentOnServer } from "@/lib/localAgents";
 import {
   detachedSessions,
   persistEnabled,
@@ -146,6 +148,18 @@ export function TerminalDock({
         separatorAfter: true,
       });
     }
+    // Agents on this computer, opened against the focused connection (any
+    // backend: they work through the Agent Bridge, not a shell).
+    const target = useConnections.getState().activeSessionId;
+    const agents = target ? (await localAgents(true)).filter((a) => a.installed) : [];
+    agents.forEach((agent, i) => {
+      items.push({
+        label: `${agent.name} on this server`,
+        icon: <Bot size={12} />,
+        onClick: () => void openAgentOnServer(agent.id, target!),
+        separatorAfter: i === agents.length - 1,
+      });
+    });
     if (shells.length === 0) {
       items.push({
         label: "No local shell found",
@@ -451,8 +465,21 @@ export function TerminalDock({
   };
 
   // Open a first shell when the dock is shown for a session that has none.
+  const shownRef = useRef<{ session: typeof sessionId; count: number } | null>(null);
   useEffect(() => {
-    if (!visible) return;
+    if (!visible) {
+      shownRef.current = null;
+      return;
+    }
+    const before = shownRef.current;
+    shownRef.current = { session: sessionId, count: sessionTabs.length };
+    // The last tab was just closed (its ×, the menu, the shortcut, or moved
+    // to a window): hide the panel instead of opening a fresh shell in its
+    // place, which looked like the close did nothing.
+    if (before && before.session === sessionId && before.count > 0 && sessionTabs.length === 0) {
+      useLayout.getState().setTerminalOpen(false);
+      return;
+    }
     let cancelled = false;
     // The saved workspace first: this server's, and the local shells'. Then a
     // fresh shell where there is still nothing: on a server shown for the
