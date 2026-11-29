@@ -319,6 +319,32 @@ test("terminal tabs in the app", { timeout: 300_000, skip: !CHROME && "no Chrome
       await shot("transfer-elapsed");
     });
 
+    await t.test("closing the last tab hides the panel; reopening starts a fresh shell", async () => {
+      await demo(() => window.__demo.useLayout.getState().setTerminalOpen(true));
+      await page.waitForSelector("[data-term-tab-id]");
+      // Down to one tab, whatever the earlier steps left (locked ones too).
+      await demo(() => {
+        const s = window.__demo.useTerminals.getState();
+        const ids = [...document.querySelectorAll("[data-term-tab-id]")].map((e) => e.dataset.termTabId);
+        for (const id of ids.slice(1)) s.closeTab(id, { force: true });
+        const last = s.tabs.find((x) => x.id === ids[0]);
+        if (last?.locked) s.toggleLock(ids[0]);
+        if (last?.pinned) s.togglePin(ids[0]);
+      });
+      await page.waitForFunction(() => document.querySelectorAll("[data-term-tab-id]").length === 1);
+      await page.hover("[data-term-tab-id]");
+      await page.click('[data-term-tab-id] [aria-label^="Close"]');
+      await page.waitForFunction(() => !window.__demo.useLayout.getState().terminalOpen, { timeout: 3_000 });
+      await sleep(600);
+      assert.equal(
+        await demo(() => window.__demo.useLayout.getState().terminalOpen),
+        false,
+        "the panel stays hidden"
+      );
+      await demo(() => window.__demo.useLayout.getState().setTerminalOpen(true));
+      await page.waitForFunction(() => document.querySelectorAll("[data-term-tab-id]").length === 1, { timeout: 5_000 });
+    });
+
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();

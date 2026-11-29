@@ -465,8 +465,21 @@ export function TerminalDock({
   };
 
   // Open a first shell when the dock is shown for a session that has none.
+  const shownRef = useRef<{ session: typeof sessionId; count: number } | null>(null);
   useEffect(() => {
-    if (!visible) return;
+    if (!visible) {
+      shownRef.current = null;
+      return;
+    }
+    const before = shownRef.current;
+    shownRef.current = { session: sessionId, count: sessionTabs.length };
+    // The last tab was just closed (its ×, the menu, the shortcut, or moved
+    // to a window): hide the panel instead of opening a fresh shell in its
+    // place, which looked like the close did nothing.
+    if (before && before.session === sessionId && before.count > 0 && sessionTabs.length === 0) {
+      useLayout.getState().setTerminalOpen(false);
+      return;
+    }
     let cancelled = false;
     // The saved workspace first: this server's, and the local shells'. Then a
     // fresh shell where there is still nothing: on a server shown for the
