@@ -299,7 +299,7 @@ export function useCommands(): Command[] {
           else
             toast.info(
               "No AI agent found on this computer",
-              "Install Claude Code, Codex CLI or Gemini CLI, then try again."
+              "Install Claude Code, Codex CLI, Gemini CLI or Kimi Code, then try again."
             );
         });
       },

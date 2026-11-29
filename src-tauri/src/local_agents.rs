@@ -53,6 +53,12 @@ pub const AGENTS: &[AgentSpec] = &[
         program: "gemini",
         install_url: "https://github.com/google-gemini/gemini-cli",
     },
+    AgentSpec {
+        id: "kimi",
+        name: "Kimi Code",
+        program: "kimi",
+        install_url: "https://moonshotai.github.io/kimi-code/",
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -77,6 +83,9 @@ fn own_dirs(id: &str) -> Vec<PathBuf> {
         dirs.push(home.join(".local").join("bin"));
         if id == "claude" {
             dirs.push(home.join(".claude").join("local"));
+        }
+        if id == "kimi" {
+            dirs.push(home.join(".kimi-code").join("bin"));
         }
     }
     if cfg!(windows) && id == "codex" {
@@ -246,6 +255,16 @@ pub fn prepare(
             write_private(&cwd.join(".gemini").join("settings.json"), &serde_json::to_vec_pretty(&body)?)?;
             write_private(&cwd.join("GEMINI.md"), brief.as_bytes())?;
         }
+        "kimi" => {
+            // Kimi reads `<cwd>/.kimi-code/mcp.json` and takes a bearer token
+            // from a named environment variable, so the token stays off disk.
+            let body = json!({ "mcpServers": { SERVER_NAME: {
+                "url": mcp_url, "bearerTokenEnvVar": TOKEN_ENV,
+            }}});
+            write_private(&cwd.join(".kimi-code").join("mcp.json"), &serde_json::to_vec_pretty(&body)?)?;
+            write_private(&cwd.join("AGENTS.md"), brief.as_bytes())?;
+            env.push((TOKEN_ENV.to_string(), token.to_string()));
+        }
         other => bail!("Unknown agent: {other}"),
     }
 
@@ -374,6 +393,22 @@ mod tests {
             serde_json::from_slice(&std::fs::read(launch.cwd.join(".gemini/settings.json")).unwrap()).unwrap();
         assert_eq!(body["mcpServers"]["faro"]["httpUrl"], "http://127.0.0.1:4321/mcp");
         assert!(launch.cwd.join("GEMINI.md").is_file());
+    }
+
+    #[test]
+    fn kimi_gets_a_project_file_and_the_token_through_the_environment() {
+        let _g = ENV.lock().unwrap();
+        let tmp = Scratch::new();
+        fake(tmp.path(), "kimi");
+        let launch = prepare("kimi", &profile(), "s1", &bridge(&["s1"]), tmp.path()).unwrap();
+        assert!(launch.shell.args.is_empty());
+        let raw = std::fs::read_to_string(launch.cwd.join(".kimi-code/mcp.json")).unwrap();
+        assert!(!raw.contains("secret-token"), "the token is not written to disk");
+        let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(body["mcpServers"]["faro"]["url"], "http://127.0.0.1:4321/mcp");
+        assert_eq!(body["mcpServers"]["faro"]["bearerTokenEnvVar"], "FARO_BRIDGE_TOKEN");
+        assert_eq!(launch.shell.env, [("FARO_BRIDGE_TOKEN".to_string(), "secret-token".to_string())]);
+        assert!(launch.cwd.join("AGENTS.md").is_file());
     }
 
     #[test]
