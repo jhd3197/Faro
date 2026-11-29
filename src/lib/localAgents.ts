@@ -1,4 +1,4 @@
-// AI agents installed on this computer (Claude Code, Codex, Gemini CLI) and
+// AI agents installed on this computer (Claude Code, Codex, Gemini CLI, Kimi Code) and
 // the one place that opens one against a connection. The agent runs in a
 // local terminal (a tab, or its own window) and reaches the server through
 // the Agent Bridge, so nothing is installed on the server.
@@ -114,10 +114,19 @@ export function accessForChoice(
 
 // ---- Opening --------------------------------------------------------------
 
+/** What the launch needs to know about the connection. */
+export type AgentConnection = Pick<ConnectionProfile, "id" | "name" | "protocol">;
+
+/** Where the agent's terminal goes when the caller places it itself (a
+ *  terminal window adding a tab), instead of the app's tab-or-window rule. */
+export type AgentOpener = (title: string, shell: string) => void;
+
 export interface PendingAgentLaunch {
   agent: LocalAgent;
   sessionId: SessionId;
-  profile: ConnectionProfile | null;
+  profile: AgentConnection | null;
+  /** Set when the caller places the terminal itself. */
+  open?: AgentOpener;
   /** The connection's name, for the question. */
   connection: string;
   /** The bridge is off and would be started. */
@@ -137,9 +146,18 @@ function profileOf(sessionId: SessionId): ConnectionProfile | null {
   return c.profiles.find((p) => p.id === profileId) ?? null;
 }
 
-async function openAgentTerminal(agent: LocalAgent, sessionId: SessionId) {
-  const title = `${agent.name} · ${profileOf(sessionId)?.name ?? "this connection"}`;
+async function openAgentTerminal(
+  agent: LocalAgent,
+  sessionId: SessionId,
+  connection: string,
+  open?: AgentOpener
+) {
+  const title = `${agent.name} · ${connection}`;
   const shell = `${AGENT_SHELL_PREFIX}${agent.id}:${sessionId}`;
+  if (open) {
+    open(title, shell);
+    return;
+  }
   if (useSettings.getState().agentOwnWindow) {
     try {
       await openTerminalWindow({ sessionId: LOCAL_SESSION, title, shell });
@@ -154,24 +172,29 @@ async function openAgentTerminal(agent: LocalAgent, sessionId: SessionId) {
 
 /** Open `agentId` for a connection. Asks first when that would start the
  *  Agent Bridge or turn on agent access for the connection. */
-export async function openAgentOnServer(agentId: string, sessionId: SessionId): Promise<void> {
+export async function openAgentOnServer(
+  agentId: string,
+  sessionId: SessionId,
+  target?: { connection: AgentConnection | null; open: AgentOpener }
+): Promise<void> {
   const agent = (await localAgents()).find((a) => a.id === agentId);
   if (!agent?.installed) {
     toast.error("That agent isn't installed on this computer");
     return;
   }
+  const profile = target ? target.connection : profileOf(sessionId);
   await useBridge.getState().refresh();
   const status = useBridge.getState().status;
   if (status.running && status.enabledSessions.includes(sessionId)) {
-    await openAgentTerminal(agent, sessionId);
+    await openAgentTerminal(agent, sessionId, profile?.name ?? "this connection", target?.open);
     return;
   }
-  const profile = profileOf(sessionId);
   useAgentLaunch.setState({
     pending: {
       agent,
       sessionId,
       profile,
+      open: target?.open,
       connection: profile?.name ?? "this connection",
       startsBridge: !status.running,
       current: (profile && status.profileAccess[profile.id]) || null,
@@ -216,5 +239,5 @@ export async function confirmAgentLaunch(choice: AgentAccessChoice = "keep"): Pr
   }
   const status = useBridge.getState().status;
   if (!status.running || !status.enabledSessions.includes(pending.sessionId)) return;
-  await openAgentTerminal(pending.agent, pending.sessionId);
+  await openAgentTerminal(pending.agent, pending.sessionId, pending.connection, pending.open);
 }

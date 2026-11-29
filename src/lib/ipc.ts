@@ -101,6 +101,7 @@ import type {
   SyncStrategy,
   TerminalDataEvent,
   LocalAgent,
+  OpenSession,
   LocalShell,
   PersistedSession,
   EditorFile,
@@ -452,6 +453,8 @@ export const ipc = {
 
   /** AI agent CLIs on this machine, installed or not. */
   listLocalAgents: () => invoke<LocalAgent[]>("list_local_agents"),
+  /** Open connections, for a window without the app's connection list. */
+  listOpenSessions: () => invoke<OpenSession[]>("list_open_sessions"),
 
   terminalWrite: (terminalId: string, data: string) =>
     invoke<void>("terminal_write", { terminalId, data }),

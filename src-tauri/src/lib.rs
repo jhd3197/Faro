@@ -704,6 +704,7 @@ pub fn run() {
             commands::open_terminal,
             commands::list_local_shells,
             commands::list_local_agents,
+            commands::list_open_sessions,
             commands::write_text_file,
             commands::write_base64_file,
             commands::terminal_paste_image,

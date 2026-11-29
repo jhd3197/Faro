@@ -30,6 +30,7 @@ export function AgentLaunchConfirm() {
 
   if (!pending) return null;
   const { agent, connection, startsBridge, current } = pending;
+  const placed = !!pending.open;
 
   const options: { value: AgentAccessChoice; label: string; help: string; risky: boolean }[] = [
     ...(current
@@ -101,15 +102,17 @@ export function AgentLaunchConfirm() {
         })}
       </div>
 
-      <label className="mt-3 flex cursor-pointer items-center gap-2 text-[12px] text-text-muted">
-        <input
-          type="checkbox"
-          data-agent-own-window
-          checked={ownWindow}
-          onChange={(e) => setOwnWindow(e.target.checked)}
-        />
-        Open in its own window
-      </label>
+      {!placed && (
+        <label className="mt-3 flex cursor-pointer items-center gap-2 text-[12px] text-text-muted">
+          <input
+            type="checkbox"
+            data-agent-own-window
+            checked={ownWindow}
+            onChange={(e) => setOwnWindow(e.target.checked)}
+          />
+          Open in its own window
+        </label>
+      )}
       <p className="mt-2 text-[11px] text-text-dim">
         Change this later for any connection in Agent Bridge.
       </p>
