@@ -32,6 +32,7 @@ import {
   ArrowUp,
   ArrowDown,
   Bot,
+  ExternalLink,
   Globe,
   Stethoscope,
   MoreHorizontal,
@@ -67,6 +68,8 @@ import { BRAND_ICONS } from "@/lib/brandIconData";
 import { ServerSites, leaveSiteNavigation } from "./ServerSites";
 import { useSites } from "@/stores/sitesStore";
 import { toastError } from "@/lib/errors";
+import { openAgentOnProfile, useLocalAgents } from "@/lib/localAgents";
+import { openExternal } from "@/lib/openExternal";
 import { canLink, connectLink } from "@/lib/connectLink";
 import { toast } from "@/stores/toastStore";
 import { ipc } from "@/lib/ipc";
@@ -173,6 +176,7 @@ export function ServerRail() {
     connectFailures,
   } = useConnections();
   const setTerminalOpen = useLayout((s) => s.setTerminalOpen);
+  const localAgentList = useLocalAgents();
   const openDialog = useLayout((s) => s.openDialog);
   const openExport = useLayout((s) => s.openExport);
   const openImport = useLayout((s) => s.openImport);
@@ -501,6 +505,33 @@ export function ServerRail() {
         ...(active ? keyOf("toggle-terminal") : {}),
         onClick: () => openShell(p.id),
       });
+    }
+    // AI agents on this computer, opened against this connection. Listed even
+    // when none is installed, so the feature can be found.
+    if (localAgentList.length > 0) {
+      const installed = localAgentList.filter((a) => a.installed);
+      const missing = localAgentList.filter((a) => !a.installed);
+      const agentItems: MenuItem[] = installed.map((a) => ({
+        label: a.name,
+        icon: <Bot size={14} />,
+        onClick: () => void openAgentOnProfile(a.id, p.id),
+      }));
+      if (installed.length === 0) {
+        agentItems.push({ label: "No AI agent found on this computer", icon: <Bot size={14} />, disabled: true, onClick: () => {} });
+      }
+      if (missing.length > 0) {
+        agentItems[agentItems.length - 1].separatorAfter = true;
+        for (const a of missing) {
+          agentItems.push({ label: `Get ${a.name}…`, icon: <ExternalLink size={14} />, onClick: () => openExternal(a.installUrl) });
+        }
+      }
+      agentItems[agentItems.length - 1].separatorAfter = true;
+      agentItems.push({
+        label: "Agent access…",
+        icon: <Radio size={14} />,
+        onClick: () => useLayout.getState().setAgentDrawerOpen(true),
+      });
+      items.push({ label: "AI agents", icon: <Bot size={14} />, submenu: agentItems });
     }
     if (connected && sid) {
       if (isSftp) {

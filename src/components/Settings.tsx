@@ -108,6 +108,7 @@ const SECTION_SETTING_KEYS: Partial<Record<SettingsSectionId, (keyof PersistedSe
     "terminalScrollback",
     "terminalCopyOnSelect",
     "terminalSuggestions",
+    "agentOwnWindow",
     "terminalLocalShell",
     "terminalPersist",
     "terminalRestoreWorkspace",
@@ -742,6 +743,13 @@ export function Settings({ onClose }: Props) {
               help="Shows the last matching command from this server's history as ghost text. Press → to accept. Kept locally per profile."
               checked={s.terminalSuggestions}
               onChange={s.setTerminalSuggestions}
+            />
+            <CheckRow
+              label="AI agents open in their own window"
+              keywords="claude codex gemini agent popout"
+              help="An agent opened on a connection gets its own window instead of a terminal tab."
+              checked={s.agentOwnWindow}
+              onChange={s.setAgentOwnWindow}
             />
             <TerminalExtras />
           </>

@@ -154,6 +154,56 @@ test("opening an AI agent on a connection", { timeout: 300_000, skip: !CHROME &&
       assert.deepEqual(tabs.map((x) => x.shell), [`agent:claude:${sid}`, `agent:codex:${sid}`]);
     });
 
+    await t.test("the connection's menu has an AI agent group", async () => {
+      const pid = await demo(
+        (id) => window.__demo.useConnections.getState().sessions.find((s) => s.sessionId === id).profileId,
+        sid
+      );
+      await page.click(`[data-rail-profile-id="${pid}"] button`, { button: "right" });
+      await page.waitForSelector('[role="menuitem"]');
+      await pick("AI agents");
+      await page.waitForFunction(
+        () => [...document.querySelectorAll('[role="menuitem"]')].some((e) => e.textContent.trim() === "Agent access…"),
+        { timeout: 3_000 }
+      );
+      const labels = await page.$$eval('[role="menuitem"]', (els) => els.map((e) => e.textContent.trim()));
+      for (const want of ["Claude Code", "Codex CLI", "Get Gemini CLI…", "Agent access…"]) {
+        assert.ok(labels.includes(want), `${want} in ${labels.join(" | ")}`);
+      }
+
+      // From there, a connection agents can't reach asks what the agent may do.
+      await demo((id) => window.__demo.useBridge.getState().setSessionAccess(id, false), sid);
+      await pick("Claude Code");
+      await page.waitForSelector('[data-testid="confirm-dialog"]');
+      await page.click('[data-agent-access="read"]');
+      for (const b of await page.$$('[data-testid="confirm-dialog"] button')) {
+        if ((await b.evaluate((e) => e.textContent.trim())) === "Open agent") await b.click();
+      }
+      await page.waitForFunction(
+        () => window.__demo.useTerminals.getState().tabs.filter((x) => x.shell?.startsWith("agent:")).length === 3,
+        { timeout: 5_000 }
+      );
+      const access = await demo((p) => window.__demo.useBridge.getState().status.profileAccess[p], pid);
+      assert.deepEqual(access, { read: "auto", write: "off", exec: "off", sudo: "off" }, "Look only was applied");
+    });
+
+    await t.test("the search box in the title bar holds still while pressed", async () => {
+      const box = () =>
+        page.$eval("[data-palette-entry]", (e) => {
+          const r = e.getBoundingClientRect();
+          return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+        });
+      const before = await box();
+      await page.mouse.move(before.x, before.y);
+      await page.mouse.down();
+      await sleep(250);
+      const during = await box();
+      await page.mouse.up();
+      assert.ok(Math.abs(during.x - before.x) <= 8, `moved from ${before.x} to ${during.x} while pressed`);
+      await page.waitForSelector('[role="dialog"] input, [cmdk-input], input[placeholder]', { timeout: 3_000 });
+      await page.keyboard.press("Escape");
+    });
+
     assert.deepEqual(errors, [], "no page errors");
   } finally {
     await browser?.close();

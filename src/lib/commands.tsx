@@ -285,7 +285,7 @@ export function useCommands(): Command[] {
     },
     {
       id: "open-ai-agent",
-      title: "Open AI Agent on This Server",
+      title: "Start AI Agent on This Server",
       group: "View",
       icon: <Radio size={14} />,
       keywords: "ai agent claude code codex gemini assistant chat server local bridge mcp",

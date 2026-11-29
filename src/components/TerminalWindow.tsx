@@ -22,6 +22,7 @@ export function TerminalWindow() {
   const title = params.get("title") || "Terminal";
   const handoffId = params.get("terminal");
   const histKey = params.get("histkey");
+  const shell = params.get("shell");
 
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm | null>(null);
@@ -69,13 +70,16 @@ export function TerminalWindow() {
       if (text) navigator.clipboard.writeText(text).catch(() => {});
     });
 
-    const suggest = attachSuggestions(term, {
-      historyKey: histKey || sessionId || "default",
-      send: (data) => {
-        const id = terminalIdRef.current;
-        if (id) ipc.terminalWrite(id, data).catch(() => {});
-      },
-    });
+    // Command suggestions are for a shell prompt, not an agent's own screen.
+    const suggest = shell?.startsWith("agent:")
+      ? null
+      : attachSuggestions(term, {
+          historyKey: histKey || sessionId || "default",
+          send: (data) => {
+            const id = terminalIdRef.current;
+            if (id) ipc.terminalWrite(id, data).catch(() => {});
+          },
+        });
 
     const onWindowResize = () => {
       try {
@@ -121,7 +125,12 @@ export function TerminalWindow() {
           setStatus("ready");
         } else {
           if (!sessionId) throw new Error("No session for this terminal window");
-          const id = await ipc.openTerminal(sessionId, term.cols, term.rows);
+          const id = await ipc.openTerminal(
+            sessionId,
+            term.cols,
+            term.rows,
+            shell ? { shell } : undefined
+          );
           terminalIdRef.current = id;
           if (disposed) {
             ipc.closeTerminal(id).catch(() => {});
@@ -140,7 +149,7 @@ export function TerminalWindow() {
       disposed = true;
       window.removeEventListener("resize", onWindowResize);
       window.removeEventListener("beforeunload", onBeforeUnload);
-      suggest.dispose();
+      suggest?.dispose();
       dataDisposable.dispose();
       resizeDisposable.dispose();
       osc52.dispose();
