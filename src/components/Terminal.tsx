@@ -25,6 +25,7 @@ import {
   History,
   RotateCw,
   Check,
+  Bot,
 } from "lucide-react";
 import {
   clearTerminal,
@@ -33,6 +34,7 @@ import {
 } from "@/lib/terminalActions";
 import { LOCAL_SESSION, type LocalShell, type SessionId } from "@/lib/types";
 import { localShells, openLocalTerminal } from "@/lib/localTerminal";
+import { localAgents, openAgentOnServer } from "@/lib/localAgents";
 import {
   detachedSessions,
   persistEnabled,
@@ -146,6 +148,18 @@ export function TerminalDock({
         separatorAfter: true,
       });
     }
+    // Agents on this computer, opened against the focused connection (any
+    // backend: they work through the Agent Bridge, not a shell).
+    const target = useConnections.getState().activeSessionId;
+    const agents = target ? (await localAgents(true)).filter((a) => a.installed) : [];
+    agents.forEach((agent, i) => {
+      items.push({
+        label: `${agent.name} on this server`,
+        icon: <Bot size={12} />,
+        onClick: () => void openAgentOnServer(agent.id, target!),
+        separatorAfter: i === agents.length - 1,
+      });
+    });
     if (shells.length === 0) {
       items.push({
         label: "No local shell found",

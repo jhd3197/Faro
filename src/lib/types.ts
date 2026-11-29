@@ -1320,6 +1320,16 @@ export {
 import type { FileKind } from "@faro/file-ui";
 
 /** A shell installed on this machine (Plan 36 Phase 1). */
+/** An AI agent CLI on this computer that can be opened on a connection. */
+export interface LocalAgent {
+  /** `claude`, `codex`, `gemini`. */
+  id: string;
+  name: string;
+  installed: boolean;
+  path?: string;
+  installUrl: string;
+}
+
 export interface LocalShell {
   /** Stable id: `pwsh`, `cmd`, `git-bash`, `wsl:<distro>`, `zsh`, … */
   id: string;

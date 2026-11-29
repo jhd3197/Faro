@@ -49,6 +49,7 @@ pub mod importers;
 pub mod keys;
 pub mod managed_tools;
 mod known_hosts;
+mod local_agents;
 mod local_shell;
 pub mod oauth;
 pub mod password_managers;
@@ -702,6 +703,7 @@ pub fn run() {
             cache::cache_clear,
             commands::open_terminal,
             commands::list_local_shells,
+            commands::list_local_agents,
             commands::write_text_file,
             commands::write_base64_file,
             commands::terminal_paste_image,
