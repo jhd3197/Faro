@@ -944,8 +944,11 @@ pub async fn open_terminal(
                 .ok_or_else(|| "That connection is no longer open".to_string())?;
             let bridge = state.bridge.status().await;
             let data_dir = app_data_dir(&app).map_err(err)?;
-            let launch = crate::local_agents::prepare(agent, sess.profile(), target, &bridge, &data_dir)
-                .map_err(err)?;
+            let saved = state.db.settings_get(crate::local_agents::START_ARGS_SETTING).ok().flatten();
+            let extra = crate::local_agents::start_args(saved.as_deref(), agent);
+            let launch =
+                crate::local_agents::prepare(agent, sess.profile(), target, &bridge, &data_dir, &extra)
+                    .map_err(err)?;
             let cwd = Some(launch.cwd.to_string_lossy().into_owned());
             return state
                 .ptys

@@ -295,6 +295,29 @@ test("settings ux", { timeout: 180000 }, async () => {
     await clickText("button", "Done");
     await page.waitForFunction(() => !window.__demo.useLayout.getState().dialog);
 
+    // --- AI agents: each agent keeps its own start options.
+    await openSection("agents");
+    await page.waitForSelector("[data-agent-args='claude']");
+    assert.deepEqual(
+      await page.$$eval("[data-agent-args]", (els) => els.map((e) => e.dataset.agentArgs)),
+      ["claude", "codex", "gemini", "kimi"],
+    );
+    await page.type("[data-agent-args='claude']", "--dangerously-skip-permissions");
+    await page.waitForFunction(
+      () => window.__demo.useSettings.getState().agentStartArgs.claude === "--dangerously-skip-permissions",
+      { timeout: 5000 },
+    );
+    assert.ok((await dots()).includes("agents"), "the section shows as changed");
+    await shot("agents-start-options");
+    await page.click("[aria-label='Clear the start options']");
+    await page.waitForFunction(
+      () => Object.keys(window.__demo.useSettings.getState().agentStartArgs).length === 0,
+    );
+    assert.equal(await page.$eval("[data-agent-args='claude']", (e) => e.value), "");
+    assert.ok(!(await dots()).includes("agents"));
+    await clickText("button", "Done");
+    await page.waitForFunction(() => !window.__demo.useLayout.getState().dialog);
+
     // --- An unknown saved theme falls back with exactly one toast.
     await page.evaluate(() => {
       const raw = JSON.parse(sessionStorage.getItem("faro-mock-discovery") ?? "{}");

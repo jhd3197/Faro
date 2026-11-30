@@ -207,7 +207,6 @@ export const SETTINGS_REGISTRY: readonly SettingEntry[] = [
   { key: "terminalScrollback", section: "terminal", label: "Scrollback", keywords: "history lines buffer", kind: "number", unit: " lines" },
   onOff("terminalCopyOnSelect", "terminal", "Copy on select", "clipboard"),
   onOff("terminalSuggestions", "terminal", "Inline suggestions", "autocomplete history ghost"),
-  onOff("agentOwnWindow", "terminal", "AI agents open in their own window", "claude codex gemini agent popout"),
   {
     key: "terminalCursorStyle",
     section: "terminal",
@@ -240,6 +239,10 @@ export const SETTINGS_REGISTRY: readonly SettingEntry[] = [
   },
   onOff("terminalRestoreWorkspace", "terminal", "Restore terminal tabs", "workspace layout splits"),
   { key: "terminalLocalShell", section: "terminal", label: "Local shell", keywords: "powershell bash zsh cmd wsl", kind: "custom" },
+
+  // ---- AI agents ----
+  onOff("agentOwnWindow", "agents", "AI agents open in their own window", "claude codex gemini kimi agent popout"),
+  { key: "agentStartArgs", section: "agents", label: "Start options", keywords: "claude codex gemini kimi arguments flags parameters command line dangerously skip permissions", kind: "custom" },
 
   // ---- Connections ----
   { key: "defaultPort", section: "connections", label: "Default port", keywords: "ssh sftp 22", kind: "number" },

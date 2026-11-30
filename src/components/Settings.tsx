@@ -46,6 +46,7 @@ import { PasswordManagerSettings } from "./PasswordManagerSettings";
 import { TerminalExtras } from "./settings/TerminalExtras";
 import { ChangedSettings } from "./settings/ChangedSettings";
 import { INTERNAL_SETTINGS, SETTINGS_REGISTRY, looseMatch } from "@/lib/settingsRegistry";
+import { useLocalAgents } from "@/lib/localAgents";
 import { useLayout } from "@/stores/layoutStore";
 import { useSession } from "@/stores/sessionStore";
 import {
@@ -62,6 +63,7 @@ import {
   InfoTip,
   List,
   ListRow,
+  Note,
   Row,
   Segmented,
   SettingsSearchScope,
@@ -108,7 +110,6 @@ const SECTION_SETTING_KEYS: Partial<Record<SettingsSectionId, (keyof PersistedSe
     "terminalScrollback",
     "terminalCopyOnSelect",
     "terminalSuggestions",
-    "agentOwnWindow",
     "terminalLocalShell",
     "terminalPersist",
     "terminalRestoreWorkspace",
@@ -122,6 +123,7 @@ const SECTION_SETTING_KEYS: Partial<Record<SettingsSectionId, (keyof PersistedSe
     "terminalHighlightRules",
   ],
   connections: ["defaultPort", "storePasswordsInKeychain", "restoreLastSession"],
+  agents: ["agentOwnWindow", "agentStartArgs"],
   about: ["notifications"],
 };
 
@@ -744,13 +746,6 @@ export function Settings({ onClose }: Props) {
               checked={s.terminalSuggestions}
               onChange={s.setTerminalSuggestions}
             />
-            <CheckRow
-              label="AI agents open in their own window"
-              keywords="claude codex gemini agent popout"
-              help="An agent opened on a connection gets its own window instead of a terminal tab."
-              checked={s.agentOwnWindow}
-              onChange={s.setAgentOwnWindow}
-            />
             <TerminalExtras />
           </>
         );
@@ -800,6 +795,9 @@ export function Settings({ onClose }: Props) {
 
       case "rules":
         return <RulesSettings />;
+
+      case "agents":
+        return <AgentSettings />;
 
       case "bridge":
         return (
@@ -1065,6 +1063,7 @@ const SECTION_HELP: Partial<Record<SettingsSectionId, string>> = {
   cloudflare: "Reach servers behind Cloudflare Access. Faro runs cloudflared for you.",
   clis: "The command-line tools your connections tunnel, sign in and import through: who is signed in, and which connections use each.",
   remoteControl: "Let another Faro on your network browse, transfer and (if you allow it) run commands on this computer.",
+  agents: "How Claude Code, Codex and the other AI agents on this computer start when you open one on a connection.",
   bridge: "What connected AI agents may do without asking.",
   sync: "Folders kept in step with a remote folder while Faro runs, and connections mounted as folders.",
   rules: "Rename, sort and view rules for Copy to…, mounts and folders. Every change is previewed first.",
@@ -1616,6 +1615,7 @@ function DebouncedText({
   placeholder?: string;
   "aria-label"?: string;
   "data-settings-focus"?: string;
+  "data-agent-args"?: string;
   /** Paths and commands. */
   mono?: boolean;
 }) {
@@ -1792,6 +1792,59 @@ function StorageSettings() {
         );
       })}
     </List>
+  );
+}
+
+/// Settings › AI agents: each agent's own start options, and where it opens.
+function AgentSettings() {
+  const agents = useLocalAgents();
+  const args = useSettings((s) => s.agentStartArgs);
+  const ownWindow = useSettings((s) => s.agentOwnWindow);
+  const setOwnWindow = useSettings((s) => s.setAgentOwnWindow);
+  const setArgs = (id: string, value: string) => {
+    // Read the latest map: two rows can commit in the same tick.
+    const next = { ...useSettings.getState().agentStartArgs };
+    if (value.trim()) next[id] = value;
+    else delete next[id];
+    setSetting("agentStartArgs", next);
+  };
+  return (
+    <>
+      <Group
+        title="Start options"
+        help="Added to the agent's command each time Faro starts it, after the options Faro sets itself. Use quotes around a value with spaces. Applies to the next agent you open."
+      >
+        {agents.map((a) => (
+          <Row
+            key={a.id}
+            label={a.name}
+            keywords={`${a.id} arguments flags parameters command line options`}
+            note={a.installed ? undefined : "Not installed on this computer."}
+          >
+            <DebouncedText
+              value={args[a.id] ?? ""}
+              onCommit={(v) => setArgs(a.id, v)}
+              placeholder={a.id === "claude" ? "--dangerously-skip-permissions" : "No extra options"}
+              aria-label={`${a.name} start options`}
+              data-agent-args={a.id}
+              mono
+            />
+            {args[a.id] && <ResetButton label="Clear the start options" onClick={() => setArgs(a.id, "")} />}
+          </Row>
+        ))}
+        <Note>
+          Options that skip an agent's own permission questions only affect what it does on this computer. Requests to a
+          server still follow the Agent Bridge approval settings.
+        </Note>
+      </Group>
+      <CheckRow
+        label="AI agents open in their own window"
+        keywords="claude codex gemini kimi agent popout"
+        help="An agent opened on a connection gets its own window instead of a terminal tab."
+        checked={ownWindow}
+        onChange={setOwnWindow}
+      />
+    </>
   );
 }
 
