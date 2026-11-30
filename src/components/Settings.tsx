@@ -27,7 +27,7 @@ import { useBridge } from "@/stores/bridgeStore";
 import { ipc } from "@/lib/ipc";
 import { toast } from "@/stores/toastStore";
 import { toastError } from "@/lib/errors";
-import type { BackupSummary, CacheId, CacheUsage, LocalShell } from "@/lib/types";
+import type { BackupSummary, CacheId, CacheUsage, LocalAgent, LocalShell } from "@/lib/types";
 import { localShells } from "@/lib/localTerminal";
 import { fmtSize } from "@/lib/format";
 import { useBindings } from "@/stores/bindingsStore";
@@ -46,6 +46,16 @@ import { PasswordManagerSettings } from "./PasswordManagerSettings";
 import { TerminalExtras } from "./settings/TerminalExtras";
 import { ChangedSettings } from "./settings/ChangedSettings";
 import { INTERNAL_SETTINGS, SETTINGS_REGISTRY, looseMatch } from "@/lib/settingsRegistry";
+import { localAgentHelp, useLocalAgents } from "@/lib/localAgents";
+import {
+  AGENT_OPTIONS,
+  AGENT_OPTION_GROUPS,
+  groupChoice,
+  hasOption,
+  optionSupported,
+  setGroupChoice,
+  toggleOption,
+} from "@/lib/agentOptions";
 import { useLayout } from "@/stores/layoutStore";
 import { useSession } from "@/stores/sessionStore";
 import {
@@ -62,6 +72,7 @@ import {
   InfoTip,
   List,
   ListRow,
+  Note,
   Row,
   Segmented,
   SettingsSearchScope,
@@ -108,7 +119,6 @@ const SECTION_SETTING_KEYS: Partial<Record<SettingsSectionId, (keyof PersistedSe
     "terminalScrollback",
     "terminalCopyOnSelect",
     "terminalSuggestions",
-    "agentOwnWindow",
     "terminalLocalShell",
     "terminalPersist",
     "terminalRestoreWorkspace",
@@ -122,6 +132,7 @@ const SECTION_SETTING_KEYS: Partial<Record<SettingsSectionId, (keyof PersistedSe
     "terminalHighlightRules",
   ],
   connections: ["defaultPort", "storePasswordsInKeychain", "restoreLastSession"],
+  agents: ["agentOwnWindow", "agentStartArgs"],
   about: ["notifications"],
 };
 
@@ -744,13 +755,6 @@ export function Settings({ onClose }: Props) {
               checked={s.terminalSuggestions}
               onChange={s.setTerminalSuggestions}
             />
-            <CheckRow
-              label="AI agents open in their own window"
-              keywords="claude codex gemini agent popout"
-              help="An agent opened on a connection gets its own window instead of a terminal tab."
-              checked={s.agentOwnWindow}
-              onChange={s.setAgentOwnWindow}
-            />
             <TerminalExtras />
           </>
         );
@@ -800,6 +804,9 @@ export function Settings({ onClose }: Props) {
 
       case "rules":
         return <RulesSettings />;
+
+      case "agents":
+        return <AgentSettings />;
 
       case "bridge":
         return (
@@ -1065,6 +1072,7 @@ const SECTION_HELP: Partial<Record<SettingsSectionId, string>> = {
   cloudflare: "Reach servers behind Cloudflare Access. Faro runs cloudflared for you.",
   clis: "The command-line tools your connections tunnel, sign in and import through: who is signed in, and which connections use each.",
   remoteControl: "Let another Faro on your network browse, transfer and (if you allow it) run commands on this computer.",
+  agents: "How Claude Code, Codex and the other AI agents on this computer start when you open one on a connection.",
   bridge: "What connected AI agents may do without asking.",
   sync: "Folders kept in step with a remote folder while Faro runs, and connections mounted as folders.",
   rules: "Rename, sort and view rules for Copy to…, mounts and folders. Every change is previewed first.",
@@ -1616,6 +1624,7 @@ function DebouncedText({
   placeholder?: string;
   "aria-label"?: string;
   "data-settings-focus"?: string;
+  "data-agent-args"?: string;
   /** Paths and commands. */
   mono?: boolean;
 }) {
@@ -1792,6 +1801,134 @@ function StorageSettings() {
         );
       })}
     </List>
+  );
+}
+
+/// Settings › AI agents: each agent's own start options, and where it opens.
+function AgentSettings() {
+  const agents = useLocalAgents();
+  const args = useSettings((s) => s.agentStartArgs);
+  const ownWindow = useSettings((s) => s.agentOwnWindow);
+  const setOwnWindow = useSettings((s) => s.setAgentOwnWindow);
+  const setArgs = (id: string, value: string) => {
+    // Read the latest map: two rows can commit in the same tick.
+    const next = { ...useSettings.getState().agentStartArgs };
+    if (value.trim()) next[id] = value;
+    else delete next[id];
+    setSetting("agentStartArgs", next);
+  };
+  return (
+    <>
+      {agents.map((a) => (
+        <AgentStartOptions key={a.id} agent={a} line={args[a.id] ?? ""} onChange={(v) => setArgs(a.id, v)} />
+      ))}
+      <Note>
+        Options that let an agent act without asking only cover what it does on this computer. Requests to a server
+        still follow the Agent Bridge approval settings. Changes apply to the next agent you open.
+      </Note>
+      <CheckRow
+        label="AI agents open in their own window"
+        keywords="claude codex gemini kimi agent popout"
+        help="An agent opened on a connection gets its own window instead of a terminal tab."
+        checked={ownWindow}
+        onChange={setOwnWindow}
+      />
+    </>
+  );
+}
+
+/// One agent's start options: a checkbox or a dropdown for each option Faro
+/// knows (and the installed version lists), over the command line they build.
+function AgentStartOptions({
+  agent,
+  line,
+  onChange,
+}: {
+  agent: LocalAgent;
+  line: string;
+  onChange: (line: string) => void;
+}) {
+  const [help, setHelp] = useState<string | null>(null);
+  useEffect(() => {
+    if (!agent.installed) return;
+    let alive = true;
+    void localAgentHelp(agent.id).then((text) => {
+      if (alive) setHelp(text);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [agent.id, agent.installed]);
+  const all = AGENT_OPTIONS[agent.id] ?? [];
+  const offered = agent.installed ? all.filter((o) => optionSupported(o, help)) : [];
+  const shown = new Set<string>();
+  return (
+    <div data-agent-options={agent.id}>
+      <Group title={agent.name}>
+        {!agent.installed && <Note>Not installed on this computer.</Note>}
+        {offered.map((o) => {
+          const flag = o.args.join(" ");
+          if (!o.group) {
+            return (
+              <CheckRow
+                key={flag}
+                label={o.label}
+                keywords={`${agent.id} ${flag}`}
+                help={`${o.help} Adds ${flag}.`}
+                checked={hasOption(line, o)}
+                onChange={() => onChange(toggleOption(line, o, all))}
+              />
+            );
+          }
+          if (shown.has(o.group)) return null;
+          shown.add(o.group);
+          const group = o.group;
+          const info = AGENT_OPTION_GROUPS[group];
+          const choices = offered.filter((c) => c.group === group);
+          const current = groupChoice(line, group, all);
+          return (
+            <Row
+              key={group}
+              label={info.label}
+              keywords={`${agent.id} ${choices.map((c) => c.args.join(" ")).join(" ")}`}
+              help={info.help}
+              note={current ? [current.help, `Adds ${current.args.join(" ")}.`].filter(Boolean).join(" ") : undefined}
+            >
+              <Select<string>
+                label={`${agent.name} ${info.label}`}
+                value={current ? current.args.join(" ") : ""}
+                onChange={(v) =>
+                  onChange(setGroupChoice(line, group, choices.find((c) => c.args.join(" ") === v) ?? null, all))
+                }
+                options={[
+                  { value: "", label: info.none },
+                  ...choices.map((c) => ({ value: c.args.join(" "), label: c.label })),
+                  // A choice typed by hand that this version doesn't list stays selectable.
+                  ...(current && !choices.includes(current)
+                    ? [{ value: current.args.join(" "), label: current.label }]
+                    : []),
+                ]}
+              />
+            </Row>
+          );
+        })}
+        <Row
+          label="Command options"
+          keywords={`${agent.id} arguments flags parameters start options`}
+          help="What Faro adds to the agent's command, after the options it sets itself. The choices above write here; you can also type options of your own. Use quotes around a value with spaces."
+        >
+          <DebouncedText
+            value={line}
+            onCommit={onChange}
+            placeholder="No extra options"
+            aria-label={`${agent.name} start options`}
+            data-agent-args={agent.id}
+            mono
+          />
+          {line && <ResetButton label={`Clear ${agent.name} options`} onClick={() => onChange("")} />}
+        </Row>
+      </Group>
+    </div>
   );
 }
 

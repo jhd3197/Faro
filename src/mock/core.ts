@@ -405,6 +405,11 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
         { id: "gemini", name: "Gemini CLI", installed: false, installUrl: "https://github.com/google-gemini/gemini-cli" },
         { id: "kimi", name: "Kimi Code", installed: false, installUrl: "https://moonshotai.github.io/kimi-code/" },
       ];
+    case "local_agent_help":
+      // Codex here is a version without web search, so its chip is hidden.
+      return a.agent === "codex"
+        ? "--dangerously-bypass-approvals-and-sandbox --approve-for-me --ask-for-approval --sandbox --no-alt-screen"
+        : "";
     case "list_local_shells":
       return [
         { id: "pwsh", name: "PowerShell", program: "pwsh.exe", args: ["-NoLogo"] },

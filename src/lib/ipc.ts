@@ -453,6 +453,8 @@ export const ipc = {
 
   /** AI agent CLIs on this machine, installed or not. */
   listLocalAgents: () => invoke<LocalAgent[]>("list_local_agents"),
+  /** What an installed agent prints for `--help`. */
+  localAgentHelp: (agent: string) => invoke<string>("local_agent_help", { agent }),
   /** Open connections, for a window without the app's connection list. */
   listOpenSessions: () => invoke<OpenSession[]>("list_open_sessions"),
 

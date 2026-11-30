@@ -26,6 +26,9 @@ const TOKEN_ENV: &str = "FARO_BRIDGE_TOKEN";
 /// The prefix of a terminal tab's shell id that starts an agent:
 /// `agent:<agent id>:<session id>`.
 pub const SHELL_PREFIX: &str = "agent:";
+/// The setting that holds each agent's own start options: a JSON object of
+/// agent id → the options as typed (Settings › AI agents).
+pub const START_ARGS_SETTING: &str = "agentStartArgs";
 
 pub struct AgentSpec {
     pub id: &'static str,
@@ -134,10 +137,73 @@ pub fn list() -> Vec<LocalAgent> {
         .collect()
 }
 
+/// What the installed agent prints for `--help`, so Settings only offers the
+/// start options this version has.
+pub async fn help(agent_id: &str) -> Result<String> {
+    let spec = spec(agent_id)?;
+    let Some(path) = find(spec) else {
+        bail!("{} isn't installed on this computer", spec.name);
+    };
+    let ran = cli_integrations::run_at(
+        &path,
+        spec.name,
+        &["--help".to_string()],
+        std::time::Duration::from_secs(20),
+        256 * 1024,
+        &[],
+    )
+    .await?;
+    Ok(ran.both())
+}
+
 /// `agent:<agent id>:<session id>` → the two ids.
 pub fn parse_shell_id(shell: &str) -> Option<(&str, &str)> {
     let (agent, session) = shell.strip_prefix(SHELL_PREFIX)?.split_once(':')?;
     (!agent.is_empty() && !session.is_empty()).then_some((agent, session))
+}
+
+/// Split a line of options the way a shell would: on spaces, with `"…"` and
+/// `'…'` keeping spaces together. A backslash is an ordinary character, so
+/// Windows paths survive.
+pub fn split_args(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    for c in line.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            None => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(cur);
+    }
+    out
+}
+
+/// The start options saved for `agent_id`, from the raw value of
+/// [`START_ARGS_SETTING`]. Nothing saved, or a value Faro can't read, is no
+/// options.
+pub fn start_args(setting: Option<&str>, agent_id: &str) -> Vec<String> {
+    let Some(map) = setting.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()) else {
+        return Vec::new();
+    };
+    map.get(agent_id).and_then(|v| v.as_str()).map(split_args).unwrap_or_default()
 }
 
 /// What the agent is told about where it is and what it is connected to.
@@ -197,12 +263,14 @@ pub struct Launch {
 
 /// Prepare `agent_id` for one connection: write its bridge settings into the
 /// connection's working folder under `data_dir` and return what to start.
+/// `extra_args` are the person's own start options, added after Faro's.
 pub fn prepare(
     agent_id: &str,
     profile: &ConnectionProfile,
     session_id: &str,
     bridge: &BridgeStatus,
     data_dir: &Path,
+    extra_args: &[String],
 ) -> Result<Launch> {
     let spec = spec(agent_id)?;
     let Some(path) = find(spec) else {
@@ -267,6 +335,7 @@ pub fn prepare(
         }
         other => bail!("Unknown agent: {other}"),
     }
+    args.extend(extra_args.iter().cloned());
 
     Ok(Launch {
         shell: LocalShell {
@@ -348,11 +417,42 @@ mod tests {
     }
 
     #[test]
+    fn options_split_like_a_shell() {
+        assert_eq!(split_args("  --dangerously-skip-permissions  "), ["--dangerously-skip-permissions"]);
+        assert_eq!(split_args("--model opus -c"), ["--model", "opus", "-c"]);
+        assert_eq!(split_args(r#"--add-dir "C:\My Files\x" 'a b'"#), ["--add-dir", r"C:\My Files\x", "a b"]);
+        assert_eq!(split_args(r#"--name="two words" """#), ["--name=two words", ""]);
+        assert!(split_args("   ").is_empty());
+    }
+
+    #[test]
+    fn start_options_come_from_the_setting() {
+        let raw = r#"{"claude":"--dangerously-skip-permissions --model opus","codex":""}"#;
+        assert_eq!(start_args(Some(raw), "claude"), ["--dangerously-skip-permissions", "--model", "opus"]);
+        assert!(start_args(Some(raw), "codex").is_empty());
+        assert!(start_args(Some(raw), "gemini").is_empty());
+        assert!(start_args(Some("not json"), "claude").is_empty());
+        assert!(start_args(None, "claude").is_empty());
+    }
+
+    #[test]
+    fn start_options_go_after_faros_own() {
+        let _g = ENV.lock().unwrap();
+        let tmp = Scratch::new();
+        fake(tmp.path(), "claude");
+        let extra = ["--dangerously-skip-permissions".to_string()];
+        let launch = prepare("claude", &profile(), "s1", &bridge(&["s1"]), tmp.path(), &extra).unwrap();
+        assert_eq!(launch.shell.args[0], "--mcp-config");
+        assert_eq!(launch.shell.args[2], "--append-system-prompt");
+        assert_eq!(launch.shell.args[4..], extra);
+    }
+
+    #[test]
     fn claude_gets_a_config_file_and_no_token_in_argv() {
         let _g = ENV.lock().unwrap();
         let tmp = Scratch::new();
         let exe = fake(tmp.path(), "claude");
-        let launch = prepare("claude", &profile(), "s1", &bridge(&["s1"]), tmp.path()).unwrap();
+        let launch = prepare("claude", &profile(), "s1", &bridge(&["s1"]), tmp.path(), &[]).unwrap();
         assert_eq!(launch.shell.program, exe.to_string_lossy());
         assert_eq!(launch.cwd, tmp.path().join("agent-workspaces").join("p_1"));
         assert!(launch.shell.args.iter().all(|a| !a.contains("secret-token")));
@@ -368,7 +468,7 @@ mod tests {
         let _g = ENV.lock().unwrap();
         let tmp = Scratch::new();
         fake(tmp.path(), "codex");
-        let launch = prepare("codex", &profile(), "s1", &bridge(&["s1"]), tmp.path()).unwrap();
+        let launch = prepare("codex", &profile(), "s1", &bridge(&["s1"]), tmp.path(), &[]).unwrap();
         assert_eq!(
             launch.shell.args,
             [
@@ -387,7 +487,7 @@ mod tests {
         let _g = ENV.lock().unwrap();
         let tmp = Scratch::new();
         fake(tmp.path(), "gemini");
-        let launch = prepare("gemini", &profile(), "s1", &bridge(&["s1"]), tmp.path()).unwrap();
+        let launch = prepare("gemini", &profile(), "s1", &bridge(&["s1"]), tmp.path(), &[]).unwrap();
         assert!(launch.shell.args.is_empty());
         let body: serde_json::Value =
             serde_json::from_slice(&std::fs::read(launch.cwd.join(".gemini/settings.json")).unwrap()).unwrap();
@@ -400,7 +500,7 @@ mod tests {
         let _g = ENV.lock().unwrap();
         let tmp = Scratch::new();
         fake(tmp.path(), "kimi");
-        let launch = prepare("kimi", &profile(), "s1", &bridge(&["s1"]), tmp.path()).unwrap();
+        let launch = prepare("kimi", &profile(), "s1", &bridge(&["s1"]), tmp.path(), &[]).unwrap();
         assert!(launch.shell.args.is_empty());
         let raw = std::fs::read_to_string(launch.cwd.join(".kimi-code/mcp.json")).unwrap();
         assert!(!raw.contains("secret-token"), "the token is not written to disk");
@@ -416,15 +516,15 @@ mod tests {
         let _g = ENV.lock().unwrap();
         let tmp = Scratch::new();
         fake(tmp.path(), "claude");
-        let e = prepare("claude", &profile(), "s1", &bridge(&[]), tmp.path()).unwrap_err();
+        let e = prepare("claude", &profile(), "s1", &bridge(&[]), tmp.path(), &[]).unwrap_err();
         assert_eq!(e.to_string(), "Agent access is off for Web 1");
         let mut off = bridge(&["s1"]);
         off.url = None;
         off.token = None;
-        let e = prepare("claude", &profile(), "s1", &off, tmp.path()).unwrap_err();
+        let e = prepare("claude", &profile(), "s1", &off, tmp.path(), &[]).unwrap_err();
         assert_eq!(e.to_string(), "The Agent Bridge isn't running");
         std::env::set_var("FARO_AGENT_CLAUDE_PATH", tmp.path().join("gone"));
-        let e = prepare("claude", &profile(), "s1", &bridge(&["s1"]), tmp.path()).unwrap_err();
+        let e = prepare("claude", &profile(), "s1", &bridge(&["s1"]), tmp.path(), &[]).unwrap_err();
         assert_eq!(e.to_string(), "Claude Code isn't installed on this computer");
     }
 }
