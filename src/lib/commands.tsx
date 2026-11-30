@@ -193,7 +193,7 @@ export function useCommands(): Command[] {
       title: "CLIs…",
       group: "General",
       icon: <TerminalSquare size={14} />,
-      keywords: "cli command line tools aws gcloud azure az gh github tailscale doctl digitalocean hcloud hetzner render hubspot hs shopify cloudflared 1password bitwarden sign in login import",
+      keywords: "cli command line tools aws gcloud gwscli google workspace azure az gh github tailscale doctl digitalocean hcloud hetzner render hubspot hs shopify cloudflared 1password bitwarden sign in login import",
       run: () => openDialog("clis"),
     },
     {

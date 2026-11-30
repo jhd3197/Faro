@@ -24,6 +24,7 @@ export const CLI_ICON: Partial<Record<ManagedToolId, string>> = {
   bw: "simple-icons:bitwarden",
   aws: "simple-icons:amazonwebservices",
   gcloud: "simple-icons:googlecloud",
+  gwscli: "simple-icons:google",
   az: "simple-icons:microsoftazure",
   gh: "simple-icons:github",
   tailscale: "simple-icons:tailscale",
@@ -319,14 +320,31 @@ function CliDetail({ row }: { row: Row }) {
         {INSTALLABLE.has(s.id) ? (
           <InstallableCard id={s.id} name={s.name} />
         ) : s.installed ? (
-          <div className="flex items-center gap-2 text-[12px]">
-            <span className="min-w-0 flex-1 truncate text-text-muted" title={s.path}>
-              {s.version ?? "unknown version"} · <span className="font-mono text-[11px]">{s.path}</span>
-            </span>
-            <Btn size="sm" variant="ghost" icon={<FolderOpen size={12} />} onClick={() => void pickOwn()}>
-              Use another copy…
-            </Btn>
-          </div>
+          <>
+            <div className="flex items-center gap-2 text-[12px]">
+              <span className="min-w-0 flex-1 truncate text-text-muted" title={s.path}>
+                {s.version ?? "unknown version"} · <span className="font-mono text-[11px]">{s.path}</span>
+              </span>
+              <Btn size="sm" variant="ghost" icon={<FolderOpen size={12} />} onClick={() => void pickOwn()}>
+                Use another copy…
+              </Btn>
+            </div>
+            {s.update && (
+              <div className="mt-1.5 flex items-center gap-2 text-[12px]" data-testid="cli-update">
+                <span className="min-w-0 flex-1 text-warning">{s.update}</span>
+                {s.releaseNotesUrl && (
+                  <Btn size="sm" variant="ghost" icon={<ExternalLink size={12} />} onClick={() => openExternal(s.releaseNotesUrl!)}>
+                    What's new
+                  </Btn>
+                )}
+                {s.installUrl && (
+                  <Btn size="sm" variant="primary" icon={<ExternalLink size={12} />} onClick={() => openExternal(s.installUrl!)}>
+                    Get it
+                  </Btn>
+                )}
+              </div>
+            )}
+          </>
         ) : (
           <div className="flex items-center gap-2 text-[12px]">
             <span className="flex-1 text-text-muted">Faro doesn't install {s.name}; it finds it once you have.</span>

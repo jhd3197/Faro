@@ -391,6 +391,9 @@ export interface ToolStatus extends CloudflaredStatus {
   installable?: boolean;
   /** Where to get a tool Faro doesn't install. */
   installUrl?: string;
+  /** When the publisher's current build came out, for a tool with no
+   *  version list ("20 Nov 2026"). */
+  published?: string;
 }
 
 export type ManagedToolId =
@@ -399,6 +402,7 @@ export type ManagedToolId =
   | "bw"
   | "aws"
   | "gcloud"
+  | "gwscli"
   | "az"
   | "gh"
   | "tailscale"
@@ -444,6 +448,10 @@ export interface CliToolStatus {
   docsUrl: string;
   /** Something to set up next to the CLI (the AWS Session Manager plugin). */
   hint?: string;
+  /** The publisher has a newer build than the installed copy. */
+  update?: string;
+  /** Where the publisher lists what changed. */
+  releaseNotesUrl?: string;
 }
 
 export interface CloudflaredStatus {

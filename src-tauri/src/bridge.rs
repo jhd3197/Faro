@@ -6001,7 +6001,7 @@ async fn mcp_tools_list(state: &Arc<BridgeState>) -> Value {
             },
             {
                 "name": "faro_tools_status",
-                "description": "Which command-line tools Faro uses for the user's connections (aws, gcloud, az, gh, tailscale, doctl, hcloud, render, hs, shopify, cloudflared, 1Password, Bitwarden): installed or not, version, whether the user is signed in (per account), and how many connections depend on each. Use it to explain a failed connect (\"your AWS SSO login for client-a expired\") instead of retrying. Read-only; it never returns a token or password. Signing in again is the user's job: tell them to use Sign in on Faro's CLIs page. By default it reports the last check; check=true runs each installed CLI's own account check first (a few seconds).",
+                "description": "Which command-line tools Faro uses for the user's connections (aws, gcloud, gwscli, az, gh, tailscale, doctl, hcloud, render, hs, shopify, cloudflared, 1Password, Bitwarden): installed or not, version, whether the user is signed in (per account), and how many connections depend on each. Use it to explain a failed connect (\"your AWS SSO login for client-a expired\") instead of retrying. Read-only; it never returns a token or password. Signing in again is the user's job: tell them to use Sign in on Faro's CLIs page. By default it reports the last check; check=true runs each installed CLI's own account check first (a few seconds).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

@@ -35,6 +35,7 @@ const CURATED = [
   // The CLIs page (Plan 35): one monochrome mark per CLI, tinted like the UI.
   "simple-icons:amazonwebservices",
   "simple-icons:googlecloud",
+  "simple-icons:google",
   "simple-icons:microsoftazure",
   "simple-icons:github",
   "simple-icons:tailscale",

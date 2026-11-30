@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// The CLIs Faro finds but doesn't install, in the hub's default order.
 pub fn specs() -> Vec<&'static ToolSpec> {
-    vec![&AWS, &GCLOUD, &AZ, &GH, &TAILSCALE, &DOCTL, &HCLOUD, &RENDER, &HS, &SHOPIFY]
+    vec![&AWS, &GCLOUD, &GWSCLI, &AZ, &GH, &TAILSCALE, &DOCTL, &HCLOUD, &RENDER, &HS, &SHOPIFY]
 }
 
 /// Every tool the CLIs page shows: Faro's three, then [`specs`].
@@ -16,7 +16,7 @@ pub fn all_cli_ids() -> Vec<&'static str> {
 
 /// Whether the CLI has a login Faro checks.
 pub fn has_account(id: &str) -> bool {
-    matches!(id, "aws" | "gcloud" | "az" | "gh" | "tailscale" | "doctl" | "hcloud" | "render" | "hs")
+    matches!(id, "aws" | "gcloud" | "gwscli" | "az" | "gh" | "tailscale" | "doctl" | "hcloud" | "render" | "hs")
 }
 
 pub fn docs_url(id: &str) -> &'static str {
@@ -26,6 +26,7 @@ pub fn docs_url(id: &str) -> &'static str {
         "bw" => "https://bitwarden.com/help/cli/",
         "aws" => "https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html",
         "gcloud" => "https://cloud.google.com/sdk/docs/install",
+        "gwscli" => GWSCLI_GUIDE,
         "az" => "https://learn.microsoft.com/cli/azure/install-azure-cli",
         "gh" => "https://cli.github.com/",
         "tailscale" => "https://tailscale.com/download",
@@ -38,6 +39,14 @@ pub fn docs_url(id: &str) -> &'static str {
     }
 }
 
+/// Where the publisher lists what changed in each release.
+pub fn release_notes_url(id: &str) -> Option<&'static str> {
+    match id {
+        "gwscli" => Some("https://developers.google.com/workspace/cli/release-notes"),
+        _ => None,
+    }
+}
+
 /// The login command, as argv after the program.
 pub fn sign_in_args(id: &str, account: Option<&str>) -> Option<Vec<String>> {
     let a = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
@@ -47,6 +56,8 @@ pub fn sign_in_args(id: &str, account: Option<&str>) -> Option<Vec<String>> {
             None => a(&["configure", "sso"]),
         },
         "gcloud" => a(&["auth", "login"]),
+        // Read-only scopes: the least Google's guide suggests starting with.
+        "gwscli" => a(&["auth", "login", "--bundle=readonly"]),
         "az" => a(&["login"]),
         "gh" => a(&["auth", "login", "--hostname", "github.com", "--web"]),
         "tailscale" => a(&["login"]),
@@ -106,8 +117,18 @@ fn own_dirs(id: &str) -> Vec<PathBuf> {
             }
             "gh" => d.extend(env_dir("ProgramFiles", "GitHub CLI")),
             "tailscale" => d.extend(env_dir("ProgramFiles", "Tailscale")),
+            // Google's install.ps1: `$HOME\bin`, or GWSCLI_INSTALL_DIR.
+            "gwscli" => {
+                d.extend(env_dir("GWSCLI_INSTALL_DIR", ""));
+                d.extend(dirs::home_dir().map(|h| h.join("bin")));
+            }
             _ => {}
         }
+    } else if id == "gwscli" {
+        // Google's install.sh: `~/.local/bin` (a common folder already), or
+        // GWSCLI_INSTALL_DIR; the manual steps suggest `~/bin`.
+        d.extend(env_dir("GWSCLI_INSTALL_DIR", ""));
+        d.extend(dirs::home_dir().map(|h| h.join("bin")));
     } else if let Some(home) = dirs::home_dir() {
         match id {
             "gcloud" => d.push(home.join("google-cloud-sdk/bin")),
@@ -203,6 +224,41 @@ macro_rules! cli_spec {
 
 cli_spec!(AWS, "aws", "AWS CLI", "https://aws.amazon.com/cli/", [Tunnel, SignIn, Discover], ["--version"], slash_version);
 cli_spec!(GCLOUD, "gcloud", "Google Cloud CLI", "https://cloud.google.com/sdk/docs/install", [Tunnel, SignIn, Discover], ["--version"], managed_tools::plain_version);
+/// Google's guide: install, the OAuth client it needs, signing in.
+const GWSCLI_GUIDE: &str = "https://developers.google.com/workspace/guides/workspace-cli";
+
+/// Google's own Workspace CLI. It comes from dl.google.com only (the `gws`
+/// tool on GitHub is a different, community project), one current binary per
+/// platform with no version list and no checksum: Faro finds it and says
+/// when Google has published a newer build, and the person installs it.
+pub static GWSCLI: ToolSpec = ToolSpec {
+    id: "gwscli",
+    name: "Google Workspace CLI",
+    program: "gwscli",
+    config_file: "cli-gwscli.json",
+    feed: Feed::Published { install_url: GWSCLI_GUIDE, binary_url: gwscli_binary_url },
+    roles: &[],
+    version_args: &["version"],
+    parse_version: managed_tools::plain_version,
+    find_installed: || find("gwscli", "gwscli"),
+    check_custom,
+    on_select: |_| {},
+};
+
+/// The download Google's install scripts fetch for an OS/arch.
+pub fn gwscli_binary_url(os: &str, arch: &str) -> Option<String> {
+    let (dir, file) = match (os, arch) {
+        ("windows", "x86_64") => ("windows", "gwscli.exe"),
+        ("windows", "aarch64") => ("windows_arm64", "gwscli.exe"),
+        ("linux", "x86_64") => ("linux", "gwscli"),
+        ("linux", "aarch64") => ("linux_arm64", "gwscli"),
+        ("macos", "aarch64") => ("macos_silicon", "gwscli"),
+        ("macos", "x86_64") => ("macos_intel", "gwscli"),
+        _ => return None,
+    };
+    Some(format!("https://dl.google.com/workspace-cli/{dir}/{file}"))
+}
+
 cli_spec!(AZ, "az", "Azure CLI", "https://learn.microsoft.com/cli/azure/install-azure-cli", [SignIn, Discover], ["version", "-o", "json"], az_version);
 cli_spec!(GH, "gh", "GitHub CLI", "https://cli.github.com/", [SignIn], ["--version"], managed_tools::plain_version);
 cli_spec!(TAILSCALE, "tailscale", "Tailscale", "https://tailscale.com/download", [Discover], ["version"], managed_tools::plain_version);

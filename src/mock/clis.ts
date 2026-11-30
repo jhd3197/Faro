@@ -15,6 +15,8 @@ interface MockCli {
   accounts: CliAccount[];
   signIn?: string;
   installUrl?: string;
+  update?: string;
+  releaseNotesUrl?: string;
 }
 
 const acct = (id: string, label = id, active = false, state: CliState = "ready"): CliAccount => ({ id, label, state, active });
@@ -34,6 +36,18 @@ function initial(): Record<string, MockCli> {
       signIn: "aws configure sso",
     },
     gcloud: { name: "Google Cloud CLI", roles: ["tunnel", "signIn", "discover"], installed: false, hasAccount: true, accounts: [], installUrl: "https://cloud.google.com/sdk/docs/install" },
+    gwscli: {
+      name: "Google Workspace CLI",
+      roles: [],
+      installed: true,
+      version: "1.0.6.1026726559",
+      hasAccount: true,
+      accounts: [acct("me@acme.dev", "me@acme.dev", true)],
+      signIn: "gwscli auth login --bundle=readonly",
+      installUrl: "https://developers.google.com/workspace/guides/workspace-cli",
+      update: "A newer Google Workspace CLI build came out on 20 Nov 2026. Run its installer again to update.",
+      releaseNotesUrl: "https://developers.google.com/workspace/cli/release-notes",
+    },
     az: { name: "Azure CLI", roles: ["signIn", "discover"], installed: true, version: "2.67.0", hasAccount: true, accounts: [acct("sub-1", "Acme Prod (me@acme.dev)", true)], signIn: "az login" },
     gh: { name: "GitHub CLI", roles: ["signIn"], installed: true, version: "2.87.0", hasAccount: true, accounts: [acct("octo", "octo", true)], signIn: "gh auth login --hostname github.com --web" },
     tailscale: { name: "Tailscale", roles: ["discover"], installed: true, version: "1.78.1", hasAccount: true, accounts: [acct("acme.ts.net", "acme.ts.net", true)], signIn: "tailscale login" },
@@ -89,6 +103,8 @@ export function status(id: string): CliToolStatus {
     installUrl: c.installUrl,
     hasAccount: c.hasAccount,
     docsUrl: DOCS,
+    update: c.installed ? c.update : undefined,
+    releaseNotesUrl: c.releaseNotesUrl,
   };
 }
 

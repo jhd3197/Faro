@@ -1,6 +1,6 @@
 //! Cloud and platform CLIs as helpers for connections (Plan 35).
 //!
-//! Faro finds `aws`, `gcloud`, `az`, `gh`, `tailscale`, `doctl`, `hcloud`,
+//! Faro finds `aws`, `gcloud`, `gwscli`, `az`, `gh`, `tailscale`, `doctl`, `hcloud`,
 //! `render`, `hs` and `shopify` (it installs none of them: they are
 //! [`Feed::DetectOnly`] tools in `managed_tools`), asks each one who is signed
 //! in, imports servers, buckets and portals from it (discovery), and borrows
@@ -59,6 +59,11 @@ pub const LIST_CAP: usize = 8 * 1024 * 1024;
 const STDERR_CAP: usize = 32 * 1024;
 /// How often CLIs that some connection uses are re-checked.
 pub const RECHECK_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// gwscli reports each command to Google unless told not to. Faro's own
+/// version and account checks aren't the person's usage, so they opt out;
+/// the Sign in window and the person's own runs keep their setting.
+const GWSCLI_TELEMETRY: (&str, &str) = ("GWSCLI_TELEMETRY_ENABLED", "0");
 
 // ---- Running a CLI ------------------------------------------------------------------
 
@@ -126,7 +131,7 @@ pub fn plain_arg(a: &str) -> bool {
 pub fn command(path: &Path) -> tokio::process::Command {
     let inv = invocation(path);
     let mut cmd = tokio::process::Command::new(&inv.program);
-    cmd.args(&inv.prefix).stdin(Stdio::null()).kill_on_drop(true).no_console_window();
+    cmd.args(&inv.prefix).env(GWSCLI_TELEMETRY.0, GWSCLI_TELEMETRY.1).stdin(Stdio::null()).kill_on_drop(true).no_console_window();
     cmd
 }
 
@@ -190,6 +195,7 @@ pub async fn run_at(path: &Path, name: &str, args: &[String], limit: Duration, c
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("RENDER_NO_UPDATE_CHECK", "1")
+        .env(GWSCLI_TELEMETRY.0, GWSCLI_TELEMETRY.1)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -320,6 +326,13 @@ pub struct CliStatus {
     /// Session Manager plugin".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// The publisher has a newer build than the installed copy: one
+    /// sentence saying so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<String>,
+    /// Where the publisher lists what changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_notes_url: Option<String>,
 }
 
 /// Plain sentences Faro writes for each state.
@@ -394,6 +407,7 @@ pub async fn check_account(id: &str, wanted: &BTreeSet<String>) -> Checked {
     let result = match id {
         "aws" => parse::aws_check(wanted).await,
         "gcloud" => run(id, &args(&["auth", "list", "--format=json"]), CHECK_TIMEOUT, SMALL_CAP).await.map(|r| parse::gcloud_accounts(&r)),
+        "gwscli" => run(id, &args(&["auth", "status"]), CHECK_TIMEOUT, SMALL_CAP).await.map(|r| parse::gwscli_status(&r)),
         "az" => run(id, &args(&["account", "list", "--all", "-o", "json"]), CHECK_TIMEOUT, LIST_CAP).await.map(|r| parse::az_accounts(&r)),
         "gh" => run(id, &args(&["auth", "status", "--hostname", "github.com"]), CHECK_TIMEOUT, SMALL_CAP).await.map(|r| parse::gh_status(&r)),
         "tailscale" => run(id, &args(&["status", "--json"]), CHECK_TIMEOUT, LIST_CAP).await.map(|r| parse::tailscale_status(&r)),
@@ -510,6 +524,11 @@ impl Integrations {
             has_account,
             docs_url: specs::docs_url(id).to_string(),
             hint: None,
+            update: match (tool.update_available && !spec.feed.installable(), &tool.published) {
+                (true, Some(day)) => Some(format!("A newer {} build came out on {day}. Run its installer again to update.", spec.name)),
+                _ => None,
+            },
+            release_notes_url: specs::release_notes_url(id).map(str::to_string),
         };
         if id == "aws" && installed && specs::find_ssm_plugin().is_none() {
             s.hint = Some("AWS SSM routes also need the Session Manager plugin, which isn't installed: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html".into());
@@ -695,6 +714,13 @@ pub async fn cli_statuses(state: State<'_, AppState>) -> Result<Vec<CliStatus>, 
 #[tauri::command]
 pub async fn cli_check(id: String, app: AppHandle, state: State<'_, AppState>) -> Result<CliStatus, String> {
     let wanted = wanted_for(&state, &id).await;
+    // A CLI whose publisher only dates its current build: ask for that date
+    // too, so Check also says whether the installed copy is behind.
+    if let Ok(tool) = state.tools.get(&id) {
+        if tool.spec.feed.publish_date_only() && tool.status().await.source != managed_tools::Source::Missing {
+            tool.check(&managed_tools::Installer::new(tool.spec)).await;
+        }
+    }
     let s = state.clis.check(&id, &state.tools, &wanted).await.map_err(err)?;
     let _ = app.emit(STATUS_EVENT, &s);
     Ok(s)
