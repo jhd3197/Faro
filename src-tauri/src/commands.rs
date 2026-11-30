@@ -1093,6 +1093,12 @@ pub async fn list_open_sessions(state: State<'_, AppState>) -> Result<Vec<OpenSe
     Ok(out)
 }
 
+/// The `--help` text of one installed AI agent.
+#[tauri::command]
+pub async fn local_agent_help(agent: String) -> Result<String, String> {
+    crate::local_agents::help(&agent).await.map_err(err)
+}
+
 /// AI agents on this machine that can be opened against a connection.
 #[tauri::command]
 pub async fn list_local_agents() -> Result<Vec<crate::local_agents::LocalAgent>, String> {

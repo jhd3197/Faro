@@ -309,7 +309,34 @@ test("settings ux", { timeout: 180000 }, async () => {
     );
     assert.ok((await dots()).includes("agents"), "the section shows as changed");
     await shot("agents-start-options");
-    await page.click("[aria-label='Clear the start options']");
+    // The options are controls: a checkbox for a flag, a dropdown for a choice.
+    const waitLine = (line) =>
+      page.waitForFunction((l) => window.__demo.useSettings.getState().agentStartArgs.claude === l, {}, line);
+    const box = (agent, label) => `[data-agent-options='${agent}'] [role='checkbox'][aria-label='${label}']`;
+    const choose = async (name, label) => {
+      await page.click(`button[aria-label='${name}']`);
+      await page.waitForSelector("[role='option']");
+      await clickText("[role='option']", label);
+    };
+    assert.equal(await page.$eval(box("claude", "Skip permission prompts"), (e) => e.getAttribute("aria-checked")), "true");
+    await choose("Claude Code Effort", "High");
+    await waitLine("--dangerously-skip-permissions --effort high");
+    await choose("Claude Code Effort", "Max");
+    await waitLine("--dangerously-skip-permissions --effort max");
+    await page.click(box("claude", "Skip permission prompts"));
+    await waitLine("--effort max");
+    await page.click(box("claude", "Claude in Chrome"));
+    await waitLine("--effort max --chrome");
+    assert.equal(await page.$eval("[data-agent-args='claude']", (e) => e.value), "--effort max --chrome");
+    await shot("agents-option-controls");
+    await choose("Claude Code Effort", "Default");
+    await waitLine("--chrome");
+    // Options the installed version doesn't list are left out (the demo's
+    // Codex has no web search); agents that aren't installed get none.
+    assert.ok(await page.$(box("codex", "Approve for me")));
+    assert.equal(await page.$(box("codex", "Web search")), null);
+    assert.equal(await page.$("[data-agent-options='gemini'] [role='checkbox']"), null);
+    await page.click("[aria-label='Clear Claude Code options']");
     await page.waitForFunction(
       () => Object.keys(window.__demo.useSettings.getState().agentStartArgs).length === 0,
     );

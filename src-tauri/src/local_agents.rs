@@ -137,6 +137,25 @@ pub fn list() -> Vec<LocalAgent> {
         .collect()
 }
 
+/// What the installed agent prints for `--help`, so Settings only offers the
+/// start options this version has.
+pub async fn help(agent_id: &str) -> Result<String> {
+    let spec = spec(agent_id)?;
+    let Some(path) = find(spec) else {
+        bail!("{} isn't installed on this computer", spec.name);
+    };
+    let ran = cli_integrations::run_at(
+        &path,
+        spec.name,
+        &["--help".to_string()],
+        std::time::Duration::from_secs(20),
+        256 * 1024,
+        &[],
+    )
+    .await?;
+    Ok(ran.both())
+}
+
 /// `agent:<agent id>:<session id>` → the two ids.
 pub fn parse_shell_id(shell: &str) -> Option<(&str, &str)> {
     let (agent, session) = shell.strip_prefix(SHELL_PREFIX)?.split_once(':')?;

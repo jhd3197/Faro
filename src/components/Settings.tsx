@@ -27,7 +27,7 @@ import { useBridge } from "@/stores/bridgeStore";
 import { ipc } from "@/lib/ipc";
 import { toast } from "@/stores/toastStore";
 import { toastError } from "@/lib/errors";
-import type { BackupSummary, CacheId, CacheUsage, LocalShell } from "@/lib/types";
+import type { BackupSummary, CacheId, CacheUsage, LocalAgent, LocalShell } from "@/lib/types";
 import { localShells } from "@/lib/localTerminal";
 import { fmtSize } from "@/lib/format";
 import { useBindings } from "@/stores/bindingsStore";
@@ -46,7 +46,16 @@ import { PasswordManagerSettings } from "./PasswordManagerSettings";
 import { TerminalExtras } from "./settings/TerminalExtras";
 import { ChangedSettings } from "./settings/ChangedSettings";
 import { INTERNAL_SETTINGS, SETTINGS_REGISTRY, looseMatch } from "@/lib/settingsRegistry";
-import { useLocalAgents } from "@/lib/localAgents";
+import { localAgentHelp, useLocalAgents } from "@/lib/localAgents";
+import {
+  AGENT_OPTIONS,
+  AGENT_OPTION_GROUPS,
+  groupChoice,
+  hasOption,
+  optionSupported,
+  setGroupChoice,
+  toggleOption,
+} from "@/lib/agentOptions";
 import { useLayout } from "@/stores/layoutStore";
 import { useSession } from "@/stores/sessionStore";
 import {
@@ -1810,33 +1819,13 @@ function AgentSettings() {
   };
   return (
     <>
-      <Group
-        title="Start options"
-        help="Added to the agent's command each time Faro starts it, after the options Faro sets itself. Use quotes around a value with spaces. Applies to the next agent you open."
-      >
-        {agents.map((a) => (
-          <Row
-            key={a.id}
-            label={a.name}
-            keywords={`${a.id} arguments flags parameters command line options`}
-            note={a.installed ? undefined : "Not installed on this computer."}
-          >
-            <DebouncedText
-              value={args[a.id] ?? ""}
-              onCommit={(v) => setArgs(a.id, v)}
-              placeholder={a.id === "claude" ? "--dangerously-skip-permissions" : "No extra options"}
-              aria-label={`${a.name} start options`}
-              data-agent-args={a.id}
-              mono
-            />
-            {args[a.id] && <ResetButton label="Clear the start options" onClick={() => setArgs(a.id, "")} />}
-          </Row>
-        ))}
-        <Note>
-          Options that skip an agent's own permission questions only affect what it does on this computer. Requests to a
-          server still follow the Agent Bridge approval settings.
-        </Note>
-      </Group>
+      {agents.map((a) => (
+        <AgentStartOptions key={a.id} agent={a} line={args[a.id] ?? ""} onChange={(v) => setArgs(a.id, v)} />
+      ))}
+      <Note>
+        Options that let an agent act without asking only cover what it does on this computer. Requests to a server
+        still follow the Agent Bridge approval settings. Changes apply to the next agent you open.
+      </Note>
       <CheckRow
         label="AI agents open in their own window"
         keywords="claude codex gemini kimi agent popout"
@@ -1845,6 +1834,101 @@ function AgentSettings() {
         onChange={setOwnWindow}
       />
     </>
+  );
+}
+
+/// One agent's start options: a checkbox or a dropdown for each option Faro
+/// knows (and the installed version lists), over the command line they build.
+function AgentStartOptions({
+  agent,
+  line,
+  onChange,
+}: {
+  agent: LocalAgent;
+  line: string;
+  onChange: (line: string) => void;
+}) {
+  const [help, setHelp] = useState<string | null>(null);
+  useEffect(() => {
+    if (!agent.installed) return;
+    let alive = true;
+    void localAgentHelp(agent.id).then((text) => {
+      if (alive) setHelp(text);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [agent.id, agent.installed]);
+  const all = AGENT_OPTIONS[agent.id] ?? [];
+  const offered = agent.installed ? all.filter((o) => optionSupported(o, help)) : [];
+  const shown = new Set<string>();
+  return (
+    <div data-agent-options={agent.id}>
+      <Group title={agent.name}>
+        {!agent.installed && <Note>Not installed on this computer.</Note>}
+        {offered.map((o) => {
+          const flag = o.args.join(" ");
+          if (!o.group) {
+            return (
+              <CheckRow
+                key={flag}
+                label={o.label}
+                keywords={`${agent.id} ${flag}`}
+                help={`${o.help} Adds ${flag}.`}
+                checked={hasOption(line, o)}
+                onChange={() => onChange(toggleOption(line, o, all))}
+              />
+            );
+          }
+          if (shown.has(o.group)) return null;
+          shown.add(o.group);
+          const group = o.group;
+          const info = AGENT_OPTION_GROUPS[group];
+          const choices = offered.filter((c) => c.group === group);
+          const current = groupChoice(line, group, all);
+          return (
+            <Row
+              key={group}
+              label={info.label}
+              keywords={`${agent.id} ${choices.map((c) => c.args.join(" ")).join(" ")}`}
+              help={info.help}
+              note={current ? [current.help, `Adds ${current.args.join(" ")}.`].filter(Boolean).join(" ") : undefined}
+            >
+              <Select<string>
+                label={`${agent.name} ${info.label}`}
+                value={current ? current.args.join(" ") : ""}
+                onChange={(v) =>
+                  onChange(setGroupChoice(line, group, choices.find((c) => c.args.join(" ") === v) ?? null, all))
+                }
+                options={[
+                  { value: "", label: info.none },
+                  ...choices.map((c) => ({ value: c.args.join(" "), label: c.label })),
+                  // A choice typed by hand that this version doesn't list stays selectable.
+                  ...(current && !choices.includes(current)
+                    ? [{ value: current.args.join(" "), label: current.label }]
+                    : []),
+                ]}
+              />
+            </Row>
+          );
+        })}
+        <Row
+          label="Command options"
+          keywords={`${agent.id} arguments flags parameters start options`}
+          help="What Faro adds to the agent's command, after the options it sets itself. The choices above write here; you can also type options of your own. Use quotes around a value with spaces."
+        >
+          <DebouncedText
+            value={line}
+            onCommit={onChange}
+            placeholder="No extra options"
+            aria-label={`${agent.name} start options`}
+            data-agent-args={agent.id}
+            mono
+          />
+          {line && <ResetButton label={`Clear ${agent.name} options`} onClick={() => onChange("")} />}
+        </Row>
+      </Group>
+    </div>
   );
 }
 
