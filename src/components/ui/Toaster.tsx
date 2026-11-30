@@ -24,10 +24,17 @@ const ACCENT: Record<ToastVariant, string> = {
   warning: "text-warning",
 };
 
-// Stacked transient toasts, bottom-right, clear of the 28px status bar.
+// Max cards drawn at once; the rest fold into a "+N more" chip so a burst
+// (a big drag-and-drop upload) can't grow the stack up over the title bar.
+const MAX_VISIBLE = 5;
+
+// Stacked transient toasts, bottom-right, clear of the 28px status bar and kept
+// below the 36px title bar (File / Edit / View / Help) whatever the count.
 export function Toaster() {
   const toasts = useToasts((s) => s.toasts);
   const dismiss = useToasts((s) => s.dismiss);
+  const hidden = Math.max(0, toasts.length - MAX_VISIBLE);
+  const shown = hidden ? toasts.slice(-MAX_VISIBLE) : toasts;
   // The region stays mounted even when empty so screen readers announce toasts
   // as they're added (a live region has to exist before its content changes).
   return (
@@ -58,7 +65,7 @@ function ToastCard({
   return (
     <div
       role={toast.variant === "error" ? "alert" : "status"}
-      className="anim-slide-up pointer-events-auto flex items-start gap-2.5 rounded-lg border border-border bg-bg-panel px-3 py-2.5 shadow-elev-3"
+      className="anim-slide-up pointer-events-auto flex shrink-0 items-start gap-2.5 rounded-lg border border-border bg-bg-panel px-3 py-2.5 shadow-elev-3"
     >
       <Icon size={15} className={cn("mt-0.5 shrink-0", ACCENT[toast.variant])} />
       <div className="min-w-0 flex-1">

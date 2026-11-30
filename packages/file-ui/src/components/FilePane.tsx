@@ -508,6 +508,30 @@ export function FilePane({
     }
   };
 
+  // Mouse side buttons: 4 (button 3) = Back, 5 (button 4) = Forward.
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onMouse = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      // Stop the webview's own history navigation on every phase.
+      e.preventDefault();
+      if (e.type !== "mouseup" || !sessionId) return;
+      if (e.button === 3) historyRef.current.back();
+      else historyRef.current.forward();
+    };
+    el.addEventListener("mousedown", onMouse);
+    el.addEventListener("mouseup", onMouse);
+    el.addEventListener("auxclick", onMouse);
+    return () => {
+      el.removeEventListener("mousedown", onMouse);
+      el.removeEventListener("mouseup", onMouse);
+      el.removeEventListener("auxclick", onMouse);
+    };
+  }, [sessionId]);
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
