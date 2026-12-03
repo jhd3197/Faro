@@ -43,9 +43,14 @@ export function Toaster() {
       aria-live="polite"
       aria-atomic="false"
       style={{ bottom: "calc(2.5rem + var(--tip-strip-height, 0px))" }}
-      className="pointer-events-none fixed right-3 z-toast flex w-80 max-w-[calc(100vw-1.5rem)] flex-col gap-2"
+      className="pointer-events-none fixed right-3 top-12 z-toast flex w-80 max-w-[calc(100vw-1.5rem)] flex-col justify-end gap-2 overflow-hidden"
     >
-      {toasts.map((t) => (
+      {hidden > 0 && (
+        <div className="pointer-events-auto shrink-0 self-end rounded-full border border-border bg-bg-panel px-2.5 py-0.5 text-[11px] text-text-muted shadow-elev-3">
+          +{hidden} more
+        </div>
+      )}
+      {shown.map((t) => (
         <ToastCard key={t.id} toast={t} onDismiss={() => dismiss(t.id)} />
       ))}
     </div>
