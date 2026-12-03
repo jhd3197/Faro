@@ -224,4 +224,28 @@ mod live_tests {
         assert!(!stat.ends_with(" 0"), "the date was not reset: {stat:?}");
         assert_eq!(body, "keep these bytes");
     }
+
+    /// The relative start folder "." resolves to the login's home, and its
+    /// ".." to the folder above, so the pane can climb to "/" (#111).
+    #[tokio::test]
+    #[ignore]
+    async fn relative_start_folder_resolves_to_an_absolute_path() {
+        let session = crate::transfer::live_tests::sftp_session()
+            .await
+            .expect("FARO_LIVE_SFTP");
+        let Session::Ssh(ssh) = &*session else {
+            unreachable!()
+        };
+        let fs = SftpFs::new(ssh.clone());
+        let home = ssh.exec("cd && pwd").await.unwrap().stdout.trim().to_string();
+        assert!(home.starts_with('/'), "home: {home:?}");
+        assert_eq!(fs.canonicalize(".").await.unwrap(), home);
+        let parent = fs.canonicalize("./..").await.unwrap();
+        let expected = match home.rsplit_once('/') {
+            Some(("", _)) | None => "/".to_string(),
+            Some((up, _)) => up.to_string(),
+        };
+        assert_eq!(parent, expected);
+        assert!(!fs.list_dir(&parent).await.unwrap().is_empty(), "the parent lists");
+    }
 }

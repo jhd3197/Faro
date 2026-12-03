@@ -8,8 +8,8 @@ use crate::profiles::{AuthMethod, ConnectionProfile, JumpVia, ProxyConfig, Proxy
 use crate::session::{
     ssh_connect, AuthPromptField, AuthPrompter, HostDecision, HostKeyVerifier, HostPromptKind, SshConnection,
 };
-use russh::server::{Auth, Msg, Session as ServerSession};
-use russh::{Channel, ChannelId, ChannelMsg, CryptoVec};
+use russh::server::{Auth, ChannelOpenHandle, Msg, Session as ServerSession};
+use russh::{Channel, ChannelId, ChannelMsg, ChannelOpenFailure};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -158,7 +158,6 @@ fn fnv(mut h: u64, data: &[u8]) -> u64 {
 }
 const FNV0: u64 = 0xcbf29ce484222325;
 
-#[async_trait::async_trait]
 impl russh::server::Handler for Server {
     type Error = russh::Error;
 
@@ -166,13 +165,19 @@ impl russh::server::Handler for Server {
         Ok(if password == "pw" && !user.is_empty() {
             Auth::Accept
         } else {
-            Auth::Reject { proceed_with_methods: None }
+            Auth::Reject { proceed_with_methods: None, partial_success: false }
         })
     }
 
-    async fn channel_open_session(&mut self, channel: Channel<Msg>, _: &mut ServerSession) -> Result<bool, Self::Error> {
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
         self.channels.lock().unwrap().insert(channel.id(), channel);
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     async fn channel_open_direct_tcpip(
@@ -182,16 +187,19 @@ impl russh::server::Handler for Server {
         port: u32,
         _: &str,
         _: u32,
+        reply: ChannelOpenHandle,
         _: &mut ServerSession,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         let Ok(mut tcp) = tokio::net::TcpStream::connect((host, port as u16)).await else {
-            return Ok(false);
+            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
         };
+        reply.accept().await;
         tokio::spawn(async move {
             let mut stream = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await;
         });
-        Ok(true)
+        Ok(())
     }
 
     /// `echo X` answers `X`; `blob N` streams N pseudo-random bytes; `sink`
@@ -230,10 +238,16 @@ impl russh::server::Handler for Server {
             });
         } else if cmd == "sink" {
             self.uploads.lock().unwrap().insert(ch, (0, FNV0));
+            // russh also queues every data packet on the channel's own handle
+            // and waits when that queue is full, so it must be read even
+            // though `data` does the counting.
+            if let Some(mut channel) = self.channels.lock().unwrap().remove(&ch) {
+                tokio::spawn(async move { while channel.wait().await.is_some() {} });
+            }
         } else {
             let reply = cmd.strip_prefix("echo ").unwrap_or(&cmd).to_string();
             tokio::spawn(async move {
-                let _ = handle.data(ch, CryptoVec::from_slice(reply.as_bytes())).await;
+                let _ = handle.data(ch, reply.into_bytes()).await;
                 let _ = handle.exit_status_request(ch, 0).await;
                 let _ = handle.eof(ch).await;
                 let _ = handle.close(ch).await;
@@ -252,19 +266,26 @@ impl russh::server::Handler for Server {
 
     async fn channel_eof(&mut self, ch: ChannelId, s: &mut ServerSession) -> Result<(), Self::Error> {
         if let Some((n, h)) = self.uploads.lock().unwrap().remove(&ch) {
-            s.data(ch, CryptoVec::from_slice(format!("{n} {h:x}").as_bytes()));
-            s.exit_status_request(ch, 0);
-            s.eof(ch);
-            s.close(ch);
+            let _ = s.data(ch, format!("{n} {h:x}").into_bytes());
+            let _ = s.exit_status_request(ch, 0);
+            let _ = s.eof(ch);
+            let _ = s.close(ch);
         }
         Ok(())
     }
 }
 
+/// A fresh Ed25519 host key for the test server.
+fn test_host_key() -> russh::keys::PrivateKey {
+    use ssh_key::{rand_core::OsRng, Algorithm, LineEnding, PrivateKey};
+    let pem = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap().to_openssh(LineEnding::LF).unwrap();
+    russh::keys::decode_secret_key(&pem, None).unwrap()
+}
+
 /// An SSH server on 127.0.0.1, answering until the test process ends.
 pub(crate) async fn ssh_server() -> u16 {
     let config = Arc::new(russh::server::Config {
-        keys: vec![russh_keys::key::KeyPair::generate_ed25519().unwrap()],
+        keys: vec![test_host_key()],
         auth_rejection_time: Duration::from_millis(10),
         auth_rejection_time_initial: Some(Duration::ZERO),
         ..Default::default()
@@ -608,7 +629,7 @@ async fn cloudflare_service_token_reaches_cloudflared_through_env() {
     let stream = run(&token, "tok.access:s3cr3t-value");
     let handler = crate::session::ClientHandler::for_tests("ssh.example.com", 22, Arc::new(Verifier::default()));
     let mut session = russh::client::connect_stream(config.clone(), stream, handler).await.unwrap();
-    assert!(session.authenticate_password("faro", "pw").await.unwrap());
+    assert!(session.authenticate_password("faro", "pw").await.unwrap().success());
 
     let stream = run(&token, "tok.access:a-different-secret");
     let diag = stream.diagnostics();

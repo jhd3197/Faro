@@ -31,7 +31,7 @@ use crate::profiles::{AuthMethod, ConnectionProfile, JumpVia};
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use russh::{client, Channel, ChannelMsg};
-use russh_keys::key;
+use russh::keys::{PublicKey, PublicKeyOrCertificate};
 use russh_sftp::client::SftpSession;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -500,18 +500,23 @@ impl ClientHandler {
     }
 }
 
-#[async_trait]
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &key::PublicKey,
+        server_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         self.key_check_reached.notify_one();
+        // A host certificate is checked as the plain host key it certifies
+        // (no `@cert-authority` support), as OpenSSH falls back to.
+        let server_public_key: &PublicKey = &match server_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
+            PublicKeyOrCertificate::Certificate(cert) => PublicKey::from(cert.public_key().clone()),
+        };
         let status = known_hosts::check(&self.host, self.port, server_public_key);
         let fingerprint = known_hosts::fingerprint(server_public_key);
-        let key_type = server_public_key.name().to_string();
+        let key_type = server_public_key.algorithm().as_str().to_string();
 
         let (kind, stored) = match status {
             known_hosts::HostKeyStatus::Match => return Ok(true),
@@ -1539,12 +1544,17 @@ async fn authenticate_with_agent(
     if identities.is_empty() {
         return Err(anyhow!("The agent at {path} has no keys."));
     }
+    // RSA identities sign with the best SHA-2 hash the server accepts.
+    let rsa_hash = session.best_supported_rsa_hash().await.ok().flatten().flatten();
     for id in identities {
-        let (next_agent, authed) = session.authenticate_future(username, id, agent).await;
-        agent = next_agent;
-        match authed {
-            Ok(true) => return Ok(true),
-            Ok(false) => continue,
+        let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = id else {
+            // Agent-held certificates are not offered yet.
+            continue;
+        };
+        let hash = if key.algorithm().is_rsa() { rsa_hash } else { None };
+        match session.authenticate_publickey_with(username, key, hash, &mut agent).await {
+            Ok(r) if r.success() => return Ok(true),
+            Ok(_) => continue,
             Err(e) => {
                 tracing::debug!(?e, "agent identity failed, trying next");
                 continue;
@@ -1840,7 +1850,8 @@ async fn authenticate(
             let ok = session
                 .authenticate_password(username, password)
                 .await
-                .context("password auth")?;
+                .context("password auth")?
+                .success();
             if ok {
                 true
             } else {
@@ -1856,7 +1867,7 @@ async fn authenticate(
             // absolute paths the in-app key generator writes) both load —
             // load_secret_key does no tilde expansion of its own.
             let resolved = crate::keys::expand_tilde(path);
-            let key = russh_keys::load_secret_key(&resolved, passphrase.as_deref())
+            let key = russh::keys::load_secret_key(&resolved, passphrase.as_deref())
                 .with_context(|| format!("load key {}", resolved.display()))?;
             let cert = crate::ssh_cert::load_for_key(&resolved, cert_path.as_deref(), &key)?;
             authenticate_key(session, username, Arc::new(key), cert, crate::ssh_cert::Issuer::File).await?
@@ -1872,12 +1883,9 @@ async fn authenticate(
                         "keychain entry {key_ref} is missing — the grant key may have been deleted"
                     )
                 })?;
-            let key = russh_keys::decode_secret_key(&pem, None)
+            let key = russh::keys::decode_secret_key(&pem, None)
                 .with_context(|| format!("decode key {key_ref}"))?;
-            session
-                .authenticate_publickey(username, Arc::new(key))
-                .await
-                .context("publickey auth")?
+            publickey_auth(session, username, Arc::new(key)).await?
         }
         AuthMethod::Agent => authenticate_with_agent(session, username, profile.identity_agent.as_deref()).await?,
         AuthMethod::CloudflareCert => {
@@ -1899,30 +1907,47 @@ async fn authenticate(
     Ok(())
 }
 
+/// Plain public-key auth. RSA keys sign with the strongest SHA-2 hash the
+/// server lists in `server-sig-algs` (SHA-1 `ssh-rsa` only when it lists none).
+async fn publickey_auth(
+    session: &mut client::Handle<ClientHandler>,
+    username: &str,
+    key: Arc<russh::keys::PrivateKey>,
+) -> Result<bool> {
+    let hash = if key.algorithm().is_rsa() {
+        session.best_supported_rsa_hash().await.context("publickey auth")?.flatten()
+    } else {
+        None
+    };
+    let key = russh::keys::PrivateKeyWithHashAlg::new(key, hash);
+    Ok(session.authenticate_publickey(username, key).await.context("publickey auth")?.success())
+}
+
 /// Public-key auth with `key`, offering `cert` first when there is one and
 /// falling back to the bare key, as OpenSSH does. When both are refused, the
 /// error says why the certificate likely was.
 async fn authenticate_key(
     session: &mut client::Handle<ClientHandler>,
     username: &str,
-    key: Arc<russh_keys::key::KeyPair>,
-    cert: Option<ssh_key::Certificate>,
+    key: Arc<russh::keys::PrivateKey>,
+    cert: Option<russh::keys::Certificate>,
     issuer: crate::ssh_cert::Issuer,
 ) -> Result<bool> {
     let Some(cert) = cert else {
-        return session.authenticate_publickey(username, key).await.context("publickey auth");
+        return publickey_auth(session, username, key).await;
     };
     let refused = crate::ssh_cert::refusal(&cert, username, issuer);
     if session
         .authenticate_openssh_cert(username, key.clone(), cert)
         .await
         .context("certificate auth")?
+        .success()
     {
         return Ok(true);
     }
     // A Cloudflare key exists only for its certificate.
     if issuer == crate::ssh_cert::Issuer::File
-        && session.authenticate_publickey(username, key).await.context("publickey auth")?
+        && publickey_auth(session, username, key).await?
     {
         return Ok(true);
     }
@@ -1957,7 +1982,7 @@ async fn keyboard_interactive_auth(
                 }
                 return Ok(true);
             }
-            Kbi::Failure => return Ok(false),
+            Kbi::Failure { .. } => return Ok(false),
             Kbi::InfoRequest {
                 name,
                 instructions,

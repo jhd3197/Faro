@@ -55,8 +55,7 @@ async-trait = "0.1"
 futures = "0.3"
 
 # SSH / SFTP
-russh = "0.45"
-russh-keys = "0.45"
+russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }
 russh-sftp = "2.0"
 # Native OpenSSH-format private-key writing for the in-app key generator. russh
 # can only *write* PKCS#8 PEM, which OpenSSH itself refuses to load for Ed25519
