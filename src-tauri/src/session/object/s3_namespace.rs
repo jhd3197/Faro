@@ -313,16 +313,6 @@ fn decode_listed_key(raw: &str) -> Result<String> {
         .into_owned())
 }
 
-#[cfg(test)]
-mod listed_key_tests {
-    #[test]
-    fn plus_is_a_space_and_percent_2b_is_a_plus() {
-        assert_eq!(super::decode_listed_key("reports/Q1+final.pdf").unwrap(), "reports/Q1 final.pdf");
-        assert_eq!(super::decode_listed_key("a%2Bb+c%20d").unwrap(), "a+b c d");
-        assert_eq!(super::decode_listed_key("caf%C3%A9.txt").unwrap(), "café.txt");
-    }
-}
-
 /// Run an object_store signer (it signs an `http::Request`) over a reqwest
 /// request: the method, URL, headers and body are copied in, and the headers
 /// the signer adds are copied back.
@@ -338,4 +328,14 @@ pub(super) fn sign_reqwest(
     sign(&mut http).context("sign the request")?;
     *request.headers_mut() = http.headers().clone();
     Ok(())
+}
+
+#[cfg(test)]
+mod listed_key_tests {
+    #[test]
+    fn plus_is_a_space_and_percent_2b_is_a_plus() {
+        assert_eq!(super::decode_listed_key("reports/Q1+final.pdf").unwrap(), "reports/Q1 final.pdf");
+        assert_eq!(super::decode_listed_key("a%2Bb+c%20d").unwrap(), "a+b c d");
+        assert_eq!(super::decode_listed_key("caf%C3%A9.txt").unwrap(), "café.txt");
+    }
 }

@@ -202,7 +202,7 @@ impl RemoteFs for ObjectFs {
             let modified = obj.last_modified.timestamp();
             out.push(entry_for_object(
                 obj.location.as_ref(),
-                obj.size as u64,
+                obj.size,
                 Some(modified),
                 obj.e_tag.clone(),
             ));

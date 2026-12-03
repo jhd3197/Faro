@@ -805,7 +805,7 @@ async fn name_object(
         if !matcher.matches(name) || !compiled.filters.passes(name) {
             continue;
         }
-        hits.push(SearchHit::name(format!("/{key}"), rel, false, meta.size as u64));
+        hits.push(SearchHit::name(format!("/{key}"), rel, false, meta.size));
     }
     Ok(hits)
 }
