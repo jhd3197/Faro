@@ -75,9 +75,10 @@ where
             .parse()
             .context("parse noise params")?,
         )
-        .local_private_key(local_private);
+        .local_private_key(local_private)
+        .context("set noise local key")?;
         if let Auth::Pairing { psk } = &auth {
-            builder = builder.psk(3, psk);
+            builder = builder.psk(3, psk).context("set noise psk")?;
         }
         let mut hs = match role {
             Role::Initiator => builder.build_initiator(),

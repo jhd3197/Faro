@@ -277,8 +277,8 @@ impl russh::server::Handler for Server {
 
 /// A fresh Ed25519 host key for the test server.
 fn test_host_key() -> russh::keys::PrivateKey {
-    use ssh_key::{rand_core::OsRng, Algorithm, LineEnding, PrivateKey};
-    let pem = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap().to_openssh(LineEnding::LF).unwrap();
+    use ssh_key::{Algorithm, LineEnding, PrivateKey};
+    let pem = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap().to_openssh(LineEnding::LF).unwrap();
     russh::keys::decode_secret_key(&pem, None).unwrap()
 }
 

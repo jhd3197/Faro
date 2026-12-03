@@ -13,6 +13,7 @@
 //!      Drop tears down the watcher when the AppState goes away.
 
 #[cfg(windows)]
+use object_store::ObjectStoreExt as _;
 use crate::proc::NoConsoleWindow;
 use crate::session::Session;
 use anyhow::{Context, Result};

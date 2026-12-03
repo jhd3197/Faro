@@ -620,10 +620,10 @@ fn cert_lab() -> CertLab {
 impl CertLab {
     /// A certificate for `public`, signed by the lab CA.
     fn sign(&self, public: ssh_key::public::KeyData, principals: &[&str], valid_for: i64) -> String {
-        use ssh_key::{certificate, rand_core::OsRng};
+        use ssh_key::{certificate};
         let now = now() as u64;
         let before = (now as i64 + valid_for) as u64;
-        let mut b = certificate::Builder::new_with_random_nonce(&mut OsRng, public, now - 120, before).unwrap();
+        let mut b = certificate::Builder::new_with_random_nonce(&mut rand_10::rng(), public, now - 120, before).unwrap();
         b.cert_type(certificate::CertType::User).unwrap().key_id("faro-live").unwrap();
         for p in principals {
             b.valid_principal(*p).unwrap();
@@ -634,10 +634,10 @@ impl CertLab {
     /// What `cloudflared access ssh-gen` hands out: a SEC1 P-256 key and its
     /// certificate.
     fn ssh_gen_pair(&self, principals: &[&str], valid_for: i64) -> (String, String) {
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
-        let secret = p256::SecretKey::random(&mut ssh_key::rand_core::OsRng);
-        let point = secret.public_key().to_encoded_point(false);
-        let public = ssh_key::public::KeyData::Ecdsa(ssh_key::public::EcdsaPublicKey::from_sec1_bytes(point.as_bytes()).unwrap());
+        use p256::elliptic_curve::Generate;
+        let secret = p256::SecretKey::generate_from_rng(&mut rand_10::rng());
+        let point = secret.public_key().to_sec1_bytes();
+        let public = ssh_key::public::KeyData::Ecdsa(ssh_key::public::EcdsaPublicKey::from_sec1_bytes(&point).unwrap());
         let pem = secret.to_sec1_pem(p256::pkcs8::LineEnding::LF).unwrap().to_string();
         (pem, self.sign(public, principals, valid_for))
     }
@@ -678,10 +678,10 @@ fn expect_err(r: Result<crate::session::SshConnection>) -> String {
 #[tokio::test]
 #[ignore = "needs scripts/cert-lab.yml"]
 async fn live_cert_key_file_with_certificate() {
-    use ssh_key::{rand_core::OsRng, Algorithm, LineEnding, PrivateKey};
+    use ssh_key::{Algorithm, LineEnding, PrivateKey};
     let lab = cert_lab();
     let dir = scratch("live-cert-key");
-    let user = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let user = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
     let key = dir.join("id_ed25519");
     std::fs::write(&key, user.to_openssh(LineEnding::LF).unwrap()).unwrap();
     let key_auth = |cert: Option<&std::path::Path>| crate::profiles::AuthMethod::Key {
@@ -718,7 +718,7 @@ async fn live_cert_key_file_with_certificate() {
 
     // RSA: russh can only offer `ssh-rsa-cert-v01` (SHA-1), which OpenSSH
     // refuses. The error has to say so rather than blame the CA.
-    let rsa = PrivateKey::from(ssh_key::private::RsaKeypair::random(&mut OsRng, 2048).unwrap());
+    let rsa = PrivateKey::from(ssh_key::private::RsaKeypair::random(&mut rand_10::rng(), 2048).unwrap());
     let rsa_key = dir.join("id_rsa");
     std::fs::write(&rsa_key, rsa.to_openssh(LineEnding::LF).unwrap()).unwrap();
     std::fs::write(dir.join("id_rsa-cert.pub"), lab.sign(rsa.public_key().key_data().clone(), &["jane.doe"], 600)).unwrap();
@@ -789,7 +789,7 @@ async fn live_cert_cloudflare_short_lived_certificate() {
 #[ignore = "needs scripts/cf-setup-lab.yml and the cert lab CA"]
 async fn live_cf_login_listed_people_policy_and_restore() {
     use crate::cf_login::*;
-    use ssh_key::{rand_core::OsRng, Algorithm, LineEnding, PrivateKey};
+    use ssh_key::{Algorithm, LineEnding, PrivateKey};
     let lab = cert_lab();
     let port: u16 = std::env::var("FARO_LIVE_CF_LOGIN").expect("FARO_LIVE_CF_LOGIN=host:port").rsplit(':').next().unwrap().parse().unwrap();
     let ca_pub = lab.ca.public_key().to_openssh().unwrap();
@@ -807,7 +807,7 @@ async fn live_cf_login_listed_people_policy_and_restore() {
     // Certificates for jane.doe and ana, as key files.
     let dir = scratch("live-cf-login");
     let cert_login = |who: &'static str| {
-        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let key = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
         let path = dir.join(format!("id_{who}"));
         std::fs::write(&path, key.to_openssh(LineEnding::LF).unwrap()).unwrap();
         std::fs::write(dir.join(format!("id_{who}-cert.pub")), lab.sign(key.public_key().key_data().clone(), &[who], 3600)).unwrap();

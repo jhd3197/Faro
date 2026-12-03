@@ -21,7 +21,7 @@ use russh::keys::PublicKey;
 use russh::keys::PublicKeyBase64;
 use serde::{Deserialize, Serialize};
 use ssh_key::private::{KeypairData, RsaKeypair};
-use ssh_key::rand_core::OsRng;
+
 use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey};
 use std::path::{Path, PathBuf};
 
@@ -144,7 +144,7 @@ pub fn generate(req: &GenerateKeyRequest) -> Result<GeneratedKey> {
         .filter(|c| !c.is_empty())
         .unwrap_or("");
 
-    let mut rng = OsRng;
+    let mut rng = rand_10::rng();
     let key = match req.key_type {
         KeyType::Ed25519 => {
             let mut k = PrivateKey::random(&mut rng, Algorithm::Ed25519)
@@ -207,7 +207,7 @@ pub fn generate(req: &GenerateKeyRequest) -> Result<GeneratedKey> {
 /// and stores the private half straight into the OS keychain. CPU-bound, so
 /// callers run this on the blocking pool.
 pub fn generate_ed25519_in_memory(comment: &str) -> Result<(String, String)> {
-    let mut rng = OsRng;
+    let mut rng = rand_10::rng();
     let mut key = PrivateKey::random(&mut rng, Algorithm::Ed25519)
         .map_err(|e| anyhow!("generating Ed25519 key: {e}"))?;
     key.set_comment(comment);

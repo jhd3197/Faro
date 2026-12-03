@@ -14,6 +14,7 @@
 //! the real runner (`run_job`) the way the app does, minus
 //! the UI, and checks the bytes on both ends.
 
+use object_store::ObjectStoreExt as _;
 use super::*;
 use crate::profiles::{AuthMethod, ConnectionProfile};
 use sha2::{Digest, Sha256};

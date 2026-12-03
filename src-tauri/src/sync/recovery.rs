@@ -450,7 +450,7 @@ mod tests {
 
     #[tokio::test]
     async fn flat_object_store_recovery_needs_no_physical_directories() {
-        use object_store::ObjectStore;
+        use object_store::ObjectStoreExt;
         let store = std::sync::Arc::new(object_store::memory::InMemory::new());
         store
             .put(

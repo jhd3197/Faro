@@ -1,3 +1,4 @@
+use object_store::ObjectStoreExt as _;
 use super::{Capabilities, ChangeSignal, DirEntry, FileKind, RemoteFs};
 use crate::session::ObjectSession;
 use anyhow::{anyhow, Context, Result};
