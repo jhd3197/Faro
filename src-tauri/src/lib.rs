@@ -696,6 +696,7 @@ pub fn run() {
             commands::list_directory,
             commands::browse_directory,
             commands::capabilities,
+            commands::resolve_path,
             commands::read_file_preview,
             commands::read_file_head,
             preview::preview_thumbnail,

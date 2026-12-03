@@ -858,6 +858,18 @@ pub async fn capabilities(
     Ok(fs.capabilities())
 }
 
+/// Absolute form of a relative remote path (SFTP's "." home). Lets the file
+/// pane climb above a relative starting folder.
+#[tauri::command]
+pub async fn resolve_path(
+    session_id: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let fs = fs_for(&session_id, &state).await?;
+    fs.canonicalize(&path).await.map_err(err)
+}
+
 /// Largest local file we'll slurp for an image thumbnail. Beyond this the grid
 /// falls back to a type icon rather than reading a huge file into memory.
 const MAX_PREVIEW_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB

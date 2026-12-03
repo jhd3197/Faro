@@ -165,6 +165,17 @@ impl RemoteFs for SftpFs {
             change_signal: ChangeSignal::MtimeSize,
         }
     }
+
+    async fn canonicalize(&self, path: &str) -> Result<String> {
+        self.session
+            .with_sftp(|sftp_cell| async move {
+                let sftp = sftp_cell.lock().await;
+                sftp.canonicalize(path)
+                    .await
+                    .with_context(|| format!("sftp realpath {path}"))
+            })
+            .await
+    }
 }
 
 #[cfg(all(test, unix))]

@@ -386,6 +386,9 @@ export const ipc = {
 
   capabilities: (sessionId: SessionId) =>
     invoke<Capabilities>("capabilities", { sessionId }),
+  // Absolute form of a relative remote path ("." / ".."). SFTP only.
+  resolvePath: (sessionId: SessionId, path: string) =>
+    invoke<string>("resolve_path", { sessionId, path }),
 
   // Base64 of a small local file, for image thumbnails in the grid view.
   readFilePreview: (sessionId: SessionId, path: string) =>
