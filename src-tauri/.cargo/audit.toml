@@ -1,0 +1,11 @@
+# cargo audit settings for CI (`cargo audit` in src-tauri). Every ignored
+# advisory needs a reason here; drop the entry once the dependency moves.
+
+[advisories]
+ignore = [
+    # rsa 0.9 (Marvin): timing side channel in private-key operations. Faro
+    # only verifies OpenPGP signatures with public keys
+    # (managed_tools::openpgp); private keys appear in its tests only. The
+    # fixed rsa 0.10 needs the digest 0.11 hash crates.
+    "RUSTSEC-2023-0071",
+]

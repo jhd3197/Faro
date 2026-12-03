@@ -55,21 +55,18 @@ async-trait = "0.1"
 futures = "0.3"
 
 # SSH / SFTP
-russh = "0.45"
-russh-keys = "0.45"
+russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }
 russh-sftp = "2.0"
 # Native OpenSSH-format private-key writing for the in-app key generator. russh
 # can only *write* PKCS#8 PEM, which OpenSSH itself refuses to load for Ed25519
 # ("error in libcrypto") — so a key generated via russh wouldn't work with
 # ssh/ssh-keygen. ssh-key writes real `-----BEGIN OPENSSH PRIVATE KEY-----`
 # files (encrypted with bcrypt-pbkdf + aes256-ctr like ssh-keygen does), which
-# both OpenSSH and russh's own loader read back. Already in the tree as a russh
-# transitive dep; pulled directly here for the generator.
-ssh-key = { version = "0.6", features = ["ed25519", "rsa", "encryption", "getrandom"] }
-# `cloudflared access ssh-gen` writes its short-lived key as a SEC1
-# `EC PRIVATE KEY` PEM, which russh can't read; p256 re-encodes it as PKCS#8.
-# Already in the tree through russh-keys.
-p256 = { version = "0.13", features = ["pem", "pkcs8"] }
+# both OpenSSH and russh's own loader read back. Pinned to the exact version
+# russh uses so there is one ssh-key in the tree (its types cross into russh).
+ssh-key = { version = "=0.7.0-rc.12", features = ["ed25519", "rsa", "encryption", "getrandom"] }
+# ssh-key 0.7 takes a rand_core 0.10 RNG; rand 0.10 is already in the tree via russh.
+rand_10 = { package = "rand", version = "0.10" }
 
 # Faro Agent (Faro-to-Faro remote control) — shared wire protocol + encrypted
 # channel. mdns-sd powers LAN discovery of paired daemons. faro-agentd (a lib
@@ -95,18 +92,18 @@ encoding_rs = "0.8"
 
 # S3 / R2 / B2 — Apache Arrow's polymorphic object_store crate. The same crate
 # backs Azure Blob (`azure` feature) and native Google Cloud Storage (`gcp`).
-object_store = { version = "0.11", features = ["aws", "azure", "gcp"] }
+object_store = { version = "0.14", features = ["aws", "azure", "gcp"] }
 bytes = "1"
 
 # Importers — quick-xml for FileZilla's sitemanager.xml.
-quick-xml = { version = "0.36", features = ["serialize"] }
+quick-xml = { version = "0.42", features = ["serialize"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 # Shared connection index (faro.db). The `bundled` feature compiles SQLite from
 # source so there's no system-SQLite dependency. One DB under app_data_dir holds
 # per-feature tables (sync_state today; scan_cache / search_index / diff_hash
 # later). See docs/plans/3_scan-index-foundation.md.
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 # Misc
 anyhow = "1"
@@ -165,7 +162,7 @@ rsa = { version = "0.9", features = ["sha2"] }
 
 # Compress / extract for local files (issue #62). Both were already in the
 # tree transitively; zip gains Deflate through the flate2 above.
-zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 tar = "0.4"
 portable-pty = "0.9"
 
@@ -214,6 +211,8 @@ openssl = { version = "0.10", features = ["vendored"] }
 [dev-dependencies]
 # Paused-clock tokio tests for the transfer token bucket (Plan 17).
 tokio = { version = "1", features = ["test-util"] }
+# Writes the SEC1 `EC PRIVATE KEY` PEM that `cloudflared access ssh-gen` does.
+p256 = { version = "0.14", features = ["pem", "pkcs8"] }
 
 [features]
 default = ["custom-protocol", "virtualfs"]

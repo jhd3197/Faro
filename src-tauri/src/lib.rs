@@ -39,6 +39,7 @@ pub mod dedupe;
 pub mod diff;
 pub mod error;
 pub mod fsutil;
+mod xml_text;
 pub mod fileindex;
 mod diskscan;
 mod docker;
@@ -696,6 +697,7 @@ pub fn run() {
             commands::list_directory,
             commands::browse_directory,
             commands::capabilities,
+            commands::resolve_path,
             commands::read_file_preview,
             commands::read_file_head,
             preview::preview_thumbnail,

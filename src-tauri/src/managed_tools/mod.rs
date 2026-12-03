@@ -414,7 +414,8 @@ fn unpack(archive: &Path, asset: &str, program: &str, staged: &Path) -> Result<O
             if entry.is_dir() {
                 continue;
             }
-            let base = entry.name().rsplit(['/', '\\']).next().unwrap_or("").to_string();
+            let entry_name = entry.name().context("read the .zip")?.into_owned();
+            let base = entry_name.rsplit(['/', '\\']).next().unwrap_or("").to_string();
             if base == exe && !found {
                 let mut out = std::fs::File::create(staged).with_context(|| format!("write {}", staged.display()))?;
                 std::io::copy(&mut (&mut entry).take(MAX_DOWNLOAD), &mut out).context("unpack the .zip")?;

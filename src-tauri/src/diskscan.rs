@@ -532,7 +532,7 @@ async fn scan_object(
         if rel.is_empty() {
             continue; // a marker object for the prefix itself
         }
-        let size = meta.size as u64;
+        let size = meta.size;
         bytes += size;
         tree.files.insert(
             rel,

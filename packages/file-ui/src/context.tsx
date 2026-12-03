@@ -29,6 +29,9 @@ export interface FileSystemAdapter {
   /** Optional display-only listing. The pane shows a persistent warning when
    * entries were skipped. Operational callers must keep using listDirectory. */
   browseDirectory?(sessionId: SessionId, path: string): Promise<DirectoryListing>;
+  /** Optional: absolute form of a relative path ("." / ".."), so the pane can
+   *  climb above a relative starting folder. Rejects when unsupported. */
+  resolvePath?(sessionId: SessionId, path: string): Promise<string>;
   /** Which operations this backend supports (hides chmod/mkdir for object stores). */
   capabilities(sessionId: SessionId): Promise<Capabilities>;
   rename(sessionId: SessionId, from: string, to: string): Promise<void>;

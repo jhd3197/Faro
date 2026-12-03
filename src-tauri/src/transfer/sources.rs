@@ -1,6 +1,7 @@
 //! One [`RangeSource`] per backend (Plan 24 Phase 3), plus what each knows
 //! about the remote file's identity (Phase 4).
 
+use object_store::ObjectStoreExt as _;
 use super::ranged::{Flow, RangeSink, RangeSource, UNBOUNDED};
 use super::retry::{RemoteChanged, RetryAfter};
 use crate::session::{
@@ -529,9 +530,9 @@ impl RangeSource for ObjectSource {
     async fn read_range(&self, offset: u64, len: u64, sink: &mut RangeSink) -> Result<()> {
         use object_store::{GetOptions, GetRange};
         let range = if len == UNBOUNDED {
-            (offset > 0).then_some(GetRange::Offset(offset as usize))
+            (offset > 0).then_some(GetRange::Offset(offset))
         } else {
-            Some(GetRange::Bounded(offset as usize..(offset + len) as usize))
+            Some(GetRange::Bounded(offset..offset + len))
         };
         let opts = GetOptions {
             range,
