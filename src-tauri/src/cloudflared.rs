@@ -346,7 +346,7 @@ pub async fn ssh_gen(
     bin: &Path,
     hostname: &str,
     on_url: impl Fn(String) + Send + Sync + Clone + 'static,
-) -> Result<(russh_keys::key::KeyPair, ssh_key::Certificate)> {
+) -> Result<(russh::keys::PrivateKey, russh::keys::Certificate)> {
     let dir = crate::ssh_cert::cloudflared_dir().context("couldn't find the home folder cloudflared writes to")?;
     ssh_gen_in(bin, hostname, &dir, on_url).await
 }
@@ -357,7 +357,7 @@ async fn ssh_gen_in(
     hostname: &str,
     dir: &Path,
     on_url: impl Fn(String) + Send + Sync + Clone + 'static,
-) -> Result<(russh_keys::key::KeyPair, ssh_key::Certificate)> {
+) -> Result<(russh::keys::PrivateKey, russh::keys::Certificate)> {
     let turn = ssh_gen_turn(hostname);
     let _turn = turn.lock().await;
     let mut attempt = 0;

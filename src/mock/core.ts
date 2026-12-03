@@ -305,6 +305,9 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
       // window.__listDelay (ms) slows listings so the deferred skeleton shows.
       { const ms = Number((window as unknown as { __listDelay?: number }).__listDelay) || 0; if (ms) await new Promise((r) => setTimeout(r, ms)); }
       return { entries: vfs.list(a.sessionId, a.path), skippedEntries: 0 };
+    case "resolve_path":
+      // Mock paths are already absolute; a relative root resolves to "/".
+      return "/";
     case "capabilities":
       return data.capabilities(a.sessionId);
     case "read_file_preview":
@@ -405,6 +408,11 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
         { id: "gemini", name: "Gemini CLI", installed: false, installUrl: "https://github.com/google-gemini/gemini-cli" },
         { id: "kimi", name: "Kimi Code", installed: false, installUrl: "https://moonshotai.github.io/kimi-code/" },
       ];
+    case "local_agent_help":
+      // Codex here is a version without web search, so its chip is hidden.
+      return a.agent === "codex"
+        ? "--dangerously-bypass-approvals-and-sandbox --approve-for-me --ask-for-approval --sandbox --no-alt-screen"
+        : "";
     case "list_local_shells":
       return [
         { id: "pwsh", name: "PowerShell", program: "pwsh.exe", args: ["-NoLogo"] },

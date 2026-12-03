@@ -26,6 +26,7 @@
 //! [`SearchManager`] all drive the same engine. Symlinks are skipped, exactly as
 //! the walk already skips them.
 
+use object_store::ObjectStoreExt as _;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -804,7 +805,7 @@ async fn name_object(
         if !matcher.matches(name) || !compiled.filters.passes(name) {
             continue;
         }
-        hits.push(SearchHit::name(format!("/{key}"), rel, false, meta.size as u64));
+        hits.push(SearchHit::name(format!("/{key}"), rel, false, meta.size));
     }
     Ok(hits)
 }

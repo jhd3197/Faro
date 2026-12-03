@@ -11,6 +11,7 @@
 // Saved profiles are read from the same on-disk store the GUI uses, so
 // connections you set up in the app are immediately scriptable.
 
+use object_store::ObjectStoreExt as _;
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};

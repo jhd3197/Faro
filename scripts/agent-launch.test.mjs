@@ -92,6 +92,17 @@ test("opening an AI agent on a connection", { timeout: 300_000, skip: !CHROME &&
       }
       throw new Error(`no menu item "${label}"`);
     };
+    // A pick made while the menu is still animating in can be lost: open it
+    // again until the confirm dialog shows.
+    const pickUntilDialog = async (label) => {
+      for (let i = 0; i < 5; i++) {
+        await openMenu();
+        await pick(label);
+        if (await page.waitForSelector('[data-testid="confirm-dialog"]', { timeout: 3_000 }).then(() => true, () => false)) return;
+        await page.keyboard.press("Escape");
+      }
+      await page.waitForSelector('[data-testid="confirm-dialog"]', { timeout: 3_000 });
+    };
     const agentTabs = () =>
       demo(() =>
         window.__demo.useTerminals
@@ -110,9 +121,7 @@ test("opening an AI agent on a connection", { timeout: 300_000, skip: !CHROME &&
 
     await t.test("a connection without agent access asks first; No opens nothing", async () => {
       await demo((id) => window.__demo.useBridge.getState().setSessionAccess(id, false), sid);
-      await openMenu();
-      await pick("Claude Code on this server");
-      await page.waitForSelector('[data-testid="confirm-dialog"]');
+      await pickUntilDialog("Claude Code on this server");
       const text = await page.$eval('[data-testid="confirm-dialog"]', (e) => e.textContent);
       assert.match(text, /Open Claude Code on /);
       assert.match(text, /Nothing is installed on the server/);
@@ -125,9 +134,7 @@ test("opening an AI agent on a connection", { timeout: 300_000, skip: !CHROME &&
     });
 
     await t.test("Yes allows the connection and opens the agent in a local tab", async () => {
-      await openMenu();
-      await pick("Claude Code on this server");
-      await page.waitForSelector('[data-testid="confirm-dialog"]');
+      await pickUntilDialog("Claude Code on this server");
       const buttons = await page.$$('[data-testid="confirm-dialog"] button');
       for (const b of buttons) {
         if ((await b.evaluate((e) => e.textContent.trim())) === "Open agent") await b.click();

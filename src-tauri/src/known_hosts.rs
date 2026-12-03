@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use russh_keys::key::PublicKey;
-use russh_keys::PublicKeyBase64;
+use russh::keys::PublicKey;
+use russh::keys::PublicKeyBase64;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;

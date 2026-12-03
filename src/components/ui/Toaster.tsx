@@ -1,4 +1,5 @@
 import { CheckCircle2, AlertCircle, Info, AlertTriangle, X, ExternalLink } from "lucide-react";
+import { useEffect, useRef } from "react";
 import {
   followToastAction,
   toastDetails,
@@ -24,23 +25,52 @@ const ACCENT: Record<ToastVariant, string> = {
   warning: "text-warning",
 };
 
-// Stacked transient toasts, bottom-right, clear of the 28px status bar.
+// At most this many cards at once. Older ones fold into a "+N more" chip so a
+// burst (a big drag-and-drop upload) can't grow the stack over the title bar.
+const MAX_VISIBLE = 5;
+
+// Stacked transient toasts, bottom-right, clear of the 28px status bar and
+// never above the 36px title bar, however many there are.
 export function Toaster() {
   const toasts = useToasts((s) => s.toasts);
   const dismiss = useToasts((s) => s.dismiss);
+  const older = toasts.slice(0, Math.max(0, toasts.length - MAX_VISIBLE));
+  const shown = toasts.slice(older.length);
+  // A new toast scrolls into view when the stack is taller than its room.
+  const regionRef = useRef<HTMLDivElement>(null);
+  const newest = toasts[toasts.length - 1]?.id;
+  useEffect(() => {
+    const el = regionRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [newest]);
   // The region stays mounted even when empty so screen readers announce toasts
   // as they're added (a live region has to exist before its content changes).
   return (
     <div
+      ref={regionRef}
       role="status"
       aria-live="polite"
       aria-atomic="false"
-      style={{ bottom: "calc(2.5rem + var(--tip-strip-height, 0px))" }}
-      className="pointer-events-none fixed right-3 z-toast flex w-80 max-w-[calc(100vw-1.5rem)] flex-col gap-2"
+      style={{ bottom: "calc(2.5rem + var(--tip-strip-height, 0px))", top: "2.75rem" }}
+      className="pointer-events-none fixed right-3 z-toast flex w-80 max-w-[calc(100vw-1.5rem)] flex-col overflow-y-auto overscroll-contain [scrollbar-width:none]"
     >
-      {toasts.map((t) => (
-        <ToastCard key={t.id} toast={t} onDismiss={() => dismiss(t.id)} />
-      ))}
+      {/* mt-auto keeps the stack at the bottom; when the cards are taller than
+          the room they scroll inside it and the "+N more" chip stays on top. */}
+      <div className="mt-auto flex flex-col gap-2">
+        {older.length > 0 && (
+          <button
+            type="button"
+            onClick={() => older.forEach((t) => dismiss(t.id))}
+            title="Dismiss the older notifications"
+            className="pointer-events-auto sticky top-0 z-10 shrink-0 self-end rounded-full border border-border bg-bg-panel px-2.5 py-0.5 text-[11px] text-text-muted shadow-elev-3 hover:text-text"
+          >
+            +{older.length} more
+          </button>
+        )}
+        {shown.map((t) => (
+          <ToastCard key={t.id} toast={t} onDismiss={() => dismiss(t.id)} />
+        ))}
+      </div>
     </div>
   );
 }
@@ -58,7 +88,7 @@ function ToastCard({
   return (
     <div
       role={toast.variant === "error" ? "alert" : "status"}
-      className="anim-slide-up pointer-events-auto flex items-start gap-2.5 rounded-lg border border-border bg-bg-panel px-3 py-2.5 shadow-elev-3"
+      className="anim-slide-up pointer-events-auto flex shrink-0 items-start gap-2.5 rounded-lg border border-border bg-bg-panel px-3 py-2.5 shadow-elev-3"
     >
       <Icon size={15} className={cn("mt-0.5 shrink-0", ACCENT[toast.variant])} />
       <div className="min-w-0 flex-1">

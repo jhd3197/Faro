@@ -386,6 +386,9 @@ export const ipc = {
 
   capabilities: (sessionId: SessionId) =>
     invoke<Capabilities>("capabilities", { sessionId }),
+  // Absolute form of a relative remote path ("." / ".."). SFTP only.
+  resolvePath: (sessionId: SessionId, path: string) =>
+    invoke<string>("resolve_path", { sessionId, path }),
 
   // Base64 of a small local file, for image thumbnails in the grid view.
   readFilePreview: (sessionId: SessionId, path: string) =>
@@ -453,6 +456,8 @@ export const ipc = {
 
   /** AI agent CLIs on this machine, installed or not. */
   listLocalAgents: () => invoke<LocalAgent[]>("list_local_agents"),
+  /** What an installed agent prints for `--help`. */
+  localAgentHelp: (agent: string) => invoke<string>("local_agent_help", { agent }),
   /** Open connections, for a window without the app's connection list. */
   listOpenSessions: () => invoke<OpenSession[]>("list_open_sessions"),
 

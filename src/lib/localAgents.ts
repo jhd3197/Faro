@@ -61,6 +61,19 @@ export function useLocalAgents(): LocalAgent[] {
   return agents;
 }
 
+const helps = new Map<string, Promise<string | null>>();
+
+/** An installed agent's `--help` text, read once per launch. Null when it
+ *  couldn't be read. */
+export function localAgentHelp(agentId: string): Promise<string | null> {
+  let p = helps.get(agentId);
+  if (!p) {
+    p = ipc.localAgentHelp(agentId).catch(() => null);
+    helps.set(agentId, p);
+  }
+  return p;
+}
+
 // ---- What the agent may do ----------------------------------------------
 
 /** The choices the launch question offers. `keep` leaves the connection's

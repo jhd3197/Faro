@@ -97,7 +97,7 @@ pub fn classify(e: &anyhow::Error) -> Verdict {
                 | O::NotModified { .. }
                 | O::InvalidPath { .. }
                 | O::NotSupported { .. }
-                | O::NotImplemented
+                | O::NotImplemented { .. }
                 | O::AlreadyExists { .. }
                 | O::UnknownConfigurationKey { .. } => Fatal,
                 _ => by_message(&e.to_string()),

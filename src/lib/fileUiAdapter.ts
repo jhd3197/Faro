@@ -131,6 +131,7 @@ export const tauriFileSystem: FileSystemAdapter = {
   listDirectory: (sessionId, path) => ipc.listDirectory(sessionId, path),
   browseDirectory: (sessionId, path) => ipc.browseDirectory(sessionId, path),
   capabilities: (sessionId) => ipc.capabilities(sessionId),
+  resolvePath: (sessionId, path) => ipc.resolvePath(sessionId, path),
   rename: (sessionId, from, to) => ipc.renamePath(sessionId, from, to),
   remove: (sessionId, path, recursive) =>
     ipc.deletePath(sessionId, path, recursive),

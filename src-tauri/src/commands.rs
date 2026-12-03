@@ -858,6 +858,18 @@ pub async fn capabilities(
     Ok(fs.capabilities())
 }
 
+/// Absolute form of a relative remote path (SFTP's "." home). Lets the file
+/// pane climb above a relative starting folder.
+#[tauri::command]
+pub async fn resolve_path(
+    session_id: String,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let fs = fs_for(&session_id, &state).await?;
+    fs.canonicalize(&path).await.map_err(err)
+}
+
 /// Largest local file we'll slurp for an image thumbnail. Beyond this the grid
 /// falls back to a type icon rather than reading a huge file into memory.
 const MAX_PREVIEW_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
@@ -944,8 +956,11 @@ pub async fn open_terminal(
                 .ok_or_else(|| "That connection is no longer open".to_string())?;
             let bridge = state.bridge.status().await;
             let data_dir = app_data_dir(&app).map_err(err)?;
-            let launch = crate::local_agents::prepare(agent, sess.profile(), target, &bridge, &data_dir)
-                .map_err(err)?;
+            let saved = state.db.settings_get(crate::local_agents::START_ARGS_SETTING).ok().flatten();
+            let extra = crate::local_agents::start_args(saved.as_deref(), agent);
+            let launch =
+                crate::local_agents::prepare(agent, sess.profile(), target, &bridge, &data_dir, &extra)
+                    .map_err(err)?;
             let cwd = Some(launch.cwd.to_string_lossy().into_owned());
             return state
                 .ptys
@@ -1088,6 +1103,12 @@ pub async fn list_open_sessions(state: State<'_, AppState>) -> Result<Vec<OpenSe
         .collect();
     out.sort_by_key(|a| a.name.to_lowercase());
     Ok(out)
+}
+
+/// The `--help` text of one installed AI agent.
+#[tauri::command]
+pub async fn local_agent_help(agent: String) -> Result<String, String> {
+    crate::local_agents::help(&agent).await.map_err(err)
 }
 
 /// AI agents on this machine that can be opened against a connection.

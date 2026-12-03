@@ -205,6 +205,10 @@ interface SettingsState {
   terminalSuggestions: boolean;
   /** Open an AI agent in its own window instead of a terminal tab. */
   agentOwnWindow: boolean;
+  /** Extra start options per AI agent, by agent id, as typed
+   *  (`{ claude: "--dangerously-skip-permissions" }`). The backend reads this
+   *  when it starts the agent. */
+  agentStartArgs: Record<string, string>;
   terminalCursorStyle: "block" | "bar" | "underline";
   terminalCursorBlink: boolean;
   /** Line height as a multiple of the font size (1 = tight). */
@@ -405,6 +409,7 @@ const DEFAULTS: Persisted = {
   terminalCopyOnSelect: true,
   terminalSuggestions: true,
   agentOwnWindow: false,
+  agentStartArgs: {},
   terminalCursorStyle: "block",
   terminalCursorBlink: true,
   terminalLineHeight: 1,

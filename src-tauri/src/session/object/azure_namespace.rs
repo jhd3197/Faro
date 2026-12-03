@@ -159,7 +159,7 @@ impl AzureNamespace {
             object_store::Error::Generic { source, .. } => anyhow::anyhow!("{source}"),
             other => other.into(),
         })?;
-        AzureAuthorizer::new(&credential, &self.account).authorize(&mut request);
+        super::s3_namespace::sign_reqwest(&mut request, |r| AzureAuthorizer::new(&credential, &self.account).try_authorize(r))?;
         let response = self
             .client
             .execute(request)

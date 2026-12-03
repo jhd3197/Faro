@@ -508,6 +508,29 @@ export function FilePane({
     }
   };
 
+  // Mouse side buttons walk the same history as the toolbar and shortcuts:
+  // button 3 (4th) = Back, button 4 (5th) = Forward. Every phase is
+  // cancelled so the webview never runs its own page-history navigation.
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onMouse = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.type !== "mouseup" || !sessionId) return;
+      if (e.button === 3) historyRef.current.back();
+      else historyRef.current.forward();
+    };
+    const phases = ["mousedown", "mouseup", "auxclick"] as const;
+    for (const t of phases) el.addEventListener(t, onMouse);
+    return () => {
+      for (const t of phases) el.removeEventListener(t, onMouse);
+    };
+  }, [sessionId]);
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -725,17 +748,32 @@ export function FilePane({
     return () => ro.disconnect();
   }, []);
 
+  const pathRef = useRef(path);
+  pathRef.current = path;
   const goUp = () => {
     const isWin = isWindowsPath(path);
     const isUnc = path.startsWith("\\\\");
     // Relative POSIX path (e.g. "." / "./public_html" — the SFTP default
-    // home): going up must stay relative, and the relative root itself has
-    // no parent to go to.
+    // home): going up stays relative while there is a relative parent. At
+    // the relative root, ask the server where ".." is so the pane can keep
+    // climbing to "/" (#111).
     const isRelative = !isWin && !path.startsWith("/");
     const parts = path.split(pathSplitter(path)).filter(Boolean);
     const rootParts = isUnc ? 2 : 1; // UNC root is \\server\share
     if (parts.length <= rootParts) {
-      onPathChange(isWin || isRelative ? path : "/");
+      if (isRelative) {
+        const from = path;
+        const resolved = sessionId && fs.resolvePath
+          ? fs.resolvePath(sessionId, `${path.replace(/\/+$/, "")}/..`)
+          : Promise.reject(new Error("unsupported"));
+        resolved
+          .then((abs) => (abs.startsWith("/") ? abs : "/"))
+          .catch(() => "/")
+          // A slow answer must not move a pane the user already navigated.
+          .then((next) => { if (pathRef.current === from) onPathChange(next); });
+        return;
+      }
+      onPathChange(isWin ? path : "/");
       return;
     }
     parts.pop();
