@@ -1,4 +1,5 @@
 import { CheckCircle2, AlertCircle, Info, AlertTriangle, X, ExternalLink } from "lucide-react";
+import { useEffect, useRef } from "react";
 import {
   followToastAction,
   toastDetails,
@@ -35,29 +36,41 @@ export function Toaster() {
   const dismiss = useToasts((s) => s.dismiss);
   const older = toasts.slice(0, Math.max(0, toasts.length - MAX_VISIBLE));
   const shown = toasts.slice(older.length);
+  // A new toast scrolls into view when the stack is taller than its room.
+  const regionRef = useRef<HTMLDivElement>(null);
+  const newest = toasts[toasts.length - 1]?.id;
+  useEffect(() => {
+    const el = regionRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [newest]);
   // The region stays mounted even when empty so screen readers announce toasts
   // as they're added (a live region has to exist before its content changes).
   return (
     <div
+      ref={regionRef}
       role="status"
       aria-live="polite"
       aria-atomic="false"
       style={{ bottom: "calc(2.5rem + var(--tip-strip-height, 0px))", top: "2.75rem" }}
-      className="pointer-events-none fixed right-3 z-toast flex w-80 max-w-[calc(100vw-1.5rem)] flex-col justify-end gap-2 overflow-hidden"
+      className="pointer-events-none fixed right-3 z-toast flex w-80 max-w-[calc(100vw-1.5rem)] flex-col overflow-y-auto overscroll-contain [scrollbar-width:none]"
     >
-      {older.length > 0 && (
-        <button
-          type="button"
-          onClick={() => older.forEach((t) => dismiss(t.id))}
-          title="Dismiss the older notifications"
-          className="pointer-events-auto shrink-0 self-end rounded-full border border-border bg-bg-panel px-2.5 py-0.5 text-[11px] text-text-muted shadow-elev-3 hover:text-text"
-        >
-          +{older.length} more
-        </button>
-      )}
-      {shown.map((t) => (
-        <ToastCard key={t.id} toast={t} onDismiss={() => dismiss(t.id)} />
-      ))}
+      {/* mt-auto keeps the stack at the bottom; when the cards are taller than
+          the room they scroll inside it and the "+N more" chip stays on top. */}
+      <div className="mt-auto flex flex-col gap-2">
+        {older.length > 0 && (
+          <button
+            type="button"
+            onClick={() => older.forEach((t) => dismiss(t.id))}
+            title="Dismiss the older notifications"
+            className="pointer-events-auto sticky top-0 z-10 shrink-0 self-end rounded-full border border-border bg-bg-panel px-2.5 py-0.5 text-[11px] text-text-muted shadow-elev-3 hover:text-text"
+          >
+            +{older.length} more
+          </button>
+        )}
+        {shown.map((t) => (
+          <ToastCard key={t.id} toast={t} onDismiss={() => dismiss(t.id)} />
+        ))}
+      </div>
     </div>
   );
 }
