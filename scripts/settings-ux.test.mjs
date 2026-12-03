@@ -327,7 +327,10 @@ test("settings ux", { timeout: 180000 }, async () => {
     await waitLine("--effort max");
     await page.click(box("claude", "Claude in Chrome"));
     await waitLine("--effort max --chrome");
-    assert.equal(await page.$eval("[data-agent-args='claude']", (e) => e.value), "--effort max --chrome");
+    // The text field takes the store's line a render later.
+    const waitField = (v) =>
+      page.waitForFunction((x) => document.querySelector("[data-agent-args='claude']")?.value === x, { timeout: 5000 }, v);
+    await waitField("--effort max --chrome");
     await shot("agents-option-controls");
     await choose("Claude Code Effort", "Default");
     await waitLine("--chrome");
@@ -340,7 +343,7 @@ test("settings ux", { timeout: 180000 }, async () => {
     await page.waitForFunction(
       () => Object.keys(window.__demo.useSettings.getState().agentStartArgs).length === 0,
     );
-    assert.equal(await page.$eval("[data-agent-args='claude']", (e) => e.value), "");
+    await waitField("");
     assert.ok(!(await dots()).includes("agents"));
     await clickText("button", "Done");
     await page.waitForFunction(() => !window.__demo.useLayout.getState().dialog);
