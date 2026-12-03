@@ -39,6 +39,7 @@ pub mod dedupe;
 pub mod diff;
 pub mod error;
 pub mod fsutil;
+mod xml_text;
 pub mod fileindex;
 mod diskscan;
 mod docker;

@@ -52,8 +52,11 @@ pub fn parse_file(path: &PathBuf) -> Result<Vec<ProfilePreview>> {
 /// nodes. We walk it depth-first and collect every <Server>, attaching the
 /// folder breadcrumb to the preview's `note` field.
 pub fn parse(xml: &str) -> Result<Vec<ProfilePreview>> {
+    // Text is not trimmed per event: an entity (`&amp;`) splits a value into
+    // several Text / GeneralRef events, and trimming each piece would eat the
+    // spaces around it. The pieces collect in `pending` and are trimmed whole
+    // at the next tag.
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
 
     let mut out: Vec<ProfilePreview> = Vec::new();
@@ -61,11 +64,29 @@ pub fn parse(xml: &str) -> Result<Vec<ProfilePreview>> {
     let mut current_server: Option<ServerAccum> = None;
     let mut current_field: Option<String> = None;
     let mut expecting_folder_name = false;
+    let mut pending = String::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        let event = reader.read_event_into(&mut buf);
+        if matches!(event, Ok(Event::Start(_)) | Ok(Event::End(_)) | Ok(Event::Empty(_)) | Ok(Event::Eof)) {
+            let txt = std::mem::take(&mut pending);
+            let txt = txt.trim();
+            if !txt.is_empty() {
+                if expecting_folder_name {
+                    if let Some(slot) = folder_stack.last_mut() {
+                        *slot = txt.to_string();
+                    }
+                    expecting_folder_name = false;
+                } else if let (Some(server), Some(field)) =
+                    (current_server.as_mut(), current_field.as_ref())
+                {
+                    server.set(field, txt);
+                }
+            }
+        }
+        match event {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_string();
                 match name.as_str() {
                     "Folder" => {
                         // The Folder element contains a text node *before*
@@ -83,26 +104,11 @@ pub fn parse(xml: &str) -> Result<Vec<ProfilePreview>> {
                     }
                 }
             }
-            Ok(Event::Text(t)) => {
-                let txt = t
-                    .unescape()
-                    .map(|c| c.into_owned())
-                    .unwrap_or_else(|_| String::new());
-                if expecting_folder_name && !txt.trim().is_empty() {
-                    if let Some(slot) = folder_stack.last_mut() {
-                        *slot = txt.trim().to_string();
-                    }
-                    expecting_folder_name = false;
-                    continue;
-                }
-                if let (Some(server), Some(field)) =
-                    (current_server.as_mut(), current_field.as_ref())
-                {
-                    server.set(field, txt.trim());
-                }
-            }
+            Ok(Event::Text(t)) => pending.push_str(&t.xml10_content()),
+            Ok(Event::GeneralRef(r)) => pending.push_str(&crate::xml_text::general_ref_text(&r)),
+            Ok(Event::CData(c)) => pending.push_str(&c.xml10_content()),
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                let name = e.name().as_ref().to_string();
                 match name.as_str() {
                     "Folder" => {
                         folder_stack.pop();
@@ -234,6 +240,29 @@ mod tests {
                 (Some("utf-8".into()), None),
                 (None, Some(true)),
             ]
+        );
+    }
+
+    #[test]
+    fn entities_keep_their_surrounding_spaces() {
+        let xml = r#"<?xml version="1.0"?>
+<FileZilla3><Servers>
+  <Folder expanded="1">Clients &amp; Partners
+    <Server>
+      <Host>a.example</Host><Protocol>1</Protocol>
+      <User>ops</User><Name>Tom &amp; Jerry &#38; Co</Name>
+    </Server>
+  </Folder>
+</Servers></FileZilla3>"#;
+        let got = parse(xml).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "Tom & Jerry & Co");
+        assert_eq!(got[0].host, "a.example");
+        assert_eq!(got[0].username, "ops");
+        assert!(
+            format!("{:?}", got[0]).contains("Clients & Partners"),
+            "folder breadcrumb kept: {:?}",
+            got[0]
         );
     }
 }
