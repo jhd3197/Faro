@@ -508,6 +508,29 @@ export function FilePane({
     }
   };
 
+  // Mouse side buttons walk the same history as the toolbar and shortcuts:
+  // button 3 (4th) = Back, button 4 (5th) = Forward. Every phase is
+  // cancelled so the webview never runs its own page-history navigation.
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onMouse = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.type !== "mouseup" || !sessionId) return;
+      if (e.button === 3) historyRef.current.back();
+      else historyRef.current.forward();
+    };
+    const phases = ["mousedown", "mouseup", "auxclick"] as const;
+    for (const t of phases) el.addEventListener(t, onMouse);
+    return () => {
+      for (const t of phases) el.removeEventListener(t, onMouse);
+    };
+  }, [sessionId]);
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;

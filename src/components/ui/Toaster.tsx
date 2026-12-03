@@ -24,10 +24,17 @@ const ACCENT: Record<ToastVariant, string> = {
   warning: "text-warning",
 };
 
-// Stacked transient toasts, bottom-right, clear of the 28px status bar.
+// At most this many cards at once. Older ones fold into a "+N more" chip so a
+// burst (a big drag-and-drop upload) can't grow the stack over the title bar.
+const MAX_VISIBLE = 5;
+
+// Stacked transient toasts, bottom-right, clear of the 28px status bar and
+// never above the 36px title bar, however many there are.
 export function Toaster() {
   const toasts = useToasts((s) => s.toasts);
   const dismiss = useToasts((s) => s.dismiss);
+  const older = toasts.slice(0, Math.max(0, toasts.length - MAX_VISIBLE));
+  const shown = toasts.slice(older.length);
   // The region stays mounted even when empty so screen readers announce toasts
   // as they're added (a live region has to exist before its content changes).
   return (
@@ -35,10 +42,20 @@ export function Toaster() {
       role="status"
       aria-live="polite"
       aria-atomic="false"
-      style={{ bottom: "calc(2.5rem + var(--tip-strip-height, 0px))" }}
-      className="pointer-events-none fixed right-3 z-toast flex w-80 max-w-[calc(100vw-1.5rem)] flex-col gap-2"
+      style={{ bottom: "calc(2.5rem + var(--tip-strip-height, 0px))", top: "2.75rem" }}
+      className="pointer-events-none fixed right-3 z-toast flex w-80 max-w-[calc(100vw-1.5rem)] flex-col justify-end gap-2 overflow-hidden"
     >
-      {toasts.map((t) => (
+      {older.length > 0 && (
+        <button
+          type="button"
+          onClick={() => older.forEach((t) => dismiss(t.id))}
+          title="Dismiss the older notifications"
+          className="pointer-events-auto shrink-0 self-end rounded-full border border-border bg-bg-panel px-2.5 py-0.5 text-[11px] text-text-muted shadow-elev-3 hover:text-text"
+        >
+          +{older.length} more
+        </button>
+      )}
+      {shown.map((t) => (
         <ToastCard key={t.id} toast={t} onDismiss={() => dismiss(t.id)} />
       ))}
     </div>
@@ -58,7 +75,7 @@ function ToastCard({
   return (
     <div
       role={toast.variant === "error" ? "alert" : "status"}
-      className="anim-slide-up pointer-events-auto flex items-start gap-2.5 rounded-lg border border-border bg-bg-panel px-3 py-2.5 shadow-elev-3"
+      className="anim-slide-up pointer-events-auto flex shrink-0 items-start gap-2.5 rounded-lg border border-border bg-bg-panel px-3 py-2.5 shadow-elev-3"
     >
       <Icon size={15} className={cn("mt-0.5 shrink-0", ACCENT[toast.variant])} />
       <div className="min-w-0 flex-1">
