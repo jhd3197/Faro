@@ -68,6 +68,10 @@ enum Cmd {
     Exec {
         /// Saved profile name or id (must be SSH/SFTP).
         profile: String,
+        /// Give up after this many milliseconds and exit 124, like coreutils
+        /// `timeout`. No limit by default. Put it before the profile name.
+        #[arg(long)]
+        timeout_ms: Option<u64>,
         /// The command to run. Quote it, or pass it as trailing arguments.
         #[arg(trailing_var_arg = true, required = true)]
         command: Vec<String>,
@@ -750,7 +754,7 @@ async fn run(cli: Cli) -> Result<()> {
             cmd_tools(&store, only.as_deref(), json).await
         }
         Cmd::Ls { target, bytes } => cmd_ls(&store, &target, bytes).await,
-        Cmd::Exec { profile, command } => cmd_exec(&store, &profile, &command).await,
+        Cmd::Exec { profile, timeout_ms, command } => cmd_exec(&store, &profile, timeout_ms, &command).await,
         Cmd::Cp { source, destination, recursive, dry_run, json, overwrite, verify, rules } => {
             let opts = CpFlags { recursive, dry_run, json, overwrite, verify, rules };
             cmd_cp(&store, &source, &destination, &opts).await
@@ -1370,7 +1374,22 @@ fn print_entry(e: &DirEntry, bytes: bool) {
     let _ = e.modified;
 }
 
-async fn cmd_exec(store: &ProfileStore, profile_name: &str, command: &[String]) -> Result<()> {
+/// Run `fut` under an optional time limit. `None` means the limit passed
+/// before it finished. A server can accept the connection and then stall on
+/// the command itself, which nothing else here would ever end.
+async fn within_limit<T>(timeout_ms: Option<u64>, fut: impl std::future::Future<Output = T>) -> Option<T> {
+    match timeout_ms {
+        Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await.ok(),
+        None => Some(fut.await),
+    }
+}
+
+async fn cmd_exec(
+    store: &ProfileStore,
+    profile_name: &str,
+    timeout_ms: Option<u64>,
+    command: &[String],
+) -> Result<()> {
     let profile = find_profile(store, profile_name).await?;
     let session = open_session(&profile, Access::Exec, "exec", command.join(" ")).await?;
     let Session::Ssh(ssh) = session else {
@@ -1381,10 +1400,13 @@ async fn cmd_exec(store: &ProfileStore, profile_name: &str, command: &[String]) 
         );
     };
     let cmd = command.join(" ");
-    let out = ssh
-        .exec(&cmd)
-        .await
-        .with_context(|| format!("exec `{cmd}`"))?;
+    let Some(out) = within_limit(timeout_ms, ssh.exec(&cmd)).await else {
+        // Same exit code as a timed-out `agent exec`.
+        eprintln!("{}", warn("command timed out before finishing"));
+        report_direct_failure("timed out");
+        std::process::exit(124)
+    };
+    let out = out.with_context(|| format!("exec `{cmd}`"))?;
 
     let mut so = io::stdout();
     so.write_all(out.stdout.as_bytes()).ok();
@@ -4212,8 +4234,24 @@ fn fmt_bytes(n: u64) -> String {
 mod tests {
     use super::{
         asset_url, check_mangled_remote_path, exec_exit_code, is_windows_drive_path, parse_semver,
-        swap_binary_at, wp_route,
+        swap_binary_at, within_limit, wp_route,
     };
+
+    fn block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(fut)
+    }
+
+    #[test]
+    fn exec_limit_ends_a_command_that_never_returns() {
+        let stalled = std::future::pending::<()>();
+        assert_eq!(block_on(within_limit(Some(20), stalled)), None);
+    }
+
+    #[test]
+    fn exec_limit_leaves_a_finished_command_alone() {
+        assert_eq!(block_on(within_limit(Some(60_000), async { 7 })), Some(7));
+        assert_eq!(block_on(within_limit(None, async { 7 })), Some(7));
+    }
 
     #[test]
     fn timed_out_exec_is_a_failure() {
