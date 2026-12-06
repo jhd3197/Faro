@@ -205,6 +205,12 @@ export function FileBrowser() {
         key={browseLocal ? "local" : `${serverSid}:${siteBrowser.site?.id ?? "server"}`}
         paneId={browseLocal ? "local" : "remote"}
         title={title}
+        onTitleClick={() => {
+          const name = browseLocal ? undefined : siteBrowser.site?.name ?? profile?.name;
+          if (!name) return;
+          void navigator.clipboard.writeText(name);
+          toast.info("Name copied", name, undefined, { log: false });
+        }}
         sessionId={target}
         path={path}
         onPathChange={setPath}

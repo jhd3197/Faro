@@ -173,6 +173,9 @@ const wantsCopy = (e: React.DragEvent) => e.ctrlKey || e.altKey;
 interface Props {
   paneId: string;
   title: string;
+  /** Clicking the title. It keeps its plain look: there is no pointer or
+   *  hover hint, so whatever this does is a small surprise. */
+  onTitleClick?: () => void;
   sessionId: SessionId | null;
   path: string;
   onPathChange: (path: string) => void;
@@ -258,6 +261,7 @@ type ModalState =
 export function FilePane({
   paneId,
   title,
+  onTitleClick,
   sessionId,
   path,
   onPathChange,
@@ -1647,6 +1651,8 @@ export function FilePane({
       <div className="flex min-w-0 items-center gap-1 border-b border-border bg-bg-subtle px-2 py-1.5">
         <span
           title={title}
+          data-pane-title
+          onClick={onTitleClick}
           className="min-w-0 truncate text-xs font-semibold uppercase tracking-wider text-text-muted"
         >
           {title}
