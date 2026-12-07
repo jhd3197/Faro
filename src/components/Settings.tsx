@@ -884,7 +884,7 @@ export function Settings({ onClose }: Props) {
         data-settings-dialog
         className="anim-modal flex h-[min(46rem,90vh)] w-[min(66rem,94vw)] flex-col overflow-hidden rounded-md border border-border bg-bg-panel shadow-elev-3"
       >
-        {/* Top bar: title, search across everything, Done. */}
+        {/* Top bar: title, search across everything, close. */}
         <div className="flex h-12 shrink-0 items-center gap-3 border-b border-border px-3">
           <div id={titleId} className="w-[10.25rem] shrink-0 pl-1 text-sm font-semibold">
             Settings
@@ -920,9 +920,16 @@ export function Settings({ onClose }: Props) {
             )}
           </div>
           <div className="flex-1" />
-          <Btn variant="primary" onClick={onClose}>
-            Done
-          </Btn>
+          <button
+            type="button"
+            data-settings-close
+            aria-label="Close settings"
+            title="Close (Esc)"
+            onClick={onClose}
+            className="flex h-7 w-7 items-center justify-center rounded-md text-text-muted hover:bg-bg-hover hover:text-text"
+          >
+            <X size={16} />
+          </button>
         </div>
 
         <div className="flex min-h-0 flex-1">

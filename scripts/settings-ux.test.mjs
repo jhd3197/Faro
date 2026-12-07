@@ -281,7 +281,7 @@ test("settings ux", { timeout: 180000 }, async () => {
     await shot("cache-cleared");
 
     // --- "Change in Settings" from the transfer panel lands on the field.
-    await clickText("button", "Done");
+    await page.click("[data-settings-close]");
     await page.waitForFunction(() => !window.__demo.useLayout.getState().dialog);
     await page.evaluate(() => window.__demo.useTransfers.getState().setPanelOpen(true));
     await page.waitForSelector("[data-transfer-settings-link]");
@@ -292,7 +292,7 @@ test("settings ux", { timeout: 180000 }, async () => {
     await page.waitForFunction(
       () => document.activeElement?.closest("[data-settings-focus='settings-transfer-concurrency']"),
     );
-    await clickText("button", "Done");
+    await page.click("[data-settings-close]");
     await page.waitForFunction(() => !window.__demo.useLayout.getState().dialog);
 
     // --- AI agents: each agent keeps its own start options.
@@ -345,7 +345,7 @@ test("settings ux", { timeout: 180000 }, async () => {
     );
     await waitField("");
     assert.ok(!(await dots()).includes("agents"));
-    await clickText("button", "Done");
+    await page.click("[data-settings-close]");
     await page.waitForFunction(() => !window.__demo.useLayout.getState().dialog);
 
     // --- An unknown saved theme falls back with exactly one toast.
