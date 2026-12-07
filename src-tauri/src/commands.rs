@@ -3224,6 +3224,9 @@ pub async fn password_manager_unlock(provider: String, password: String) -> Resu
 pub async fn password_manager_op_add_account(address: String, email: String, secret_key: String, password: String) -> Result<(), String> {
     crate::password_managers::op_add_account(&address, &email, &secret_key, password).await.map_err(err)
 }
+/// Bitwarden: `bw sync`, so a password changed elsewhere is seen.
+#[tauri::command]
+pub async fn password_manager_sync(provider: String) -> Result<(), String> { crate::password_managers::sync(&provider).await.map_err(err) }
 #[tauri::command]
 pub async fn password_manager_lock(provider: String) -> Result<(), String> { crate::password_managers::lock(&provider).await.map_err(err) }
 #[tauri::command]

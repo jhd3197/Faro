@@ -194,8 +194,13 @@ export const ipc = {
   /** 1Password without the app: add the account to the CLI and sign in. */
   passwordManagerOpAddAccount: (address: string, email: string, secretKey: string, password: string) =>
     invoke<void>("password_manager_op_add_account", { address, email, secretKey, password }),
+  /** Bitwarden with an empty password: unlock through Bitwarden Desktop
+   *  (Windows Hello / Touch ID). 1Password with none: approve in its app. */
   passwordManagerUnlock: (provider: PasswordManagerId, password: string) =>
     invoke<void>("password_manager_unlock", { provider, password }),
+  /** Bitwarden: pull the vault from the server (`bw sync`). */
+  passwordManagerSync: (provider: PasswordManagerId) =>
+    invoke<void>("password_manager_sync", { provider }),
   passwordManagerLock: (provider: PasswordManagerId) =>
     invoke<void>("password_manager_lock", { provider }),
   passwordManagerItems: (provider: PasswordManagerId, query: string) =>
