@@ -26,6 +26,7 @@ export function FileUiBridge({ children }: { children: ReactNode }) {
         editorLabel: s.editorOpenWith === "external" ? s.defaultEditor || undefined : undefined,
         remoteImagePreviews: s.remoteImagePreviews === "on",
         keyBindings,
+        confirmTrash: s.confirmTrash,
         columnWidths,
         setColumnWidths,
         setSortField: s.setSortField,

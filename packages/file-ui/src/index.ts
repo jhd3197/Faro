@@ -10,6 +10,7 @@ export type {
   FileSystemAdapter,
   PaneSettings,
   FileUiValue,
+  NotifyAction,
 } from "./context";
 
 // Re-usable presentational pieces, in case a host wants to compose its own UI.
@@ -79,6 +80,24 @@ export {
   describeItems,
   exactBytes,
 } from "./lib/fileOps";
+export {
+  recordOp,
+  undoLast,
+  redoLast,
+  peekUndo,
+  peekRedo,
+  describe as describeUndo,
+  dropSession as dropUndoSession,
+  subscribeUndo,
+  undoVersion,
+  onUndoApplied,
+  requestUndo,
+  type UndoEntry,
+  type UndoOp,
+  type UndoOutcome,
+  type TrashResult,
+  type RestoreResult,
+} from "./lib/fileUndo";
 export { getFileClipboard, setFileClipboard, type FileClipboard } from "./lib/fileClipboard";
 
 // Types.

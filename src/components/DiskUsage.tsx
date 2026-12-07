@@ -1,3 +1,5 @@
+import { LOCAL_SESSION } from "@faro/file-ui";
+import { TRASH_NAME } from "@/lib/localTrash";
 import { createPortal } from "react-dom";
 import { useEffect, useState } from "react";
 import {
@@ -340,8 +342,19 @@ function DiskUsage() {
       )}
       {confirmDel && (
         <ConfirmModal
-          title={`Delete this ${confirmDel.kind === "directory" ? "folder" : "file"}?`}
+          title={
+            sessionId === LOCAL_SESSION
+              ? `Move this ${confirmDel.kind === "directory" ? "folder" : "file"} to ${TRASH_NAME}?`
+              : `Delete this ${confirmDel.kind === "directory" ? "folder" : "file"}?`
+          }
           message={
+            sessionId === LOCAL_SESSION ? (
+              <span>
+                <strong className="font-semibold text-text [overflow-wrap:anywhere]">{confirmDel.name}</strong>
+                {` (${fmtSize(confirmDel.size)}) goes to ${TRASH_NAME}. You can undo this.`}
+                <span className="mt-1 block font-mono text-xs text-text-dim [overflow-wrap:anywhere]">{confirmDel.path}</span>
+              </span>
+            ) : (
             <span>
               <strong className="font-semibold text-text [overflow-wrap:anywhere]">{confirmDel.name}</strong>
               {confirmDel.kind === "directory"
@@ -349,9 +362,10 @@ function DiskUsage() {
                 : ` (${fmtSize(confirmDel.size)}) will be permanently deleted.`}
               <span className="mt-1 block font-mono text-xs text-text-dim [overflow-wrap:anywhere]">{confirmDel.path}</span>
             </span>
+            )
           }
-          destructive
-          confirmLabel="Delete"
+          destructive={sessionId !== LOCAL_SESSION}
+          confirmLabel={sessionId === LOCAL_SESSION ? "Move to trash" : "Delete"}
           onClose={() => setConfirmDel(null)}
           onConfirm={() => {
             const n = confirmDel;
