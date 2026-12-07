@@ -518,6 +518,7 @@ pub fn run() {
             commands::password_manager_unlock,
             commands::password_manager_op_add_account,
             commands::password_manager_lock,
+            commands::password_manager_sync,
             commands::password_manager_items,
             commands::password_manager_fields,
             commands::credential_ref_test,
