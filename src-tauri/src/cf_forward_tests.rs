@@ -87,12 +87,100 @@ fn profile(
     p
 }
 
+/// A port no other test in this run is handed. `bind(0)` won't do: Linux
+/// often returns the same ephemeral port to back-to-back calls, and other
+/// tests' outgoing connections draw from that range. Ports below it, unique
+/// within the run, avoid both.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20_000 + (std::process::id() % 400) as u16 * 25;
+    loop {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 2_000;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// A process another test is spawning holds a copy of every socket this one
+/// has open until it execs, so a port closed a moment ago can still read as
+/// taken. The tests here run one at a time, and binds and starts retry
+/// briefly for the rest of the suite.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn bind_soon(port: u16) -> Option<TcpListener> {
+    let start = Instant::now();
+    loop {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => return Some(listener),
+            Err(_) if start.elapsed() < Duration::from_secs(3) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// `start`, retried while the port only looks taken.
+fn start_soon(
+    dir: &std::path::Path,
+    profile: &ConnectionProfile,
+    forward: &CfForward,
+    owner: &str,
+    bin: &std::path::Path,
+) -> Result<RunningForward> {
+    let begun = Instant::now();
+    loop {
+        match start(dir, profile, forward, owner, Some(bin)) {
+            Err(e)
+                if begun.elapsed() < Duration::from_secs(3)
+                    && format!("{e:#}").contains("in use") =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Wait for the stand-in to listen. Python can take a while to start on a
+/// loaded CI box, longer than `start`'s early-exit window.
+fn wait_listening(port: u16) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    panic!("forward did not listen on {port}");
+}
+
+/// A cloudflared that fails at once. A shell script, not python: it has to
+/// exit inside `start`'s early-exit window even on a loaded machine.
+fn failing_stand_in(dir: &std::path::Path) -> PathBuf {
+    let path = dir.join("cloudflared-fail");
+    std::fs::write(
+        &path,
+        "#!/bin/sh
+echo 'cloudflared: simulated failure' >&2
+exit 1
+",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+    path
 }
 
 fn log_for(hostname: &str) -> PathBuf {
@@ -136,6 +224,7 @@ impl Drop for Cleanup {
 
 #[test]
 fn start_stop_and_exit_leave_no_process() {
+    let _serial = serial();
     let dir = dir("life");
     let bin = stand_in(&dir);
     let mut cleanup = Cleanup {
@@ -154,10 +243,11 @@ fn start_stop_and_exit_leave_no_process() {
     );
     let forward = &profile.cf_forwards[0];
 
-    let running = start(&dir, &profile, forward, "app", Some(&bin)).unwrap();
+    let running = start_soon(&dir, &profile, forward, "app", &bin).unwrap();
     cleanup.pids.push(running.pid);
     assert!(!running.already);
     assert!(alive(running.pid));
+    wait_listening(port);
     // The listener holds the port; a second bind fails.
     assert!(
         TcpListener::bind(("127.0.0.1", port)).is_err(),
@@ -180,7 +270,7 @@ fn start_stop_and_exit_leave_no_process() {
     );
 
     // Starting again does not spawn a second process.
-    let again = start(&dir, &profile, forward, "app", Some(&bin)).unwrap();
+    let again = start_soon(&dir, &profile, forward, "app", &bin).unwrap();
     assert!(again.already && again.pid == running.pid);
     drop(again);
 
@@ -188,13 +278,13 @@ fn start_stop_and_exit_leave_no_process() {
     wait_dead(running.pid);
     assert!(load(&dir).is_empty(), "stop left a pid record");
     // The port is free — the process is gone, not just untracked.
-    let rebound = TcpListener::bind(("127.0.0.1", port));
-    assert!(rebound.is_ok(), "port {port} still taken after stop");
+    let rebound = bind_soon(port);
+    assert!(rebound.is_some(), "port {port} still taken after stop");
     drop(rebound);
 
     // Exit cleanup kills an app-owned forward and reaps it (no zombie left
     // that still holds the port).
-    let mut running = start(&dir, &profile, forward, "app", Some(&bin)).unwrap();
+    let mut running = start_soon(&dir, &profile, forward, "app", &bin).unwrap();
     cleanup.pids.push(running.pid);
     let pid = running.pid;
     let mgr = Manager::new(&dir);
@@ -208,11 +298,12 @@ fn start_stop_and_exit_leave_no_process() {
     mgr.shutdown();
     wait_dead(pid);
     assert!(load(&dir).is_empty(), "shutdown left a pid record");
-    assert!(TcpListener::bind(("127.0.0.1", port)).is_ok());
+    assert!(bind_soon(port).is_some());
 }
 
 #[test]
 fn a_taken_port_is_reported_and_spawns_nothing() {
+    let _serial = serial();
     let dir = dir("busy");
     let bin = stand_in(&dir);
     let _cleanup = Cleanup {
@@ -220,7 +311,7 @@ fn a_taken_port_is_reported_and_spawns_nothing() {
         pids: Vec::new(),
     };
     let port = free_port();
-    let _hold = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let _hold = bind_soon(port).unwrap();
     let host = "db.busy.faro.test";
     let _ = std::fs::remove_file(log_for(host));
     let profile = profile("postgres", host, port, false, None);
@@ -239,8 +330,9 @@ fn a_taken_port_is_reported_and_spawns_nothing() {
 
 #[test]
 fn a_cloudflared_that_exits_immediately_is_reaped() {
+    let _serial = serial();
     let dir = dir("die");
-    let bin = stand_in(&dir);
+    let bin = failing_stand_in(&dir);
     let _cleanup = Cleanup {
         dir: dir.clone(),
         pids: Vec::new(),
@@ -252,11 +344,12 @@ fn a_cloudflared_that_exits_immediately_is_reaped() {
     assert!(msg.contains("simulated failure"), "{msg}");
     assert!(load(&dir).is_empty());
     // No stdio_relay left holding the port.
-    assert!(TcpListener::bind(("127.0.0.1", port)).is_ok());
+    assert!(bind_soon(port).is_some());
 }
 
 #[test]
 fn cli_owned_forward_survives_app_shutdown_until_stop() {
+    let _serial = serial();
     let dir = dir("cli");
     let bin = stand_in(&dir);
     let mut cleanup = Cleanup {
@@ -265,9 +358,10 @@ fn cli_owned_forward_survives_app_shutdown_until_stop() {
     };
     let port = free_port();
     let profile = profile("redis", "redis.cli.faro.test", port, false, None);
-    let running = start(&dir, &profile, &profile.cf_forwards[0], "cli", Some(&bin)).unwrap();
+    let running = start_soon(&dir, &profile, &profile.cf_forwards[0], "cli", &bin).unwrap();
     cleanup.pids.push(running.pid);
     drop(running);
+    wait_listening(port);
     Manager::new(&dir).shutdown();
     assert!(alive(cleanup.pids[0]), "app exit killed a CLI forward");
     stop(&dir, &profile.id, "redis").unwrap();
@@ -324,6 +418,7 @@ fn hostname_falls_back_to_the_connection() {
 /// `--` does, and on CI that cancels the runner.
 #[test]
 fn stopping_a_child_does_not_kill_us() {
+    let _serial = serial();
     let mut child = std::process::Command::new("sleep")
         .arg("30")
         .stdin(std::process::Stdio::null())
