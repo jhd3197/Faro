@@ -13,6 +13,8 @@ use tauri::Manager;
 // the CLI deliberately redacts in `profiles show`.
 pub mod applog;
 pub mod trash;
+#[cfg(test)]
+mod test_support;
 pub mod env_path;
 pub mod backup;
 pub mod diagnostics;

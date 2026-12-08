@@ -11,7 +11,7 @@ use std::net::TcpListener;
 /// for hostname `exit.faro.test`.
 fn stand_in(dir: &std::path::Path) -> PathBuf {
     let path = dir.join("cloudflared");
-    std::fs::write(
+    crate::test_support::write_executable(
         &path,
         r#"#!/usr/bin/env python3
 import os, sys, socket, time
@@ -41,15 +41,7 @@ s.listen(8)
 while True:
     time.sleep(0.05)
 "#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).unwrap();
-    }
+    );
     path
 }
 
@@ -165,21 +157,13 @@ fn wait_listening(port: u16) {
 /// exit inside `start`'s early-exit window even on a loaded machine.
 fn failing_stand_in(dir: &std::path::Path) -> PathBuf {
     let path = dir.join("cloudflared-fail");
-    std::fs::write(
+    crate::test_support::write_executable(
         &path,
         "#!/bin/sh
 echo 'cloudflared: simulated failure' >&2
 exit 1
 ",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).unwrap();
-    }
+    );
     path
 }
 
