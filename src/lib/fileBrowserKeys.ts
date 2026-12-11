@@ -26,7 +26,10 @@ export interface FileBrowserKeySpec {
 export const FILE_BROWSER_KEYS: FileBrowserKeySpec[] = [
   { id: "fb.open", action: "open", title: "Open / enter folder", defaultCombo: DEFAULT_FILE_BROWSER_KEYBINDINGS.open },
   { id: "fb.rename", action: "rename", title: "Rename", defaultCombo: DEFAULT_FILE_BROWSER_KEYBINDINGS.rename },
-  { id: "fb.delete", action: "delete", title: "Delete selection", defaultCombo: DEFAULT_FILE_BROWSER_KEYBINDINGS.delete },
+  { id: "fb.delete", action: "delete", title: "Delete selection (to the trash on this computer)", defaultCombo: DEFAULT_FILE_BROWSER_KEYBINDINGS.delete },
+  { id: "fb.deletePermanent", action: "deletePermanent", title: "Delete permanently", defaultCombo: DEFAULT_FILE_BROWSER_KEYBINDINGS.deletePermanent },
+  { id: "fb.undo", action: "undo", title: "Undo the last file operation", defaultCombo: DEFAULT_FILE_BROWSER_KEYBINDINGS.undo },
+  { id: "fb.redo", action: "redo", title: "Redo a file operation", defaultCombo: DEFAULT_FILE_BROWSER_KEYBINDINGS.redo },
   { id: "fb.parentDir", action: "parentDir", title: "Up one folder", defaultCombo: DEFAULT_FILE_BROWSER_KEYBINDINGS.parentDir },
   { id: "fb.selectAll", action: "selectAll", title: "Select all", defaultCombo: DEFAULT_FILE_BROWSER_KEYBINDINGS.selectAll },
   { id: "fb.quickInfo", action: "quickInfo", title: "Quick info (properties)", defaultCombo: DEFAULT_FILE_BROWSER_KEYBINDINGS.quickInfo },

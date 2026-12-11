@@ -112,7 +112,7 @@ function ToastCard({
             onClick={() => {
               followToastAction(toast.action!);
               // Connect is a one-shot: leave nothing to press twice.
-              if (toast.action!.connect) onDismiss();
+              if (toast.action!.connect || toast.action!.fileUndo !== undefined) onDismiss();
             }}
             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-accent hover:bg-bg-hover"
           >

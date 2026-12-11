@@ -12,7 +12,10 @@
 //! Bitwarden needs a session key. Faro keeps it in memory only and hands it to
 //! `bw` through the `BW_SESSION` environment variable, never argv. The master
 //! password reaches `bw unlock` through `--passwordenv` and that child's
-//! environment only.
+//! environment only. A `BW_SESSION` Faro was launched with is adopted once,
+//! and kept only while `bw` accepts it. Bitwarden Desktop can unlock the CLI
+//! too (Windows Hello, Touch ID): Faro then runs `bw unlock` with no password
+//! and lets the desktop app prompt.
 use crate::credential_refs::CredentialRef;
 use crate::managed_tools::{self, Feed, PgpKey, ToolSpec};
 use anyhow::{anyhow, bail, ensure, Result};
@@ -56,12 +59,33 @@ const OP_NO_APP: &str = "The 1Password CLI is installed but has no account yet. 
 const OP_UNKNOWN: &str = "1Password couldn't check your account. Open the 1Password app, then click Check again.";
 const BW_LOCKED: &str = "Bitwarden is locked. Unlock it in Settings › Password managers.";
 const BW_SIGNED_OUT: &str = "Bitwarden isn't signed in. Run `bw login` once in a terminal.";
+const BW_DESKTOP_FAILED: &str = "Bitwarden Desktop didn't unlock the vault. Open Bitwarden Desktop, turn on unlock with biometrics in its settings and keep it running, then try again. Or unlock with your master password.";
+/// Bitwarden Desktop waits up to a minute for Windows Hello / Touch ID.
+const BW_DESKTOP_TIMEOUT: Duration = Duration::from_secs(90);
+/// `bw sync` talks to the server; a large vault takes a while.
+const BW_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The Bitwarden session key, for as long as Faro runs or until locked.
 static BW_SESSION: Mutex<Option<String>> = Mutex::new(None);
 
+/// Set once the launch environment's `BW_SESSION` has been looked at.
+static BW_INHERITED: std::sync::Once = std::sync::Once::new();
+
 fn bw_session() -> Option<String> {
+    BW_INHERITED.call_once(|| {
+        let inherited = std::env::var("BW_SESSION").ok().and_then(|s| valid_bw_session(s.trim()));
+        let mut held = BW_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            *held = inherited;
+        }
+    });
     BW_SESSION.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// A session key as `bw` prints it: one short token, no spaces or controls.
+fn valid_bw_session(s: &str) -> Option<String> {
+    let ok = !s.is_empty() && s.len() <= 1024 && !s.chars().any(|c| c.is_whitespace() || c.is_control());
+    ok.then(|| s.to_string())
 }
 
 fn set_bw_session(value: Option<String>) {
@@ -991,7 +1015,7 @@ async fn bw_status(cli: &Cli, session: Option<&str>) -> (PmState, Option<String>
     let account = str_at(&info, &["userEmail"]).map(str::to_string);
     match str_at(&info, &["status"]) {
         Some("unlocked") => (PmState::Ready, account, None),
-        Some("locked") => (PmState::Locked, account, Some("Enter your master password to unlock.".into())),
+        Some("locked") => (PmState::Locked, account, Some("Enter your master password, or unlock with Bitwarden Desktop.".into())),
         _ => (PmState::SignedOut, account, Some("Run `bw login` once in a terminal.".into())),
     }
 }
@@ -1007,12 +1031,33 @@ async fn bw_unlock(cli: &Cli, password: &str) -> Result<String> {
         }
         bail!("Bitwarden didn't unlock. Check the master password.");
     }
-    let session = text(out.stdout, cli.name)?.trim().to_string();
-    ensure!(
-        !session.is_empty() && session.len() <= 1024 && !session.chars().any(|c| c.is_whitespace() || c.is_control()),
-        "Bitwarden didn't return a session."
-    );
-    Ok(session)
+    valid_bw_session(text(out.stdout, cli.name)?.trim()).ok_or_else(|| anyhow!("Bitwarden didn't return a session."))
+}
+
+/// `bw unlock --raw` with no password and interaction allowed, so the CLI
+/// asks Bitwarden Desktop (Windows Hello, Touch ID). With desktop unlock off,
+/// `bw` falls back to a password prompt that has no terminal and fails.
+async fn bw_unlock_desktop(cli: &Cli) -> Result<String> {
+    let cli = Cli { timeout: cli.timeout.max(BW_DESKTOP_TIMEOUT), ..cli.clone() };
+    let out = exec(&cli, &["unlock", "--raw"], &[("BW_NOINTERACTION", "false")], None, VALUE_CAP).await?;
+    if !out.ok {
+        if out.stderr.contains("not logged in") || out.stderr.contains("no active account") {
+            bail!("Bitwarden isn't signed in. Run `bw login` once in a terminal, then unlock here.");
+        }
+        bail!(BW_DESKTOP_FAILED);
+    }
+    valid_bw_session(text(out.stdout, cli.name)?.trim()).ok_or_else(|| anyhow!(BW_DESKTOP_FAILED))
+}
+
+/// `bw sync`: pull the vault from the server so a changed password is seen.
+async fn bw_sync(cli: &Cli, session: Option<&str>) -> Result<()> {
+    let session = session.ok_or_else(|| anyhow!(BW_LOCKED))?;
+    let cli = Cli { timeout: cli.timeout.max(BW_SYNC_TIMEOUT), ..cli.clone() };
+    let out = exec(&cli, &["sync"], &[], Some(session), VALUE_CAP).await?;
+    if !out.ok {
+        return Err(bw_failure(&out.stderr, "Bitwarden couldn't sync the vault. Check your connection and try again."));
+    }
+    Ok(())
 }
 
 fn bw_category(item: &Value) -> &'static str {
@@ -1060,7 +1105,15 @@ async fn bw_items(cli: &Cli, session: Option<&str>, query: &str) -> Result<Vec<P
     let args: Vec<&str> = if query.is_empty() { vec!["list", "items"] } else { vec!["list", "items", &search] };
     let out = exec(cli, &args, &[], Some(session), LIST_CAP).await?;
     if !out.ok {
-        return Err(bw_failure(&out.stderr, "Bitwarden couldn't list your items."));
+        // `bw` can print the whole list and still exit non-zero (an item it
+        // couldn't decrypt, a warning on the way out). A list is a list.
+        if let Ok(list @ Value::Array(_)) = json(&out.stdout, cli.name) {
+            return Ok(bw_items_from(&list));
+        }
+        return Err(bw_failure(
+            &out.stderr,
+            "Bitwarden couldn't list your items. Click Sync vault in Settings › Password managers and try again, or paste a reference like <item id>/password.",
+        ));
     }
     Ok(bw_items_from(&json(&out.stdout, cli.name)?))
 }
@@ -1196,8 +1249,9 @@ pub async fn status() -> Vec<PmStatus> {
     vec![op, bw]
 }
 
-/// Bitwarden: unlock with the master password, keeping the session in
-/// memory. 1Password: raise the app's unlock prompt.
+/// Bitwarden: unlock with the master password, or with no password through
+/// Bitwarden Desktop, keeping the session in memory and syncing the vault in
+/// the background. 1Password: raise the app's unlock prompt.
 pub async fn unlock(provider: &str, password: String) -> Result<()> {
     match provider {
         ONEPASSWORD => {
@@ -1208,9 +1262,16 @@ pub async fn unlock(provider: &str, password: String) -> Result<()> {
             result
         }
         BITWARDEN => {
-            let session = bw_unlock(&cli(BITWARDEN)?, &password).await;
+            let cli = cli(BITWARDEN)?;
+            let session = if password.is_empty() { bw_unlock_desktop(&cli).await } else { bw_unlock(&cli, &password).await };
             drop(password);
-            set_bw_session(Some(session?));
+            let session = session?;
+            set_bw_session(Some(session.clone()));
+            // A fresh unlock is when a stale local copy bites: refresh it,
+            // without making the unlock wait on the network.
+            tokio::spawn(async move {
+                let _ = bw_sync(&cli, Some(&session)).await;
+            });
             Ok(())
         }
         other => Err(unknown(other)),
@@ -1236,6 +1297,16 @@ pub async fn lock(provider: &str) -> Result<()> {
             set_bw_session(None);
             Ok(())
         }
+        other => Err(unknown(other)),
+    }
+}
+
+/// Bitwarden: pull the vault from the server (`bw sync`). 1Password syncs
+/// by itself.
+pub async fn sync(provider: &str) -> Result<()> {
+    match provider {
+        ONEPASSWORD => Ok(()),
+        BITWARDEN => forget_stale_session(bw_sync(&cli(BITWARDEN)?, bw_session().as_deref()).await),
         other => Err(unknown(other)),
     }
 }
@@ -1298,6 +1369,7 @@ mod tests {
             );
             s += &format!("Add-Content -LiteralPath {log} -Value ('ARGV ' + $joined)\n");
             s += &format!("Add-Content -LiteralPath {log} -Value ('ENV BW_SESSION=' + $env:BW_SESSION + ' PW=' + $env:FARO_BW_PASSWORD)\n");
+            s += &format!("Add-Content -LiteralPath {log} -Value ('NOINTERACTION ' + $env:BW_NOINTERACTION)\n");
             s += &format!("Add-Content -LiteralPath {log} -Value ('OPENV KEY=' + $env:OP_SECRET_KEY + ' ACCOUNT=' + $env:OP_ACCOUNT + ' SESSION=' + [Environment]::GetEnvironmentVariable('OP_SESSION_' + $env:OP_ACCOUNT))\n");
             s += &format!("$line = [Console]::In.ReadLine(); if ($line) {{ Add-Content -LiteralPath {log} -Value ('STDIN ' + $line) }}\n");
             for (prefix, stdout, stderr, code) in rules {
@@ -1331,6 +1403,7 @@ mod tests {
             let mut s = String::from("#!/bin/sh\njoined=\"$*\"\n");
             s += &format!("printf 'ARGV %s\\n' \"$joined\" >> {log}\n");
             s += &format!("printf 'ENV BW_SESSION=%s PW=%s\\n' \"$BW_SESSION\" \"$FARO_BW_PASSWORD\" >> {log}\n");
+            s += &format!("printf 'NOINTERACTION %s\\n' \"$BW_NOINTERACTION\" >> {log}\n");
             s += &format!("eval \"sess=\\${{OP_SESSION_$OP_ACCOUNT:-}}\"; printf 'OPENV KEY=%s ACCOUNT=%s SESSION=%s\\n' \"$OP_SECRET_KEY\" \"$OP_ACCOUNT\" \"$sess\" >> {log}\n");
             s += &format!("if read -r line && [ -n \"$line\" ]; then printf 'STDIN %s\\n' \"$line\" >> {log}; fi\n");
             s += "case \"$joined\" in\n";
@@ -1547,6 +1620,52 @@ mod tests {
         }
         assert_eq!(errors[2].to_string(), BW_LOCKED);
         assert_eq!(errors[3].to_string(), "Bitwarden didn't unlock. Check the master password.");
+    }
+
+    #[tokio::test]
+    async fn bw_desktop_unlock_lets_the_app_prompt() {
+        let fake = Fake::new(&[("unlock --raw", "DESKTOPKEY\n", "Unlocking with biometrics...", 0)]);
+        assert_eq!(bw_unlock_desktop(&fake.cli).await.unwrap(), "DESKTOPKEY");
+        let calls = fake.calls();
+        // No password option, and interaction on so `bw` asks the desktop app.
+        assert_eq!(fake.argv_lines(), ["ARGV unlock --raw"]);
+        assert!(calls.contains("NOINTERACTION false"), "{calls}");
+        assert!(calls.contains("ENV BW_SESSION= PW="), "{calls}");
+
+        let off = Fake::new(&[("unlock --raw", "", "Master password: STDERR-SHOULD-NOT-LEAK", 1)]);
+        assert_eq!(bw_unlock_desktop(&off.cli).await.unwrap_err().to_string(), BW_DESKTOP_FAILED);
+        let out = Fake::new(&[("unlock --raw", "", "You are not logged in.", 1)]);
+        assert!(bw_unlock_desktop(&out.cli).await.unwrap_err().to_string().contains("bw login"));
+        // Every other call keeps interaction off.
+        let ready = Fake::new(&[("status", r#"{"status":"unlocked"}"#, "", 0)]);
+        bw_status(&ready.cli, Some("KEY")).await;
+        assert!(ready.calls().contains("NOINTERACTION true"));
+    }
+
+    #[tokio::test]
+    async fn bw_sync_and_a_list_that_exits_non_zero() {
+        let list = format!(r#"[{{"id":"{ITEM}","type":1,"name":"Web box","login":{{"username":"deploy"}}}}]"#);
+        let fake = Fake::new(&[("sync", "Syncing complete.", "", 0), ("list items", &list, "one item failed to decrypt", 1)]);
+        bw_sync(&fake.cli, Some("S")).await.unwrap();
+        assert!(fake.calls().contains("ENV BW_SESSION=S"));
+        assert_eq!(bw_sync(&fake.cli, None).await.unwrap_err().to_string(), BW_LOCKED);
+        // The list came through whole: use it rather than fail the picker.
+        let items = bw_items(&fake.cli, Some("S"), "").await.unwrap();
+        assert_eq!(items[0].title, "Web box");
+
+        let broken = Fake::new(&[("list items", "", "TypeError: STDERR-SHOULD-NOT-LEAK", 1), ("sync", "", "fetch failed", 1)]);
+        let err = bw_items(&broken.cli, Some("S"), "").await.unwrap_err().to_string();
+        assert!(err.starts_with("Bitwarden couldn't list your items.") && !err.contains("LEAK"), "{err}");
+        assert!(bw_sync(&broken.cli, Some("S")).await.unwrap_err().to_string().starts_with("Bitwarden couldn't sync"));
+    }
+
+    #[test]
+    fn bw_session_shapes() {
+        assert_eq!(valid_bw_session("abc+/=123").as_deref(), Some("abc+/=123"));
+        assert_eq!(valid_bw_session(""), None);
+        assert_eq!(valid_bw_session("two words"), None);
+        assert_eq!(valid_bw_session("line\nbreak"), None);
+        assert_eq!(valid_bw_session(&"x".repeat(1025)), None);
     }
 
     #[tokio::test]

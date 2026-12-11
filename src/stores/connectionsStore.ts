@@ -1,3 +1,4 @@
+import { dropUndoSession } from "@faro/file-ui";
 import { create } from "zustand";
 import { blockingProblems } from "@/lib/cliUsage";
 import { useClis } from "./cliStore";
@@ -210,6 +211,7 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
     }
     useTerminals.getState().dropSessionTabs(sid);
     useServerView.getState().dropSession(sid);
+    dropUndoSession(sid);
     useDocker.getState().dropSession(sid);
     set((s) => {
       const sessions = s.sessions.filter((x) => x.sessionId !== sid);

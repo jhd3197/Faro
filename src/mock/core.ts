@@ -332,13 +332,19 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
       return { id: a.id, ...c };
     }
     case "rename_path":
+      // The mock rename already refuses a taken name, so noReplace is the same.
       return vfs.rename(a.sessionId, a.from, a.to), null;
     case "delete_path":
-      return vfs.remove(a.sessionId, a.path), null;
+      return vfs.remove(a.sessionId, a.path, a.recursive !== false), null;
+    case "trash_paths":
+      if (a.sessionId !== "local") throw { kind: "unsupported", message: "Only files on this computer can go to the trash" };
+      return vfs.trash(a.sessionId, a.paths);
+    case "restore_trashed":
+      return vfs.restore(a.tokens);
     case "create_directory":
       return vfs.mkdir(a.sessionId, a.path), null;
     case "duplicate_path":
-      return vfs.duplicate(a.sessionId, a.path), null;
+      return vfs.duplicate(a.sessionId, a.path);
     case "copy_path":
       return vfs.copy(a.sessionId, a.from, a.to), null;
     case "chmod_path":
@@ -760,6 +766,21 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
     case "bridge_set_policy":
     case "bridge_register_mcp":
       return data.bridgeStatus;
+    case "bridge_set_port": {
+      const st = data.bridgeStatus;
+      st.configuredPort = a.port as number;
+      // Running bridge picks the new port up immediately (a real restart).
+      if (st.running) {
+        st.port = a.port as number;
+        st.url = `http://127.0.0.1:${a.port}`;
+      }
+      return { ...st };
+    }
+    case "bridge_regenerate_token": {
+      const st = data.bridgeStatus;
+      st.token = `demo-${Math.random().toString(16).slice(2, 10)}`;
+      return { ...st };
+    }
     case "bridge_set_session_access": {
       const st = data.bridgeStatus;
       const rest = st.enabledSessions.filter((s) => s !== a.sessionId);

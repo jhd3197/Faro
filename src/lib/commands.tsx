@@ -1,5 +1,8 @@
-import type { ReactNode } from "react";
+import { useSyncExternalStore, type ReactNode } from "react";
+import { describeUndo, peekRedo, peekUndo, requestUndo, subscribeUndo, undoVersion } from "@faro/file-ui";
 import {
+  Undo2,
+  Redo2,
   Plug,
   Unplug,
   Download,
@@ -140,7 +143,32 @@ export function useCommands(): Command[] {
     (focused.sessionId === LOCAL_SESSION ||
       profiles.find((p) => p.id === focusedProfileId)?.protocol === "sftp");
 
+  useSyncExternalStore(subscribeUndo, undoVersion, undoVersion);
+  const lastUndo = peekUndo();
+  const lastRedo = peekRedo();
+  const runFileUndo = (dir: "undo" | "redo") => {
+    if (!requestUndo(dir)) toast.info("Open a file pane to undo file operations");
+  };
+
   const cmds: Command[] = [
+    {
+      id: "file-undo",
+      title: lastUndo ? `Undo: ${describeUndo(lastUndo)}` : "Undo File Operation",
+      group: "File",
+      icon: <Undo2 size={14} />,
+      keywords: "undo revert rename move paste trash restore",
+      enabled: !!lastUndo,
+      run: () => runFileUndo("undo"),
+    },
+    {
+      id: "file-redo",
+      title: lastRedo ? `Redo: ${describeUndo(lastRedo)}` : "Redo File Operation",
+      group: "File",
+      icon: <Redo2 size={14} />,
+      keywords: "redo again",
+      enabled: !!lastRedo,
+      run: () => runFileUndo("redo"),
+    },
     {
       id: "new-connection",
       title: "New Connection…",

@@ -174,6 +174,22 @@ const oauthAppArgs = (app?: OAuthApp) => ({
   clientSecret: app?.clientSecret?.trim() || null,
 });
 
+/** One path's result from `trashPaths` (Plan 38). */
+export interface TrashOutcome {
+  path: string;
+  ok: boolean;
+  restore: string | null;
+  error: { kind: string; message: string } | null;
+}
+
+/** One token's result from `restoreTrashed`. */
+export interface RestoreOutcome {
+  token: string;
+  path: string | null;
+  ok: boolean;
+  error: { kind: string; message: string } | null;
+}
+
 export const ipc = {
   revealLocalPath: (path: string) => invoke<void>("reveal_local_path", { path }),
   /** The local crash log (`<app data>/logs/faro.log`), or null before it opens. */
@@ -194,8 +210,13 @@ export const ipc = {
   /** 1Password without the app: add the account to the CLI and sign in. */
   passwordManagerOpAddAccount: (address: string, email: string, secretKey: string, password: string) =>
     invoke<void>("password_manager_op_add_account", { address, email, secretKey, password }),
+  /** Bitwarden with an empty password: unlock through Bitwarden Desktop
+   *  (Windows Hello / Touch ID). 1Password with none: approve in its app. */
   passwordManagerUnlock: (provider: PasswordManagerId, password: string) =>
     invoke<void>("password_manager_unlock", { provider, password }),
+  /** Bitwarden: pull the vault from the server (`bw sync`). */
+  passwordManagerSync: (provider: PasswordManagerId) =>
+    invoke<void>("password_manager_sync", { provider }),
   passwordManagerLock: (provider: PasswordManagerId) =>
     invoke<void>("password_manager_lock", { provider }),
   passwordManagerItems: (provider: PasswordManagerId, query: string) =>
@@ -585,6 +606,18 @@ export const ipc = {
   renamePath: (sessionId: SessionId, from: string, to: string) =>
     invoke<void>("rename_path", { sessionId, from, to }),
 
+  // Rename that refuses when `to` exists (undo / redo, Plan 38).
+  renamePathNoReplace: (sessionId: SessionId, from: string, to: string) =>
+    invoke<void>("rename_path", { sessionId, from, to, noReplace: true }),
+
+  // Move local paths to the Recycle Bin / Trash, each on its own. `restore`
+  // is a token for restoreTrashed (null when it can't be put back).
+  trashPaths: (sessionId: SessionId, paths: string[]) =>
+    invoke<TrashOutcome[]>("trash_paths", { sessionId, paths }),
+
+  restoreTrashed: (tokens: string[]) =>
+    invoke<RestoreOutcome[]>("restore_trashed", { tokens }),
+
   deletePath: (sessionId: SessionId, path: string, recursive: boolean) =>
     invoke<void>("delete_path", { sessionId, path, recursive }),
 
@@ -596,7 +629,7 @@ export const ipc = {
 
   // Copy a file/folder alongside the original; backend picks a free name.
   duplicatePath: (sessionId: SessionId, path: string) =>
-    invoke<void>("duplicate_path", { sessionId, path }),
+    invoke<string>("duplicate_path", { sessionId, path }),
 
   // Copy a file/folder to exactly `to` on the same connection (Paste after
   // Copy). Refuses to overwrite or to copy a folder into itself.
@@ -782,6 +815,8 @@ export const ipc = {
   bridgeStop: () => invoke<BridgeStatus>("bridge_stop"),
   bridgeSetEnabled: (enabled: boolean) =>
     invoke<BridgeStatus>("bridge_set_enabled", { enabled }),
+  bridgeSetPort: (port: number) => invoke<BridgeStatus>("bridge_set_port", { port }),
+  bridgeRegenerateToken: () => invoke<BridgeStatus>("bridge_regenerate_token"),
   bridgeStatus: () => invoke<BridgeStatus>("bridge_status"),
   bridgeSetSessionAccess: (sessionId: SessionId, enabled: boolean) =>
     invoke<BridgeStatus>("bridge_set_session_access", { sessionId, enabled }),

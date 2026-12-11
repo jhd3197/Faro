@@ -15,6 +15,14 @@ import type {
 } from "./types";
 import { fileIcon, type FileIconSpec } from "./lib/fileIcons";
 import type { FileBrowserAction } from "./lib/keys";
+import type { RestoreResult, TrashResult } from "./lib/fileUndo";
+
+/** A button on a confirmation: "Undo" for the operation it reports. The host
+ *  runs it with `requestUndo("undo", undoId)`. */
+export interface NotifyAction {
+  label: string;
+  undoId: number;
+}
 import type { ColumnWidths } from "./lib/columns";
 
 // ---------------------------------------------------------------------------
@@ -35,7 +43,21 @@ export interface FileSystemAdapter {
   /** Which operations this backend supports (hides chmod/mkdir for object stores). */
   capabilities(sessionId: SessionId): Promise<Capabilities>;
   rename(sessionId: SessionId, from: string, to: string): Promise<void>;
+  /** Optional: a rename that refuses when `to` exists. Undo and redo use it so
+   *  they never replace anything; without it they check the listing first. */
+  renameNoReplace?(sessionId: SessionId, from: string, to: string): Promise<void>;
   remove(sessionId: SessionId, path: string, recursive: boolean): Promise<void>;
+  /**
+   * Optional: whether deletes on this connection can go to the OS Recycle Bin
+   * / Trash. With `trash` this turns Delete into "move to the trash" (undoable)
+   * and Shift+Delete into the permanent delete.
+   */
+  canTrash?(sessionId: SessionId): boolean;
+  /** Optional: move paths to the trash, each on its own. `restore` is a token
+   *  for `restoreTrashed`, or null when the item can't be put back from here. */
+  trash?(sessionId: SessionId, paths: string[]): Promise<TrashResult[]>;
+  /** Optional: put trashed items back where they were. Never overwrites. */
+  restoreTrashed?(sessionId: SessionId, tokens: string[]): Promise<RestoreResult[]>;
   mkdir(sessionId: SessionId, path: string): Promise<void>;
   chmod(sessionId: SessionId, path: string, mode: number): Promise<void>;
   /** Reveal a local item in the operating system's file manager. */
@@ -77,7 +99,7 @@ export interface FileSystemAdapter {
    * picks a non-colliding name like "foo copy"). Omit it and the pane doesn't
    * offer "Duplicate". May reject for backends that can't copy server-side.
    */
-  duplicate?(sessionId: SessionId, path: string, kind: FileKind): Promise<void>;
+  duplicate?(sessionId: SessionId, path: string, kind: FileKind): Promise<string | void>;
   /**
    * Optional: copy a file/folder to exactly `to` on the same connection (the
    * pane picks a free name first). Must refuse rather than overwrite. Omit it
@@ -88,7 +110,7 @@ export interface FileSystemAdapter {
    * Optional: show a short confirmation or failure ("Copied 3 items"). Without
    * it the pane shows the message in its own status line.
    */
-  notify?(message: string, variant?: "info" | "success" | "error"): void;
+  notify?(message: string, variant?: "info" | "success" | "error", action?: NotifyAction): void;
   /**
    * Optional: archive a remote directory on the server (one `tar`/`zip`
    * command) and download the single resulting file — far cheaper than walking
@@ -192,6 +214,9 @@ export interface PaneSettings {
    * the same "mod+shift+key" spelling as `comboFromEvent`.
    */
   keyBindings?: Partial<Record<FileBrowserAction, string>>;
+  /** Ask before moving to the trash (Plan 38). Default false: Delete trashes
+   *  at once and the confirmation offers Undo. Permanent deletes always ask. */
+  confirmTrash?: boolean;
   /**
    * Optional: details-view column widths (percent of the list per column id,
    * from dragging the header handles); null = the built-in layout. Supply

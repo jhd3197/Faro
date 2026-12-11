@@ -1,3 +1,4 @@
+import { trashLocal } from "@/lib/localTrash";
 import { create } from "zustand";
 import { ipc, onDedupeEvent } from "@/lib/ipc";
 import { toast } from "./toastStore";
@@ -191,6 +192,21 @@ export const useDedupe = create<DedupeStoreState>((set, get) => ({
     if (paths.length === 0) return;
     set({ deleting: true });
     try {
+      if (sessionId === LOCAL_SESSION) {
+        // On this computer: the Recycle Bin / Trash, with Undo (Plan 38).
+        const res = await trashLocal(paths, `${paths.length} duplicate${paths.length === 1 ? "" : "s"}`);
+        const deleted = new Set(get().deleted);
+        for (const r of res) if (r.ok) deleted.add(r.path);
+        set({ deleted });
+        const failed = res.filter((r) => !r.ok);
+        if (failed.length) {
+          toast.warning(
+            "Some files couldn't go to the trash",
+            `${failed.length} kept: ${failed[0].error?.message ?? "unknown error"}`
+          );
+        }
+        return;
+      }
       const errors = await ipc.dedupeDelete(sessionId, paths);
       const failed = new Set(errors.map((e) => e.split(": ")[0]));
       const deleted = new Set(get().deleted);
