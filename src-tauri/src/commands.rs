@@ -2719,6 +2719,24 @@ pub async fn bridge_status(state: State<'_, AppState>) -> Result<BridgeStatus, S
     Ok(state.bridge.status().await)
 }
 
+/// Change the local port the bridge listens on (persisted). Restarts the
+/// listener when it is running so the new port applies immediately.
+#[tauri::command]
+pub async fn bridge_set_port(
+    port: u16,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BridgeStatus, String> {
+    state.bridge.set_port(app, port).await.map_err(err)
+}
+
+/// Mint a new bridge token. Every saved agent config stops working until it is
+/// re-registered; `faro-cli` picks the new one up from the discovery file.
+#[tauri::command]
+pub async fn bridge_regenerate_token(state: State<'_, AppState>) -> Result<BridgeStatus, String> {
+    Ok(state.bridge.regenerate_token().await)
+}
+
 #[tauri::command]
 pub async fn bridge_set_session_access(
     session_id: String,

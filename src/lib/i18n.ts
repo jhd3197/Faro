@@ -338,6 +338,23 @@ const ZH: Record<string, string> = {
   "Server URL": "服务器 URL",
   "Server access": "服务器访问",
   "Local endpoint": "本地端点",
+  Apply: "应用",
+  "Fixed across launches": "重启后保持不变",
+  "Agent Bridge port": "智能代理桥接端口",
+  "Agent Bridge port unavailable": "智能代理桥接端口不可用",
+  "Agent Bridge moved to the new port": "智能代理桥接已切换到新端口",
+  "Port saved": "端口已保存",
+  "Couldn't change the Agent Bridge port": "无法更改智能代理桥接端口",
+  "Invalid port": "端口无效",
+  "Pick a whole number between 1024 and 65535.": "请输入 1024 到 65535 之间的整数。",
+  "Generate a new token": "生成新令牌",
+  "Generate a new token?": "生成新令牌？",
+  "Agents you registered with the current token stop working until you register the MCP again. faro-cli picks up the new token on its own.":
+    "使用当前令牌注册的代理将停止工作，直到你重新注册 MCP。faro-cli 会自动使用新令牌。",
+  Generate: "生成",
+  "New token generated": "已生成新令牌",
+  "Saved agent configs need the new token: register the MCP again.": "已保存的代理配置需要新令牌：请重新注册 MCP。",
+  "Couldn't generate a new token": "无法生成新令牌",
   "Allow all": "全部允许",
   "Auto-approve": "自动批准",
   "Privileged commands (sudo)": "特权命令（sudo）",
@@ -931,6 +948,10 @@ function translate(value: string): string {
     return value.replace(trimmed, `${action}失败：${pathFailure[2]}`);
   }
   return value
+    .replace(
+      /^Port (\d+) is taken or blocked, so the bridge is listening on (\d+) for now\.$/,
+      "端口 $1 被占用或被阻止，桥接暂时监听在 $2。"
+    )
     .replace(/^Faro (.+) is available\.$/i, "Faro $1 可用。")
     .replace(/^Downloading update(.*)$/i, "正在下载更新$1")
     .replace(/^(\d+) files?$/i, "$1 个文件")

@@ -766,6 +766,21 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
     case "bridge_set_policy":
     case "bridge_register_mcp":
       return data.bridgeStatus;
+    case "bridge_set_port": {
+      const st = data.bridgeStatus;
+      st.configuredPort = a.port as number;
+      // Running bridge picks the new port up immediately (a real restart).
+      if (st.running) {
+        st.port = a.port as number;
+        st.url = `http://127.0.0.1:${a.port}`;
+      }
+      return { ...st };
+    }
+    case "bridge_regenerate_token": {
+      const st = data.bridgeStatus;
+      st.token = `demo-${Math.random().toString(16).slice(2, 10)}`;
+      return { ...st };
+    }
     case "bridge_set_session_access": {
       const st = data.bridgeStatus;
       const rest = st.enabledSessions.filter((s) => s !== a.sessionId);
