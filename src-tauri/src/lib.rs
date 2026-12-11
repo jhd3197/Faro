@@ -760,6 +760,7 @@ pub fn run() {
             commands::bridge_start,
             commands::bridge_stop,
             commands::bridge_set_enabled,
+            commands::bridge_set_port,
             commands::bridge_status,
             commands::bridge_set_session_access,
             commands::bridge_set_policy,

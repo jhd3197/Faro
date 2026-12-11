@@ -2680,6 +2680,17 @@ pub async fn bridge_status(state: State<'_, AppState>) -> Result<BridgeStatus, S
     Ok(state.bridge.status().await)
 }
 
+/// Change the local port the bridge listens on (persisted). Restarts the
+/// listener when it is running so the new port applies immediately.
+#[tauri::command]
+pub async fn bridge_set_port(
+    port: u16,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<BridgeStatus, String> {
+    state.bridge.set_port(app, port).await.map_err(err)
+}
+
 #[tauri::command]
 pub async fn bridge_set_session_access(
     session_id: String,

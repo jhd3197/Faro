@@ -526,6 +526,7 @@ export function AgentBridgeSetup({ onClose }: { onClose: () => void }) {
   const start = useBridge((s) => s.start);
   const stop = useBridge((s) => s.stop);
   const setEnabled = useBridge((s) => s.setEnabled);
+  const setPort = useBridge((s) => s.setPort);
   const setSessionAccess = useBridge((s) => s.setSessionAccess);
   const setPolicy = useBridge((s) => s.setPolicy);
   const setDirectCli = useBridge((s) => s.setDirectCli);
@@ -562,6 +563,20 @@ export function AgentBridgeSetup({ onClose }: { onClose: () => void }) {
     setPolicy({ ...policy, ...patch });
 
   const [showToken, setShowToken] = useState(false);
+  // Port editor draft; follows the persisted port whenever the backend moves it
+  // (a conflict fallback included).
+  const [portDraft, setPortDraft] = useState(String(status.configuredPort));
+  useEffect(() => {
+    setPortDraft(String(status.configuredPort));
+  }, [status.configuredPort]);
+  const applyPort = () => {
+    const n = Number(portDraft);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) {
+      toast.error("Invalid port", "Pick a whole number between 1 and 65535.");
+      return;
+    }
+    void setPort(n);
+  };
   useEffect(() => {
     refresh();
     loadCommands();
@@ -618,6 +633,39 @@ export function AgentBridgeSetup({ onClose }: { onClose: () => void }) {
                 </span>
               )}
             </div>
+            <div className="mt-3 flex items-center gap-2">
+              <span className="text-xs text-text-muted">Port</span>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={portDraft}
+                onChange={(e) => setPortDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") applyPort();
+                }}
+                className="h-7 w-24 rounded border border-border bg-bg-subtle px-2 font-mono text-xs text-text outline-none focus:border-text-dim"
+              />
+              <button
+                onClick={applyPort}
+                disabled={portDraft === String(status.configuredPort)}
+                className="rounded-md border border-border px-2 py-1 text-[11px] text-text hover:bg-bg-hover disabled:opacity-40"
+              >
+                Apply
+              </button>
+              <span className="text-[11px] text-text-dim">
+                Fixed across launches
+                {status.running && status.port ? ` — live on ${status.port}` : ""}
+              </span>
+            </div>
+            {status.portConflict !== null && (
+              <div className="mt-2 flex items-start gap-1.5 rounded-md border border-warning/30 bg-warning/10 px-2.5 py-1.5 text-[11px] text-warning">
+                <CircleAlert size={12} className="mt-0.5 shrink-0" />
+                Port {status.portConflict} was already in use, so the bridge moved to{" "}
+                {status.port ?? status.configuredPort}. Pick a free port above to keep
+                the endpoint stable.
+              </div>
+            )}
             {status.running && (
               <div className="mt-3 space-y-2">
                 <Row label="URL">

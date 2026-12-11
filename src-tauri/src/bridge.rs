@@ -65,6 +65,15 @@ const SEARCH_MAX_DEPTH: usize = 6;
 /// the AI never has to handle either. Deleted when the bridge stops.
 const DISCOVERY_FILE: &str = "agent-endpoint.json";
 
+/// The fixed local port the bridge listens on. Persisted in `bridge.json`, so
+/// an agent's saved MCP config keeps working across restarts. It only moves
+/// when the user edits it or the port is genuinely taken.
+const DEFAULT_PORT: u16 = 8723;
+
+fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+
 /// How much approval friction the user has opted to remove. Every field
 /// defaults to `false` — i.e. the original "approve everything" behaviour.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,12 +245,15 @@ pub enum SkillStatus {
 
 /// On-disk shape of `bridge.json`. Session ids are per-connect UUIDs, so the
 /// allow-list is keyed by *profile* id and re-applied when a session connects.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct PersistedConfig {
     /// Master on/off switch. Default false (serde `default` => old configs
     /// without the key stay off), so local work exposes nothing until opted in.
     enabled: bool,
+    /// Fixed local port. Missing in old configs → the default port.
+    #[serde(default = "default_port")]
+    port: u16,
     enabled_profiles: Vec<String>,
     policy: ApprovalPolicy,
     /// Per-server access levels from the access matrix, keyed by profile id.
@@ -265,6 +277,22 @@ struct PersistedConfig {
     direct_cli: bool,
 }
 
+impl Default for PersistedConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_PORT,
+            enabled_profiles: Vec::new(),
+            policy: ApprovalPolicy::default(),
+            profile_access: HashMap::new(),
+            saved_commands: Vec::new(),
+            skills: Vec::new(),
+            skills_migrated: false,
+            direct_cli: false,
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BridgeStatus {
@@ -272,7 +300,12 @@ pub struct BridgeStatus {
     /// Master switch state (persisted). When false nothing listens at all.
     pub enabled: bool,
     pub url: Option<String>,
+    /// Live port while running, else `None`.
     pub port: Option<u16>,
+    /// Persisted port the bridge binds on next start. Stable across launches.
+    pub configured_port: u16,
+    /// Port that was already taken and forced this run onto another one, if any.
+    pub port_conflict: Option<u16>,
     pub token: Option<String>,
     pub enabled_sessions: Vec<String>,
     pub policy: ApprovalPolicy,
@@ -334,6 +367,9 @@ enum OpClass {
 
 struct Running {
     port: u16,
+    /// The configured port was taken, so this run listens elsewhere. Cleared on
+    /// stop; surfaced to the UI as a warning.
+    port_conflict: Option<u16>,
     token: String,
     /// Path of the discovery file written on start, removed on stop.
     endpoint_path: PathBuf,
@@ -346,6 +382,9 @@ pub struct BridgeState {
     /// Master on/off switch (the persisted `enabled` key). Default false:
     /// while off the bridge never starts and no token/discovery file exists.
     enabled_master: Mutex<bool>,
+    /// The fixed local port the bridge binds on (persisted in `bridge.json`).
+    /// Only changes when the user edits it or a bind conflict moves it.
+    port: Mutex<u16>,
     /// Runtime allow-list, keyed by session id (per-connect UUID).
     pub(crate) enabled: Mutex<HashSet<String>>,
     /// Persistent allow-list, keyed by profile id; re-applied on connect.
@@ -531,6 +570,7 @@ impl BridgeState {
         }
         Ok(Self {
             enabled_master: Mutex::new(cfg.enabled),
+            port: Mutex::new(if cfg.port == 0 { DEFAULT_PORT } else { cfg.port }),
             enabled_profiles: Mutex::new(cfg.enabled_profiles.into_iter().collect()),
             policy: Mutex::new(cfg.policy),
             profile_access: Mutex::new(cfg.profile_access),
@@ -549,6 +589,7 @@ impl BridgeState {
         };
         let cfg = PersistedConfig {
             enabled: *self.enabled_master.lock().await,
+            port: *self.port.lock().await,
             enabled_profiles: self.enabled_profiles.lock().await.iter().cloned().collect(),
             policy: *self.policy.lock().await,
             profile_access: self.profile_access.lock().await.clone(),
@@ -565,6 +606,7 @@ impl BridgeState {
     pub async fn status(&self) -> BridgeStatus {
         let running = self.running.lock().await;
         let enabled = *self.enabled_master.lock().await;
+        let configured_port = *self.port.lock().await;
         let enabled_sessions = self.enabled.lock().await.iter().cloned().collect();
         let policy = *self.policy.lock().await;
         let enabled_profiles = self.enabled_profiles.lock().await.iter().cloned().collect();
@@ -576,6 +618,8 @@ impl BridgeState {
                 enabled,
                 url: Some(format!("http://127.0.0.1:{}", r.port)),
                 port: Some(r.port),
+                configured_port,
+                port_conflict: r.port_conflict,
                 token: Some(r.token.clone()),
                 enabled_sessions,
                 policy,
@@ -588,6 +632,8 @@ impl BridgeState {
                 enabled,
                 url: None,
                 port: None,
+                configured_port,
+                port_conflict: None,
                 token: None,
                 enabled_sessions,
                 policy,
@@ -602,8 +648,31 @@ impl BridgeState {
         if self.running.lock().await.is_some() {
             return Ok(self.status().await);
         }
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-        let port = listener.local_addr()?.port();
+        // Bind the persisted fixed port first so an agent's saved MCP URL keeps
+        // working across restarts. Only a real conflict moves us off it: then we
+        // take an ephemeral port for this run and flag it in the status so the
+        // user can pick a different port in Settings.
+        let configured = *self.port.lock().await;
+        let (listener, port, port_conflict) =
+            match TcpListener::bind(("127.0.0.1", configured)).await {
+                Ok(l) => (l, configured, None),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    let l = TcpListener::bind(("127.0.0.1", 0)).await.with_context(|| {
+                        format!(
+                            "port {configured} is already in use and no fallback port could be bound — \
+                             change the port in Agent Bridge settings"
+                        )
+                    })?;
+                    let fallback = l.local_addr()?.port();
+                    tracing::warn!(
+                        port = configured,
+                        fallback,
+                        "agent bridge port in use — listening on a fallback port for this run"
+                    );
+                    (l, fallback, Some(configured))
+                }
+                Err(e) => return Err(e).with_context(|| format!("bind 127.0.0.1:{configured}")),
+            };
         let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
         // Publish the live endpoint so `faro-cli agent …` can find it with no
@@ -629,6 +698,7 @@ impl BridgeState {
 
         *self.running.lock().await = Some(Running {
             port,
+            port_conflict,
             token,
             endpoint_path,
             shutdown: Some(tx),
@@ -659,6 +729,30 @@ impl BridgeState {
             self.start(app).await?;
         } else {
             self.stop().await;
+        }
+        Ok(self.status().await)
+    }
+
+    /// Change the fixed local port the bridge binds on. Persisted; when the
+    /// bridge is running it is restarted so the new port takes effect at once.
+    /// A port already taken by something else surfaces as the normal start
+    /// error (or the normal conflict fallback) rather than being swallowed.
+    pub async fn set_port(
+        self: &Arc<Self>,
+        app: AppHandle,
+        port: u16,
+    ) -> Result<BridgeStatus> {
+        if port == 0 {
+            anyhow::bail!("pick a port between 1 and 65535");
+        }
+        let was_running = self.running.lock().await.is_some();
+        if was_running {
+            self.stop().await;
+        }
+        *self.port.lock().await = port;
+        self.persist().await;
+        if was_running {
+            self.start(app).await?;
         }
         Ok(self.status().await)
     }

@@ -28,6 +28,8 @@ const EMPTY: BridgeStatus = {
   enabled: false,
   url: null,
   port: null,
+  configuredPort: 8723,
+  portConflict: null,
   token: null,
   enabledSessions: [],
   policy: { allowAll: false, autoRead: false, autoSafeExec: false, allowSudo: false },
@@ -49,6 +51,7 @@ interface BridgeStoreState {
   start: () => Promise<void>;
   stop: () => Promise<void>;
   setEnabled: (enabled: boolean) => Promise<void>;
+  setPort: (port: number) => Promise<void>;
   setSessionAccess: (sessionId: string, enabled: boolean) => Promise<void>;
   setPolicy: (policy: ApprovalPolicy) => Promise<void>;
   /** "Allow direct CLI access" (issue #81). */
@@ -174,9 +177,38 @@ export const useBridge = create<BridgeStoreState>((set, get) => ({
     try {
       const status = await ipc.bridgeStart();
       set({ status });
-      toast.success("Agent Bridge started", status.url ?? undefined);
+      if (status.portConflict !== null) {
+        toast.warning(
+          `Port ${status.portConflict} was in use`,
+          `Agent Bridge is listening on ${status.port ?? status.configuredPort} instead — change it in the Local endpoint card.`
+        );
+      } else {
+        toast.success("Agent Bridge started", status.url ?? undefined);
+      }
     } catch (e) {
       toast.error("Couldn't start Agent Bridge", String(e));
+    }
+  },
+
+  setPort: async (port) => {
+    try {
+      const status = await ipc.bridgeSetPort(port);
+      set({ status });
+      if (status.portConflict !== null) {
+        toast.warning(
+          `Port ${status.portConflict} is in use`,
+          `The bridge fell back to ${status.port ?? status.configuredPort}. Pick a free port.`
+        );
+      } else {
+        toast.success(
+          status.running
+            ? "Agent Bridge moved to the new port"
+            : "Port saved",
+          status.running ? status.url ?? undefined : `Next start listens on :${status.configuredPort}`
+        );
+      }
+    } catch (e) {
+      toast.error("Couldn't change the Agent Bridge port", String(e));
     }
   },
 
@@ -196,7 +228,14 @@ export const useBridge = create<BridgeStoreState>((set, get) => ({
     try {
       const status = await ipc.bridgeSetEnabled(enabled);
       set({ status });
-      toast.info(enabled ? "Agent Bridge enabled" : "Agent Bridge disabled");
+      if (enabled && status.portConflict !== null) {
+        toast.warning(
+          `Port ${status.portConflict} was in use`,
+          `Agent Bridge is listening on ${status.port ?? status.configuredPort} instead.`
+        );
+      } else {
+        toast.info(enabled ? "Agent Bridge enabled" : "Agent Bridge disabled");
+      }
     } catch (e) {
       toast.error("Couldn't update Agent Bridge", String(e));
       // The bridge may have failed to bind a port; reconcile with the backend.
