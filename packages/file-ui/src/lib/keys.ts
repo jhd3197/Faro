@@ -8,6 +8,9 @@ export type FileBrowserAction =
   | "rename"
   | "open"
   | "delete"
+  | "deletePermanent"
+  | "undo"
+  | "redo"
   | "parentDir"
   | "selectAll"
   | "quickInfo"
@@ -27,6 +30,9 @@ export const DEFAULT_FILE_BROWSER_KEYBINDINGS: Record<FileBrowserAction, string>
   rename: "f2",
   open: "enter",
   delete: "delete",
+  deletePermanent: "shift+delete",
+  undo: "mod+z",
+  redo: "mod+shift+z",
   parentDir: "backspace",
   selectAll: "mod+a",
   quickInfo: "space",

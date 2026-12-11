@@ -142,6 +142,9 @@ image = { version = "0.25", default-features = false, features = [
 # uploads it back on every save.
 notify = "6"
 
+# Local deletes go to the Recycle Bin / Trash, and come back for undo (Plan 38).
+trash = "5"
+
 # OS keychain for OAuth tokens (Dropbox et al., Plan 5 Phase 5). Native backends
 # only (Windows Credential Manager / macOS Keychain / Linux keyutils) so there's
 # no dbus/secret-service build dependency.

@@ -108,6 +108,7 @@ const SECTION_SETTING_KEYS: Partial<Record<SettingsSectionId, (keyof PersistedSe
     "paneDensity",
     "browserLayout",
     "remoteImagePreviews",
+    "confirmTrash",
     "defaultEditor",
     "editorOpenWith",
     "editorAutoSave",
@@ -695,6 +696,13 @@ export function Settings({ onClose }: Props) {
               help="Thumbnails for images on SFTP, S3, FTP and the rest, fetched only for rows you scroll to. Local images always preview. Per connection from the file toolbar."
               checked={s.remoteImagePreviews === "on"}
               onChange={(v) => s.setRemoteImagePreviews(v ? "on" : "off")}
+            />
+            <CheckRow
+              label="Ask before moving to the trash"
+              keywords="delete recycle bin confirm undo"
+              help="Delete on this computer moves files to the Recycle Bin or Trash, and Undo (Ctrl+Z) brings them back. Shift+Delete always asks, then deletes permanently. Remote deletes are permanent and always ask."
+              checked={s.confirmTrash}
+              onChange={s.setConfirmTrash}
             />
           </>
         );

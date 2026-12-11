@@ -1618,10 +1618,49 @@ pub async fn rename_path(
     session_id: String,
     from: String,
     to: String,
+    no_replace: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<(), FaroError> {
     let fs = fs_for(&session_id, &state).await?;
+    // Undo / redo (Plan 38) must never replace whatever now sits at `to`.
+    if no_replace.unwrap_or(false) {
+        // Local `rename_no_replace` publishes through a hard link, which only
+        // works for files. A folder: refuse a taken name, then rename.
+        if session_id == LOCAL_SESSION && tokio::fs::symlink_metadata(&from).await.map(|m| m.is_dir()).unwrap_or(false) {
+            if tokio::fs::symlink_metadata(&to).await.is_ok() {
+                return Err(FaroError::new(crate::error::ErrorKind::Conflict, format!("{to} already exists")));
+            }
+            return fs.rename(&from, &to).await.map_err(FaroError::from);
+        }
+        return fs.rename_no_replace(&from, &to).await.map_err(FaroError::from);
+    }
     fs.rename(&from, &to).await.map_err(FaroError::from)
+}
+
+/// Move local paths to the Recycle Bin / Trash (Plan 38). Each path is handled
+/// on its own; see `trash::TrashOutcome`.
+#[tauri::command]
+pub async fn trash_paths(
+    session_id: String,
+    paths: Vec<String>,
+) -> Result<Vec<crate::trash::TrashOutcome>, FaroError> {
+    if session_id != LOCAL_SESSION {
+        return Err(FaroError::new(
+            crate::error::ErrorKind::Unsupported,
+            "Only files on this computer can go to the trash",
+        ));
+    }
+    tokio::task::spawn_blocking(move || crate::trash::trash_paths_blocking(&paths))
+        .await
+        .map_err(|e| FaroError::other(e.to_string()))
+}
+
+/// Put items trashed by `trash_paths` back (undo). Never overwrites.
+#[tauri::command]
+pub async fn restore_trashed(tokens: Vec<String>) -> Result<Vec<crate::trash::RestoreOutcome>, FaroError> {
+    tokio::task::spawn_blocking(move || crate::trash::restore_blocking(&tokens))
+        .await
+        .map_err(|e| FaroError::other(e.to_string()))
 }
 
 #[tauri::command]
@@ -1712,7 +1751,7 @@ fn duplicate_remote_command(src: &str, dst: &str) -> String {
     )
 }
 
-pub(crate) fn duplicate_local(path: &str) -> Result<(), String> {
+pub(crate) fn duplicate_local(path: &str) -> Result<String, String> {
     let src = Path::new(path);
     if !src.exists() {
         return Err(format!("{path} does not exist"));
@@ -1740,10 +1779,10 @@ pub(crate) fn duplicate_local(path: &str) -> Result<(), String> {
     } else {
         std::fs::copy(src, &dst).map_err(err)?;
     }
-    Ok(())
+    Ok(dst.to_string_lossy().into_owned())
 }
 
-pub(crate) async fn duplicate_ssh(ssh: &Arc<SshSession>, path: &str) -> Result<(), String> {
+pub(crate) async fn duplicate_ssh(ssh: &Arc<SshSession>, path: &str) -> Result<String, String> {
     let path = path.trim_end_matches('/');
     let (parent, name) = split_remote(path);
     let mut n = 1;
@@ -1773,7 +1812,7 @@ pub(crate) async fn duplicate_ssh(ssh: &Arc<SshSession>, path: &str) -> Result<(
             format!("copy failed: {msg}")
         });
     }
-    Ok(())
+    Ok(dst)
 }
 
 /// Copy a file/folder next to the original under a free "… copy" name. Local
@@ -1784,7 +1823,7 @@ pub async fn duplicate_path(
     session_id: String,
     path: String,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if session_id == LOCAL_SESSION {
         return duplicate_local(&path);
     }
