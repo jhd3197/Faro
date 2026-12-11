@@ -770,6 +770,11 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
       }
       return { ...st };
     }
+    case "bridge_regenerate_token": {
+      const st = data.bridgeStatus;
+      st.token = `demo-${Math.random().toString(16).slice(2, 10)}`;
+      return { ...st };
+    }
     case "bridge_set_session_access": {
       const st = data.bridgeStatus;
       const rest = st.enabledSessions.filter((s) => s !== a.sessionId);

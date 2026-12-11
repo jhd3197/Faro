@@ -761,6 +761,7 @@ pub fn run() {
             commands::bridge_stop,
             commands::bridge_set_enabled,
             commands::bridge_set_port,
+            commands::bridge_regenerate_token,
             commands::bridge_status,
             commands::bridge_set_session_access,
             commands::bridge_set_policy,

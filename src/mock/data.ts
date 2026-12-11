@@ -282,9 +282,9 @@ export const transfers: Transfer[] = [
 export const bridgeStatus: BridgeStatus = {
   running: true,
   enabled: true,
-  url: "http://127.0.0.1:8723",
-  port: 8723,
-  configuredPort: 8723,
+  url: "http://127.0.0.1:8724",
+  port: 8724,
+  configuredPort: 8724,
   portConflict: null,
   token: "demo-7f3a1c9b",
   enabledSessions: ["sess-p-api"],

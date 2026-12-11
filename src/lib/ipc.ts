@@ -788,6 +788,7 @@ export const ipc = {
   bridgeSetEnabled: (enabled: boolean) =>
     invoke<BridgeStatus>("bridge_set_enabled", { enabled }),
   bridgeSetPort: (port: number) => invoke<BridgeStatus>("bridge_set_port", { port }),
+  bridgeRegenerateToken: () => invoke<BridgeStatus>("bridge_regenerate_token"),
   bridgeStatus: () => invoke<BridgeStatus>("bridge_status"),
   bridgeSetSessionAccess: (sessionId: SessionId, enabled: boolean) =>
     invoke<BridgeStatus>("bridge_set_session_access", { sessionId, enabled }),
