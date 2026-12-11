@@ -133,6 +133,12 @@ export const tauriFileSystem: FileSystemAdapter = {
   capabilities: (sessionId) => ipc.capabilities(sessionId),
   resolvePath: (sessionId, path) => ipc.resolvePath(sessionId, path),
   rename: (sessionId, from, to) => ipc.renamePath(sessionId, from, to),
+  renameNoReplace: (sessionId, from, to) => ipc.renamePathNoReplace(sessionId, from, to),
+  // Local deletes go to the Recycle Bin / Trash (Plan 38); remote ones stay
+  // permanent.
+  canTrash: (sessionId) => sessionId === LOCAL_SESSION,
+  trash: (sessionId, paths) => ipc.trashPaths(sessionId, paths),
+  restoreTrashed: (_sessionId, tokens) => ipc.restoreTrashed(tokens),
   remove: (sessionId, path, recursive) =>
     ipc.deletePath(sessionId, path, recursive),
   mkdir: (sessionId, path) => ipc.createDirectory(sessionId, path),
@@ -167,10 +173,11 @@ export const tauriFileSystem: FileSystemAdapter = {
   // Copy / paste / move confirmations and failures go to the toast stack.
   // Confirmations ("Copied 3 items") are ephemeral: they stay out of the
   // notification centre and its unread count; failures are logged.
-  notify: (message, variant = "success") => {
+  notify: (message, variant = "success", action) => {
     useToasts.getState().push({
       variant,
       title: message,
+      action: action ? { label: action.label, fileUndo: action.undoId } : undefined,
       duration: variant === "error" ? 8000 : 3000,
       log: variant === "error",
       detail: variant === "error" ? message : undefined,
