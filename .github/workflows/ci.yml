@@ -110,3 +110,14 @@ jobs:
       - name: cargo clippy (warnings are errors)
         working-directory: src-tauri
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # RustSec advisories against Cargo.lock. Accepted exceptions, each with
+      # its reason, live in src-tauri/.cargo/audit.toml.
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: cargo audit (RustSec advisories)
+        working-directory: src-tauri
+        run: cargo audit

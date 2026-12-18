@@ -18,6 +18,7 @@ import { ArrowRightLeft } from "lucide-react";
 import { useSiteBrowser } from "@/hooks/useSiteBrowser";
 import { useRememberedLocalPath } from "@/hooks/useRememberedLocalPath";
 import { useSyncedPanes } from "@/hooks/useSyncedPanes";
+import { toast } from "@/stores/toastStore";
 
 type Side = "local" | "remote";
 
@@ -211,6 +212,12 @@ export function DualPaneBrowser() {
           paneId="remote"
           key={`${activeSessionId}:${siteBrowser.site?.id ?? "server"}`}
           title={siteBrowser.site?.name ?? (profile ? `Remote — ${profile.name}` : "Remote")}
+          onTitleClick={() => {
+            const name = siteBrowser.site?.name ?? profile?.name;
+            if (!name) return;
+            void navigator.clipboard.writeText(name);
+            toast.info("Name copied", name, undefined, { log: false });
+          }}
           sessionId={activeSessionId}
           path={remotePath}
           onPathChange={sync.onRemoteNavigate}

@@ -186,6 +186,7 @@ export const SETTINGS_REGISTRY: readonly SettingEntry[] = [
     ],
   },
   onOff("filePreview", "panes", "Preview the selected file", "text preview pane"),
+  onOff("confirmTrash", "panes", "Ask before moving to the trash", "delete recycle bin confirm undo"),
   { key: "defaultEditor", section: "panes", label: "External editor command", keywords: "edit in place code vscode", kind: "text", emptyLabel: "OS default" },
   {
     key: "editorOpenWith",

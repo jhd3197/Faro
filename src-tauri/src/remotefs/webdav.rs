@@ -167,28 +167,28 @@ fn parse_multistatus(xml: &str, base_path: &str, request_path: &str) -> Vec<DirE
             Ok(Event::Start(e)) => {
                 let local = e.local_name();
                 match local.as_ref() {
-                    b"response" => {
+                    "response" => {
                         href = None;
                         is_collection = false;
                         size = 0;
                         etag = None;
                         modified = None;
                     }
-                    b"href" => {
+                    "href" => {
                         capture = Some(Field::Href);
                         buf.clear();
                     }
-                    b"resourcetype" => in_resourcetype = true,
-                    b"collection" if in_resourcetype => is_collection = true,
-                    b"getcontentlength" => {
+                    "resourcetype" => in_resourcetype = true,
+                    "collection" if in_resourcetype => is_collection = true,
+                    "getcontentlength" => {
                         capture = Some(Field::ContentLength);
                         buf.clear();
                     }
-                    b"getlastmodified" => {
+                    "getlastmodified" => {
                         capture = Some(Field::LastModified);
                         buf.clear();
                     }
-                    b"getetag" => {
+                    "getetag" => {
                         capture = Some(Field::Etag);
                         buf.clear();
                     }
@@ -197,30 +197,34 @@ fn parse_multistatus(xml: &str, base_path: &str, request_path: &str) -> Vec<DirE
             }
             Ok(Event::Empty(e)) => {
                 let local = e.local_name();
-                if local.as_ref() == b"collection" && in_resourcetype {
+                if local.as_ref() == "collection" && in_resourcetype {
                     is_collection = true;
                 }
             }
             Ok(Event::Text(e)) => {
                 if capture.is_some() {
-                    if let Ok(t) = e.unescape() {
-                        buf.push_str(&t);
-                    }
+                    buf.push_str(&e.xml10_content());
+                }
+            }
+            // `&amp;` and friends arrive between the Text pieces around them.
+            Ok(Event::GeneralRef(e)) => {
+                if capture.is_some() {
+                    buf.push_str(&crate::xml_text::general_ref_text(&e));
                 }
             }
             Ok(Event::CData(e)) => {
                 if capture.is_some() {
-                    buf.push_str(&String::from_utf8_lossy(&e));
+                    buf.push_str(&e);
                 }
             }
             Ok(Event::End(e)) => {
                 let local = e.local_name();
                 match local.as_ref() {
-                    b"href" => {
+                    "href" => {
                         href = Some(buf.trim().to_string());
                         capture = None;
                     }
-                    b"getcontentlength" => {
+                    "getcontentlength" => {
                         // Only overwrite on a real value: a 404 propstat block
                         // re-declares the prop empty and must not clobber the 200.
                         if let Ok(n) = buf.trim().parse::<u64>() {
@@ -228,21 +232,21 @@ fn parse_multistatus(xml: &str, base_path: &str, request_path: &str) -> Vec<DirE
                         }
                         capture = None;
                     }
-                    b"getlastmodified" => {
+                    "getlastmodified" => {
                         if let Some(ts) = parse_http_date(buf.trim()) {
                             modified = Some(ts);
                         }
                         capture = None;
                     }
-                    b"getetag" => {
+                    "getetag" => {
                         let clean = clean_etag(buf.trim());
                         if !clean.is_empty() {
                             etag = Some(clean);
                         }
                         capture = None;
                     }
-                    b"resourcetype" => in_resourcetype = false,
-                    b"response" => {
+                    "resourcetype" => in_resourcetype = false,
+                    "response" => {
                         if let Some(h) = href.take() {
                             if let Some((entry_path, name)) = href_to_path(&h, base_path) {
                                 if entry_path != request_norm {

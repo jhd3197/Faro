@@ -27,6 +27,7 @@
 //! walks and reuses the pure halves). Symlinks are skipped, exactly as the walk
 //! already skips them.
 
+use object_store::ObjectStoreExt as _;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

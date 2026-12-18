@@ -132,4 +132,9 @@ pub trait RemoteFs: Send + Sync {
     async fn create_dir(&self, path: &str) -> anyhow::Result<()>;
     async fn chmod(&self, path: &str, mode: u32) -> anyhow::Result<()>;
     fn capabilities(&self) -> Capabilities;
+    /// Turn a relative path ("." / "./x" / "..") into the absolute path the
+    /// server uses. Only backends with a server-side realpath override this.
+    async fn canonicalize(&self, path: &str) -> anyhow::Result<String> {
+        anyhow::bail!("This connection cannot resolve relative paths ({path})")
+    }
 }

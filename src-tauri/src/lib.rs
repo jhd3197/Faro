@@ -12,6 +12,9 @@ use tauri::Manager;
 // secrets directly — credentials live in profiles::ConnectionProfile, which
 // the CLI deliberately redacts in `profiles show`.
 pub mod applog;
+pub mod trash;
+#[cfg(test)]
+mod test_support;
 pub mod env_path;
 pub mod backup;
 pub mod diagnostics;
@@ -39,6 +42,7 @@ pub mod dedupe;
 pub mod diff;
 pub mod error;
 pub mod fsutil;
+mod xml_text;
 pub mod fileindex;
 mod diskscan;
 mod docker;
@@ -517,6 +521,7 @@ pub fn run() {
             commands::password_manager_unlock,
             commands::password_manager_op_add_account,
             commands::password_manager_lock,
+            commands::password_manager_sync,
             commands::password_manager_items,
             commands::password_manager_fields,
             commands::credential_ref_test,
@@ -696,6 +701,7 @@ pub fn run() {
             commands::list_directory,
             commands::browse_directory,
             commands::capabilities,
+            commands::resolve_path,
             commands::read_file_preview,
             commands::read_file_head,
             preview::preview_thumbnail,
@@ -742,6 +748,8 @@ pub fn run() {
             commands::transfer_queue_state,
             commands::rename_path,
             commands::delete_path,
+            commands::trash_paths,
+            commands::restore_trashed,
             commands::create_directory,
             commands::chmod_path,
             commands::reveal_local_path,
@@ -757,6 +765,8 @@ pub fn run() {
             commands::bridge_start,
             commands::bridge_stop,
             commands::bridge_set_enabled,
+            commands::bridge_set_port,
+            commands::bridge_regenerate_token,
             commands::bridge_status,
             commands::bridge_set_session_access,
             commands::bridge_set_policy,

@@ -1471,6 +1471,10 @@ export interface BridgeStatus {
   enabled: boolean;
   url: string | null;
   port: number | null;
+  /** Persisted port the bridge binds on next start (stable across launches). */
+  configuredPort: number;
+  /** Port that was already taken, forcing this run onto another one. */
+  portConflict: number | null;
   token: string | null;
   enabledSessions: string[];
   policy: ApprovalPolicy;

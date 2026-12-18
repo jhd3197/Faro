@@ -526,6 +526,7 @@ export function AgentBridgeSetup({ onClose }: { onClose: () => void }) {
   const start = useBridge((s) => s.start);
   const stop = useBridge((s) => s.stop);
   const setEnabled = useBridge((s) => s.setEnabled);
+  const setPort = useBridge((s) => s.setPort);
   const setSessionAccess = useBridge((s) => s.setSessionAccess);
   const setPolicy = useBridge((s) => s.setPolicy);
   const setDirectCli = useBridge((s) => s.setDirectCli);
@@ -562,6 +563,23 @@ export function AgentBridgeSetup({ onClose }: { onClose: () => void }) {
     setPolicy({ ...policy, ...patch });
 
   const [showToken, setShowToken] = useState(false);
+  // Port editor draft; follows the persisted port whenever the backend moves it
+  // (a conflict fallback included).
+  const [portDraft, setPortDraft] = useState(String(status.configuredPort));
+  useEffect(() => {
+    setPortDraft(String(status.configuredPort));
+  }, [status.configuredPort]);
+  const applyPort = () => {
+    const n = Number(portDraft);
+    if (!Number.isInteger(n) || n < 1024 || n > 65535) {
+      toast.error("Invalid port", "Pick a whole number between 1024 and 65535.");
+      return;
+    }
+    void setPort(n);
+  };
+  const regenerateToken = useBridge((s) => s.regenerateToken);
+  const [confirmRegen, setConfirmRegen] = useState(false);
+  const confirmRegenerate = () => setConfirmRegen(true);
   useEffect(() => {
     refresh();
     loadCommands();
@@ -580,6 +598,19 @@ export function AgentBridgeSetup({ onClose }: { onClose: () => void }) {
 
   return (
     <div className="space-y-4">
+          {confirmRegen && (
+            <ConfirmModal
+              title="Generate a new token?"
+              message="Agents you registered with the current token stop working until you register the MCP again. faro-cli picks up the new token on its own."
+              confirmLabel="Generate"
+              destructive
+              onClose={() => setConfirmRegen(false)}
+              onConfirm={() => {
+                setConfirmRegen(false);
+                void regenerateToken();
+              }}
+            />
+          )}
           <p className="max-w-3xl text-xs leading-relaxed text-text-muted">
             Let a local AI agent (Claude Code, Cursor…) operate on your servers
             through Faro — run commands, browse, read, search and transfer
@@ -618,6 +649,35 @@ export function AgentBridgeSetup({ onClose }: { onClose: () => void }) {
                 </span>
               )}
             </div>
+            <div className="mt-3 flex items-center gap-2">
+              <span className="text-xs text-text-muted">Port</span>
+              <input
+                type="number"
+                min={1024}
+                max={65535}
+                aria-label="Agent Bridge port"
+                value={portDraft}
+                onChange={(e) => setPortDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") applyPort();
+                }}
+                className="h-7 w-24 rounded border border-border bg-bg-subtle px-2 font-mono text-xs text-text outline-none focus:border-text-dim"
+              />
+              <button
+                onClick={applyPort}
+                disabled={portDraft === String(status.configuredPort)}
+                className="rounded-md border border-border px-2 py-1 text-[11px] text-text hover:bg-bg-hover disabled:opacity-40"
+              >
+                Apply
+              </button>
+              <span className="text-[11px] text-text-dim">Fixed across launches</span>
+            </div>
+            {status.portConflict !== null && status.port !== null && (
+              <div className="mt-2 flex items-start gap-1.5 rounded-md border border-warning/30 bg-warning/10 px-2.5 py-1.5 text-[11px] text-warning">
+                <CircleAlert size={12} className="mt-0.5 shrink-0" />
+                <span>{`Port ${status.portConflict} is taken or blocked, so the bridge is listening on ${status.port} for now.`}</span>
+              </div>
+            )}
             {status.running && (
               <div className="mt-3 space-y-2">
                 <Row label="URL">
@@ -638,6 +698,14 @@ export function AgentBridgeSetup({ onClose }: { onClose: () => void }) {
                     {showToken ? <EyeOff size={12} /> : <Eye size={12} />}
                   </button>
                   <CopyButton text={status.token ?? ""} />
+                  <button
+                    onClick={confirmRegenerate}
+                    className="rounded p-0.5 text-text-dim hover:text-text"
+                    title="Generate a new token"
+                    aria-label="Generate a new token"
+                  >
+                    <RefreshCw size={12} />
+                  </button>
                 </Row>
               </div>
             )}

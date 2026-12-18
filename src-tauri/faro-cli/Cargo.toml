@@ -7,7 +7,7 @@
 # import name is preserved via `package = "faro"` so the source needs no edits.
 [package]
 name = "faro-cli"
-version = "1.4.25"
+version = "1.4.28"
 edition = "2021"
 description = "Faro CLI — SFTP / FTP / S3 / R2 / B2 / Azure Blob from the terminal."
 authors = ["Juan Denis"]
@@ -27,8 +27,8 @@ futures = "0.3"
 
 # Backends the CLI talks to directly (object_store for S3/R2/B2/Azure puts/gets,
 # russh only for the `russh::Error` in the host-key verifier signature).
-object_store = { version = "0.11", features = ["aws", "azure"] }
-russh = "0.45"
+object_store = { version = "0.14", features = ["aws", "azure"] }
+russh = { version = "0.65", default-features = false, features = ["flate2", "ring", "rsa"] }
 bytes = "1"
 
 # CLI surface + progress bars.

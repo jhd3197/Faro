@@ -155,13 +155,16 @@ function setManagerState(id: ToolId, state: PmState) {
 let opApp = true;
 /** 1Password: an account was added to the CLI by signing in with a password. */
 let opAdded = false;
+/** Bitwarden: Bitwarden Desktop can unlock the CLI (tests flip it). */
+let bwDesktop = true;
 
 /** Every password-manager command the UI sent, newest last (tests only). */
 export const calls: { cmd: string; args: Args }[] = [];
 
 /** Put a manager into a state (tests only). */
-export function setState(next: { "1password"?: PmState; bitwarden?: PmState; opApp?: boolean }) {
+export function setState(next: { "1password"?: PmState; bitwarden?: PmState; opApp?: boolean; bwDesktop?: boolean }) {
   if (next.opApp !== undefined) opApp = next.opApp;
+  if (next.bwDesktop !== undefined) bwDesktop = next.bwDesktop;
   if (next["1password"]) opState = next["1password"];
   if (next.bitwarden) bwState = next.bitwarden;
   for (const id of ["op", "bw"] as ToolId[]) {
@@ -179,6 +182,7 @@ export function setAgents(next: Record<string, boolean>) {
 export function reset() {
   opApp = true;
   opAdded = false;
+  bwDesktop = true;
   opState = "ready";
   bwState = "locked";
   agents = { system: true, "1password": true, bitwarden: false };
@@ -270,10 +274,14 @@ export function handle(cmd: string, a: Args): unknown {
       }
       if (bwState === "missing") throw "The Bitwarden CLI isn't installed.";
       if (bwState === "signedOut") throw "Bitwarden isn't signed in. Run `bw login` once in a terminal.";
-      if (!String(a.password ?? "")) throw "Enter your master password.";
+      // No password: Bitwarden Desktop unlocks (Windows Hello / Touch ID).
+      if (!String(a.password ?? "") && !bwDesktop) throw "Bitwarden Desktop didn't unlock the vault. Open Bitwarden Desktop, turn on unlock with biometrics in its settings and keep it running, then try again. Or unlock with your master password.";
       bwState = "ready";
       return null;
     }
+    case "password_manager_sync":
+      if (a.provider === "bitwarden" && bwState !== "ready") throw "Bitwarden is locked. Unlock it in Settings › Password managers.";
+      return null;
     case "password_manager_lock":
       if (a.provider === "bitwarden" && bwState === "ready") bwState = "locked";
       if (a.provider === "1password" && opState === "ready" && opAdded) opState = "locked";
@@ -346,6 +354,7 @@ export const COMMANDS = new Set([
   "password_manager_unlock",
   "password_manager_op_add_account",
   "password_manager_lock",
+  "password_manager_sync",
   "password_manager_items",
   "password_manager_fields",
   "credential_ref_test",

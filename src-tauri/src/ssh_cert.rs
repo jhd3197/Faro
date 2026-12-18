@@ -4,8 +4,7 @@
 //! which `cloudflared access ssh-gen` issues on every connect.
 
 use anyhow::{bail, Context, Result};
-use russh_keys::key::KeyPair;
-use ssh_key::Certificate;
+use russh::keys::{Certificate, PrivateKey as KeyPair};
 use std::path::{Path, PathBuf};
 
 /// Who signed a certificate, for the messages when a server refuses it.
@@ -20,27 +19,18 @@ pub fn parse_cert(text: &str) -> Result<Certificate> {
     Certificate::from_openssh(text.trim()).map_err(|e| anyhow::anyhow!("not an OpenSSH certificate ({e})"))
 }
 
-/// A private key from PEM text. Besides what russh reads, this takes the
-/// SEC1 `EC PRIVATE KEY` PEM that `cloudflared access ssh-gen` writes.
+/// A private key from PEM text, including the SEC1 `EC PRIVATE KEY` PEM that
+/// `cloudflared access ssh-gen` writes (russh reads that form itself).
 pub fn decode_key(pem: &str, passphrase: Option<&str>) -> Result<KeyPair> {
-    if pem.contains("-----BEGIN EC PRIVATE KEY-----") {
-        use p256::pkcs8::{EncodePrivateKey, LineEnding};
-        let key = p256::SecretKey::from_sec1_pem(pem).map_err(|e| anyhow::anyhow!("unsupported EC key ({e}); only P-256 is read"))?;
-        let pkcs8 = key.to_pkcs8_pem(LineEnding::LF).map_err(|e| anyhow::anyhow!("re-encode EC key: {e}"))?;
-        return russh_keys::decode_secret_key(&pkcs8, None).context("decode EC key");
-    }
-    Ok(russh_keys::decode_secret_key(pem, passphrase)?)
+    russh::keys::decode_secret_key(pem, passphrase).context("decode key")
 }
 
 /// Whether `cert` certifies `key`'s public half.
 pub fn matches(key: &KeyPair, cert: &Certificate) -> bool {
-    use russh_keys::PublicKeyBase64;
-    let key_blob = key.clone_public_key().ok().map(|k| k.public_key_base64());
-    let cert_blob = ssh_key::PublicKey::from(cert.public_key().clone())
-        .to_openssh()
-        .ok()
-        .and_then(|line| line.split_whitespace().nth(1).map(String::from));
-    matches!((key_blob, cert_blob), (Some(a), Some(b)) if a == b)
+    use russh::keys::PublicKeyBase64;
+    let key_blob = key.public_key().public_key_base64();
+    let cert_blob = russh::keys::PublicKey::from(cert.public_key().clone()).public_key_base64();
+    key_blob == cert_blob
 }
 
 /// Where OpenSSH looks for a key's certificate: `<key>-cert.pub`.
@@ -102,7 +92,7 @@ pub fn refusal(cert: &Certificate, username: &str, issuer: Issuer) -> String {
     }
     // russh offers an RSA certificate only as `ssh-rsa-cert-v01` (SHA-1),
     // which OpenSSH 8.8 and later refuse.
-    if matches!(cert.algorithm(), ssh_key::Algorithm::Rsa { .. }) {
+    if matches!(cert.algorithm(), russh::keys::Algorithm::Rsa { .. }) {
         return "the server refused the RSA certificate: Faro can only send RSA certificates signed with SHA-1, \
                 which current OpenSSH servers turn down. Use an Ed25519 or ECDSA key for the certificate"
             .into();
@@ -192,12 +182,12 @@ pub(crate) mod tests {
 
     /// A CA, a user key and a certificate for it, made with ssh-key.
     pub(crate) fn issue(principals: &[&str], valid_for: i64) -> (KeyPair, String, ssh_key::PrivateKey) {
-        use ssh_key::{certificate, rand_core::OsRng, Algorithm, PrivateKey};
-        let ca = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
-        let user = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        use ssh_key::{certificate, Algorithm, PrivateKey};
+        let ca = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
+        let user = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
         let now = now();
         let before = (now as i64 + valid_for).max(1) as u64;
-        let mut b = certificate::Builder::new_with_random_nonce(&mut OsRng, user.public_key(), now.saturating_sub(60).min(before - 1), before).unwrap();
+        let mut b = certificate::Builder::new_with_random_nonce(&mut rand_10::rng(), user.public_key(), now.saturating_sub(60).min(before - 1), before).unwrap();
         b.cert_type(certificate::CertType::User).unwrap().key_id("test").unwrap();
         if principals.is_empty() {
             b.all_principals_valid().unwrap();
@@ -208,7 +198,7 @@ pub(crate) mod tests {
         let cert = b.sign(&ca).unwrap().to_openssh().unwrap();
         let pem = user.to_openssh(ssh_key::LineEnding::LF).unwrap();
         assert!(pem.starts_with(OPENSSH_PEM));
-        (russh_keys::decode_secret_key(&pem, None).unwrap(), cert, user)
+        (russh::keys::decode_secret_key(&pem, None).unwrap(), cert, user)
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -274,16 +264,16 @@ pub(crate) mod tests {
     /// What `ssh-gen` writes: a SEC1 P-256 key, read and then removed.
     #[test]
     fn ssh_gen_output_is_read_then_deleted() {
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
-        use ssh_key::{certificate, public::EcdsaPublicKey, rand_core::OsRng, Algorithm, PrivateKey};
+        use p256::elliptic_curve::Generate;
+        use ssh_key::{certificate, public::EcdsaPublicKey, Algorithm, PrivateKey};
         let dir = scratch("sshgen");
-        let secret = p256::SecretKey::random(&mut OsRng);
+        let secret = p256::SecretKey::generate_from_rng(&mut rand_10::rng());
         let sec1 = secret.to_sec1_pem(p256::pkcs8::LineEnding::LF).unwrap();
         assert!(sec1.contains("BEGIN EC PRIVATE KEY"));
-        let point = secret.public_key().to_encoded_point(false);
-        let public = ssh_key::public::KeyData::Ecdsa(EcdsaPublicKey::from_sec1_bytes(point.as_bytes()).unwrap());
-        let ca = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
-        let mut b = certificate::Builder::new_with_random_nonce(&mut OsRng, public, now() - 60, now() + 180).unwrap();
+        let point = secret.public_key().to_sec1_bytes();
+        let public = ssh_key::public::KeyData::Ecdsa(EcdsaPublicKey::from_sec1_bytes(&point).unwrap());
+        let ca = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
+        let mut b = certificate::Builder::new_with_random_nonce(&mut rand_10::rng(), public, now() - 60, now() + 180).unwrap();
         b.cert_type(certificate::CertType::User).unwrap().key_id("jane.doe@example.com").unwrap();
         b.valid_principal("jane.doe").unwrap();
         let cert = b.sign(&ca).unwrap().to_openssh().unwrap();
@@ -292,7 +282,7 @@ pub(crate) mod tests {
         std::fs::write(dir.join("ssh.example.com-cf_key-cert.pub"), &cert).unwrap();
         std::fs::write(dir.join("ssh.example.com-cf_key.pub"), "x").unwrap();
         let (key, cert) = take_ssh_gen_output(&dir, host).unwrap();
-        assert!(matches!(key, KeyPair::EC { .. }));
+        assert!(matches!(key.algorithm(), russh::keys::Algorithm::Ecdsa { .. }));
         assert_eq!(cert.valid_principals(), ["jane.doe".to_string()]);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing is left behind");
         let err = take_ssh_gen_output(&dir, host).unwrap_err();

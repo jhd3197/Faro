@@ -153,7 +153,7 @@ impl S3Namespace {
             object_store::Error::Generic { source, .. } => anyhow::anyhow!("{source}"),
             other => other.into(),
         })?;
-        AwsAuthorizer::new(&credential, "s3", &self.region).authorize(&mut request, None);
+        sign_reqwest(&mut request, |r| AwsAuthorizer::new(&credential, "s3", &self.region).try_authorize(r, None))?;
         let response = self
             .client
             .execute(request)
@@ -311,6 +311,23 @@ fn decode_listed_key(raw: &str) -> Result<String> {
     Ok(percent_encoding::percent_decode_str(&raw.replace('+', " "))
         .decode_utf8()?
         .into_owned())
+}
+
+/// Run an object_store signer (it signs an `http::Request`) over a reqwest
+/// request: the method, URL, headers and body are copied in, and the headers
+/// the signer adds are copied back.
+pub(super) fn sign_reqwest(
+    request: &mut reqwest::Request,
+    sign: impl FnOnce(&mut object_store::client::HttpRequest) -> object_store::Result<()>,
+) -> Result<()> {
+    let body = request.body().and_then(|b| b.as_bytes()).map(|b| b.to_vec()).unwrap_or_default();
+    let mut http = object_store::client::HttpRequest::new(body.into());
+    *http.method_mut() = request.method().clone();
+    *http.uri_mut() = request.url().as_str().parse().context("request URL")?;
+    *http.headers_mut() = request.headers().clone();
+    sign(&mut http).context("sign the request")?;
+    *request.headers_mut() = http.headers().clone();
+    Ok(())
 }
 
 #[cfg(test)]

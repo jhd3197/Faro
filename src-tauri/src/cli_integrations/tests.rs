@@ -55,10 +55,8 @@ fn failures_are_classified_without_copying_text() {
 
 #[cfg(unix)]
 fn fake_cli(dir: &Path, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let p = dir.join("fake-cli");
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_support::write_executable(&p, &format!("#!/bin/sh\n{body}\n"));
     p
 }
 

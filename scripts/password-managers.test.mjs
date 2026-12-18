@@ -128,10 +128,30 @@ test("password managers", { timeout: 180000 }, async () => {
     assert.equal(unlocks.length, 1);
     assert.deepEqual(unlocks[0].args, { provider: "bitwarden" });
 
+    // Sync vault runs `bw sync` while unlocked.
+    await click("[data-pm-card='bitwarden'] [data-pm-sync]");
+    await page.waitForFunction(() => window.__demo.passwordCalls.some((c) => c.cmd === "password_manager_sync"));
+    assert.ok(await page.$("[data-pm-card='bitwarden'][data-pm-state='ready']"), "still unlocked after a sync");
+
     // Lock puts it back.
     await click("[data-pm-card='bitwarden'] [data-pm-lock]");
     await page.waitForSelector("[data-pm-card='bitwarden'][data-pm-state='locked']");
     assert.equal(await value(pw), "");
+
+    // Bitwarden Desktop unlocks with no password (Windows Hello / Touch ID)...
+    await click("[data-pm-card='bitwarden'] [data-pm-bw-desktop]");
+    await page.waitForSelector("[data-pm-card='bitwarden'][data-pm-state='ready']");
+    const desktopUnlocks = (await calls()).filter((c) => c.cmd === "password_manager_unlock");
+    assert.deepEqual(desktopUnlocks.at(-1).args, { provider: "bitwarden" });
+    await click("[data-pm-card='bitwarden'] [data-pm-lock]");
+    await page.waitForSelector("[data-pm-card='bitwarden'][data-pm-state='locked']");
+    // ...and says what to do when the desktop app can't.
+    await page.evaluate(() => window.__demo.setPasswordManagers({ bwDesktop: false }));
+    await click("[data-pm-card='bitwarden'] [data-pm-bw-desktop]");
+    await page.waitForSelector("[data-pm-unlock-error]");
+    assert.match(await text("[data-pm-unlock-error]"), /Bitwarden Desktop didn't unlock/);
+    assert.ok(await page.$("[data-pm-card='bitwarden'][data-pm-state='locked']"));
+    await page.evaluate(() => window.__demo.setPasswordManagers({ bwDesktop: true }));
 
     // Check again re-reads the state.
     await page.evaluate(() => window.__demo.setPasswordManagers({ "1password": "locked" }));

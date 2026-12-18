@@ -1,3 +1,4 @@
+use object_store::ObjectStoreExt as _;
 use crate::session::{
     BoxSession, DropboxSession, DynamicsSession, FtpSession, GDriveSession, HttpSession,
     HubSpotSession, ObjectSession, WordPressSession, OneDriveSession, Session, ShopifySession, SshSession,
@@ -5257,7 +5258,6 @@ mod tests {
     }
 
     async fn put_object(store: &object_store::memory::InMemory, key: &str, data: &[u8]) {
-        use object_store::ObjectStore;
         store
             .put(&object_store::path::Path::parse(key).unwrap(), bytes::Bytes::copy_from_slice(data).into())
             .await
@@ -5344,7 +5344,6 @@ mod tests {
         run_job(Arc::clone(&mgr), "upload-sync".into(), job).await;
         let row = mgr.get("upload-sync").await.unwrap();
         assert_eq!(row.status, TransferStatus::Done, "{:?}", row.error);
-        use object_store::ObjectStore;
         assert_eq!(store.get(&object_store::path::Path::from("f.bin")).await.unwrap().bytes().await.unwrap().as_ref(), data);
         assert_eq!(crate::sync::recovery::list(fs.as_ref(), "/").await.unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);

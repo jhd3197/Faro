@@ -1,0 +1,23 @@
+name: Accessibility barrier
+description: Something in Faro is hard or impossible to use with a keyboard, screen reader, zoom, or other assistive technology.
+labels: [accessibility]
+body:
+  - type: textarea
+    id: barrier
+    attributes:
+      label: What's the barrier?
+      description: What were you trying to do, and what stopped you?
+    validations:
+      required: true
+  - type: input
+    id: tech
+    attributes:
+      label: Assistive technology
+      placeholder: "NVDA 2025.3, VoiceOver, keyboard only, 200% zoom, Windows high contrast, ..."
+  - type: input
+    id: version
+    attributes:
+      label: Faro version and operating system
+      placeholder: "1.4.26 on Windows 11"
+    validations:
+      required: true

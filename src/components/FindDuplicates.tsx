@@ -1,3 +1,4 @@
+import { TRASH_NAME } from "@/lib/localTrash";
 import { createPortal } from "react-dom";
 import { useEffect, useState } from "react";
 import {
@@ -356,9 +357,13 @@ function FindDuplicates() {
       {confirming && (
         <ConfirmModal
           title={`Delete ${selected.length} duplicate${selected.length === 1 ? "" : "s"}?`}
-          message={`This permanently deletes ${selected.length} file${selected.length === 1 ? "" : "s"} (${fmtSize(selectedBytes)}) from ${name}, keeping one copy per group. This can't be undone.`}
-          destructive
-          confirmLabel="Delete"
+          message={
+            sessionId === LOCAL_SESSION
+              ? `This moves ${selected.length} file${selected.length === 1 ? "" : "s"} (${fmtSize(selectedBytes)}) to ${TRASH_NAME}, keeping one copy per group. You can undo this.`
+              : `This permanently deletes ${selected.length} file${selected.length === 1 ? "" : "s"} (${fmtSize(selectedBytes)}) from ${name}, keeping one copy per group. This can't be undone.`
+          }
+          destructive={sessionId !== LOCAL_SESSION}
+          confirmLabel={sessionId === LOCAL_SESSION ? "Move to trash" : "Delete"}
           onClose={() => setConfirming(false)}
           onConfirm={() => {
             setConfirming(false);

@@ -13,7 +13,8 @@
 //!
 //! Security model:
 //!   * bound to 127.0.0.1 only,
-//!   * guarded by a per-launch bearer token,
+//!   * guarded by a bearer token that persists until the user regenerates it
+//!     (so a saved MCP config keeps working across launches),
 //!   * every session must be explicitly opted in ("Allow agent access"),
 //!   * each side-effecting request is approved interactively in the Faro UI
 //!     (emit event → await oneshot → resolve), UNLESS the user has relaxed the
@@ -64,6 +65,23 @@ const SEARCH_MAX_DEPTH: usize = 6;
 /// the bridge is running. `faro-cli agent …` reads the URL + token from it, so
 /// the AI never has to handle either. Deleted when the bridge stops.
 const DISCOVERY_FILE: &str = "agent-endpoint.json";
+
+/// The fixed local port the bridge listens on. Persisted in `bridge.json`, so
+/// an agent's saved MCP config keeps working across restarts. It only moves
+/// when the user edits it or the port is genuinely taken. Not 8723: that is
+/// the port `docs/agent-relay.md` runs `faro-relay` on.
+const DEFAULT_PORT: u16 = 8724;
+
+/// Lowest port the user may pick. Lower ports need root on Linux and macOS.
+const MIN_PORT: u16 = 1024;
+
+fn new_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn default_port() -> u16 {
+    DEFAULT_PORT
+}
 
 /// How much approval friction the user has opted to remove. Every field
 /// defaults to `false` — i.e. the original "approve everything" behaviour.
@@ -236,12 +254,20 @@ pub enum SkillStatus {
 
 /// On-disk shape of `bridge.json`. Session ids are per-connect UUIDs, so the
 /// allow-list is keyed by *profile* id and re-applied when a session connects.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct PersistedConfig {
     /// Master on/off switch. Default false (serde `default` => old configs
     /// without the key stay off), so local work exposes nothing until opted in.
     enabled: bool,
+    /// Fixed local port. Missing in old configs → the default port.
+    #[serde(default = "default_port")]
+    port: u16,
+    /// Bearer token, kept across launches so saved agent configs keep working.
+    /// Empty (old configs) → minted on the next start. Rotated only by
+    /// "Regenerate token". Same trust boundary as the discovery file, which
+    /// already holds it in plain text whenever the bridge runs.
+    token: String,
     enabled_profiles: Vec<String>,
     policy: ApprovalPolicy,
     /// Per-server access levels from the access matrix, keyed by profile id.
@@ -265,6 +291,23 @@ struct PersistedConfig {
     direct_cli: bool,
 }
 
+impl Default for PersistedConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_PORT,
+            token: String::new(),
+            enabled_profiles: Vec::new(),
+            policy: ApprovalPolicy::default(),
+            profile_access: HashMap::new(),
+            saved_commands: Vec::new(),
+            skills: Vec::new(),
+            skills_migrated: false,
+            direct_cli: false,
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BridgeStatus {
@@ -272,7 +315,12 @@ pub struct BridgeStatus {
     /// Master switch state (persisted). When false nothing listens at all.
     pub enabled: bool,
     pub url: Option<String>,
+    /// Live port while running, else `None`.
     pub port: Option<u16>,
+    /// Persisted port the bridge binds on next start. Stable across launches.
+    pub configured_port: u16,
+    /// Port that was already taken and forced this run onto another one, if any.
+    pub port_conflict: Option<u16>,
     pub token: Option<String>,
     pub enabled_sessions: Vec<String>,
     pub policy: ApprovalPolicy,
@@ -334,6 +382,11 @@ enum OpClass {
 
 struct Running {
     port: u16,
+    /// The configured port was taken, so this run listens elsewhere. Cleared on
+    /// stop; surfaced to the UI as a warning.
+    port_conflict: Option<u16>,
+    /// The token this run checks. "Regenerate token" swaps it in place, so the
+    /// listener never has to restart (a restart could race its own port).
     token: String,
     /// Path of the discovery file written on start, removed on stop.
     endpoint_path: PathBuf,
@@ -346,6 +399,11 @@ pub struct BridgeState {
     /// Master on/off switch (the persisted `enabled` key). Default false:
     /// while off the bridge never starts and no token/discovery file exists.
     enabled_master: Mutex<bool>,
+    /// The fixed local port the bridge binds on (persisted in `bridge.json`).
+    /// Only changes when the user edits it or a bind conflict moves it.
+    port: Mutex<u16>,
+    /// The persisted bearer token (empty until the first start mints one).
+    token: Mutex<String>,
     /// Runtime allow-list, keyed by session id (per-connect UUID).
     pub(crate) enabled: Mutex<HashSet<String>>,
     /// Persistent allow-list, keyed by profile id; re-applied on connect.
@@ -531,6 +589,8 @@ impl BridgeState {
         }
         Ok(Self {
             enabled_master: Mutex::new(cfg.enabled),
+            port: Mutex::new(if cfg.port < MIN_PORT { DEFAULT_PORT } else { cfg.port }),
+            token: Mutex::new(cfg.token),
             enabled_profiles: Mutex::new(cfg.enabled_profiles.into_iter().collect()),
             policy: Mutex::new(cfg.policy),
             profile_access: Mutex::new(cfg.profile_access),
@@ -549,6 +609,8 @@ impl BridgeState {
         };
         let cfg = PersistedConfig {
             enabled: *self.enabled_master.lock().await,
+            port: *self.port.lock().await,
+            token: self.token.lock().await.clone(),
             enabled_profiles: self.enabled_profiles.lock().await.iter().cloned().collect(),
             policy: *self.policy.lock().await,
             profile_access: self.profile_access.lock().await.clone(),
@@ -558,13 +620,35 @@ impl BridgeState {
             direct_cli: *self.direct_cli.lock().await,
         };
         if let Ok(bytes) = serde_json::to_vec_pretty(&cfg) {
-            let _ = crate::fsutil::write_atomic(path, &bytes);
+            if crate::fsutil::write_atomic(path, &bytes).is_ok() {
+                // It holds the bearer token now: owner-only, like the
+                // discovery file.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                }
+            }
         }
+    }
+
+    /// The persisted token, minting (and saving) one the first time.
+    async fn ensure_token(&self) -> String {
+        let mut token = self.token.lock().await;
+        if !token.is_empty() {
+            return token.clone();
+        }
+        *token = new_token();
+        let minted = token.clone();
+        drop(token);
+        self.persist().await;
+        minted
     }
 
     pub async fn status(&self) -> BridgeStatus {
         let running = self.running.lock().await;
         let enabled = *self.enabled_master.lock().await;
+        let configured_port = *self.port.lock().await;
         let enabled_sessions = self.enabled.lock().await.iter().cloned().collect();
         let policy = *self.policy.lock().await;
         let enabled_profiles = self.enabled_profiles.lock().await.iter().cloned().collect();
@@ -576,6 +660,8 @@ impl BridgeState {
                 enabled,
                 url: Some(format!("http://127.0.0.1:{}", r.port)),
                 port: Some(r.port),
+                configured_port,
+                port_conflict: r.port_conflict,
                 token: Some(r.token.clone()),
                 enabled_sessions,
                 policy,
@@ -588,6 +674,8 @@ impl BridgeState {
                 enabled,
                 url: None,
                 port: None,
+                configured_port,
+                port_conflict: None,
                 token: None,
                 enabled_sessions,
                 policy,
@@ -602,9 +690,40 @@ impl BridgeState {
         if self.running.lock().await.is_some() {
             return Ok(self.status().await);
         }
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-        let port = listener.local_addr()?.port();
-        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        // Bind the persisted fixed port first so an agent's saved MCP URL keeps
+        // working across restarts. If the port can't be had, take an ephemeral
+        // one for this run and flag it in the status so the user can pick a
+        // different port in Settings. "Can't be had" is AddrInUse (another
+        // listener) or PermissionDenied: Windows answers WSAEACCES for ports
+        // inside a Hyper-V/WSL/Docker excluded range, and the bridge must still
+        // come up on launch the way the old ephemeral bind always did.
+        let configured = *self.port.lock().await;
+        let (listener, port, port_conflict) = match bind_local(configured).await {
+            Ok(l) => (l, configured, None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                let l = bind_local(0).await.with_context(|| {
+                    format!(
+                        "port {configured} is unavailable and no fallback port could be bound; \
+                         change the port in Agent Bridge settings"
+                    )
+                })?;
+                let fallback = l.local_addr()?.port();
+                tracing::warn!(
+                    port = configured,
+                    fallback,
+                    error = %e,
+                    "agent bridge port unavailable; listening on a fallback port for this run"
+                );
+                (l, fallback, Some(configured))
+            }
+            Err(e) => return Err(e).with_context(|| format!("bind 127.0.0.1:{configured}")),
+        };
+        let token = self.ensure_token().await;
 
         // Publish the live endpoint so `faro-cli agent …` can find it with no
         // URL/token handling by the user or the agent. Re-resolve the data dir
@@ -620,20 +739,41 @@ impl BridgeState {
 
         let (tx, rx) = oneshot::channel();
 
-        let state = self.clone();
-        let app_for_task = app.clone();
-        let token_for_task = token.clone();
-        tokio::spawn(async move {
-            serve(app_for_task, state, listener, token_for_task, rx).await;
-        });
-
+        // Record the run before accepting: each connection reads the token
+        // from it (see `current_token`), so it must exist first.
         *self.running.lock().await = Some(Running {
             port,
+            port_conflict,
             token,
             endpoint_path,
             shutdown: Some(tx),
         });
+
+        let state = self.clone();
+        let app_for_task = app.clone();
+        tokio::spawn(async move {
+            serve(app_for_task, state, listener, rx).await;
+        });
         Ok(self.status().await)
+    }
+
+    /// The token the running bridge accepts, or `None` while stopped.
+    async fn current_token(&self) -> Option<String> {
+        self.running.lock().await.as_ref().map(|r| r.token.clone())
+    }
+
+    /// Mint a new bearer token, which invalidates every saved agent config.
+    /// A running bridge switches to it in place (no listener restart) and
+    /// republishes the discovery file so `faro-cli` keeps working.
+    pub async fn regenerate_token(&self) -> BridgeStatus {
+        let token = new_token();
+        *self.token.lock().await = token.clone();
+        self.persist().await;
+        if let Some(r) = self.running.lock().await.as_mut() {
+            r.token = token.clone();
+            write_discovery_file(&r.endpoint_path, r.port, &token);
+        }
+        self.status().await
     }
 
     pub async fn stop(&self) {
@@ -660,6 +800,33 @@ impl BridgeState {
         } else {
             self.stop().await;
         }
+        Ok(self.status().await)
+    }
+
+    /// Change the fixed local port the bridge binds on. Persisted; when the
+    /// bridge is running it is restarted so the new port takes effect at once.
+    /// A port already taken by something else surfaces as the normal start
+    /// error (or the normal conflict fallback) rather than being swallowed.
+    pub async fn set_port(
+        self: &Arc<Self>,
+        app: AppHandle,
+        port: u16,
+    ) -> Result<BridgeStatus> {
+        if port < MIN_PORT {
+            anyhow::bail!("pick a port between {MIN_PORT} and 65535");
+        }
+        let previous = std::mem::replace(&mut *self.port.lock().await, port);
+        let was_running = self.running.lock().await.is_some();
+        if was_running {
+            self.stop().await;
+            if let Err(e) = self.start(app.clone()).await {
+                // Put the old port back so the bridge isn't left down.
+                *self.port.lock().await = previous;
+                let _ = self.start(app).await;
+                return Err(e);
+            }
+        }
+        self.persist().await;
         Ok(self.status().await)
     }
 
@@ -1336,11 +1503,15 @@ async fn handle_direct_profiles(app: &AppHandle, state: &Arc<BridgeState>) -> (u
 
 // ---- HTTP server (hand-rolled, localhost-only, one request per connection) ----
 
+/// Bind the bridge's localhost listener (port 0 = let the OS pick).
+async fn bind_local(port: u16) -> std::io::Result<TcpListener> {
+    TcpListener::bind(("127.0.0.1", port)).await
+}
+
 async fn serve(
     app: AppHandle,
     state: Arc<BridgeState>,
     listener: TcpListener,
-    token: String,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     loop {
@@ -1350,9 +1521,8 @@ async fn serve(
                 let Ok((stream, _peer)) = accepted else { continue };
                 let app = app.clone();
                 let state = state.clone();
-                let token = token.clone();
                 tokio::spawn(async move {
-                    let _ = handle_conn(app, state, stream, token).await;
+                    let _ = handle_conn(app, state, stream).await;
                 });
             }
         }
@@ -1453,7 +1623,6 @@ async fn handle_conn(
     app: AppHandle,
     state: Arc<BridgeState>,
     mut stream: TcpStream,
-    token: String,
 ) -> Result<()> {
     // A client that connects and never finishes its request would otherwise
     // hold a task and a socket forever.
@@ -1467,11 +1636,14 @@ async fn handle_conn(
         }
     };
 
+    // Read the live token per request so "Regenerate token" applies at once.
+    let token = state.current_token().await;
     let authed = req
         .auth
         .as_deref()
         .and_then(|a| a.strip_prefix("Bearer "))
-        .map(|t| t == token)
+        .zip(token.as_deref())
+        .map(|(sent, live)| sent == live)
         .unwrap_or(false);
     if !authed {
         return write_response(&mut stream, 401, &json!({"error": "unauthorized"})).await;
@@ -6856,6 +7028,41 @@ async fn write_jsonrpc_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_bridge_json_gets_the_default_port_and_no_token() {
+        let cfg: PersistedConfig = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.port, DEFAULT_PORT);
+        assert!(cfg.token.is_empty(), "minted on the next start, not here");
+    }
+
+    #[test]
+    fn port_and_token_survive_a_save_and_load() {
+        let cfg = PersistedConfig { port: 9123, token: "abc".into(), ..Default::default() };
+        let back: PersistedConfig =
+            serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!((back.port, back.token.as_str()), (9123, "abc"));
+    }
+
+    #[tokio::test]
+    async fn regenerating_swaps_the_live_token_in_place() {
+        let state = BridgeState::new();
+        *state.running.lock().await = Some(Running {
+            port: DEFAULT_PORT,
+            port_conflict: None,
+            token: "old".into(),
+            endpoint_path: std::env::temp_dir().join(format!("faro-test-{}.json", new_token())),
+            shutdown: None,
+        });
+        let status = state.regenerate_token().await;
+        let live = state.current_token().await.unwrap();
+        assert_ne!(live, "old");
+        assert_eq!(status.token.as_deref(), Some(live.as_str()));
+        assert_eq!(*state.token.lock().await, live, "the saved token matches the live one");
+        let path = state.running.lock().await.as_ref().unwrap().endpoint_path.clone();
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn default_access_mirrors_the_old_policy_switches() {

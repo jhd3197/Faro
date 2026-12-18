@@ -191,6 +191,9 @@ interface SettingsState {
   railSort: RailSort;
   /** Single-pane browser: show a text preview of the selected file. */
   filePreview: boolean;
+  /** Ask before moving local files to the Recycle Bin / Trash (Plan 38).
+   *  Off: Delete trashes at once and the toast offers Undo. */
+  confirmTrash: boolean;
 
   // Terminal
   terminalFontSize: number;
@@ -288,6 +291,7 @@ interface SettingsState {
   toggleRailGroup: (name: string) => void;
   setRailSort: (v: RailSort) => void;
   setFilePreview: (v: boolean) => void;
+  setConfirmTrash: (v: boolean) => void;
   setTerminalFontSize: (n: number) => void;
   setTerminalFontFamily: (s: string) => void;
   setTerminalTheme: (t: TerminalTheme) => void;
@@ -353,6 +357,7 @@ type Persisted = Omit<
   | "toggleRailGroup"
   | "setRailSort"
   | "setFilePreview"
+  | "setConfirmTrash"
   | "setTerminalFontSize"
   | "setTerminalFontFamily"
   | "setTerminalTheme"
@@ -401,6 +406,7 @@ const DEFAULTS: Persisted = {
   railCollapsedGroups: [],
   railSort: "custom",
   filePreview: true,
+  confirmTrash: false,
   terminalFontSize: 13,
   terminalFontFamily:
     '"JetBrains Mono", "Fira Code", "Cascadia Code", Consolas, monospace',
@@ -669,6 +675,7 @@ export const useSettings = create<SettingsState>((set, get) => ({
   setRemoteImagePreviews: (v) => mutate(set, get, "remoteImagePreviews", v),
   setRailExpanded: (v) => mutate(set, get, "railExpanded", v),
   setFilePreview: (v) => mutate(set, get, "filePreview", v),
+  setConfirmTrash: (v) => mutate(set, get, "confirmTrash", v),
   setRailSort: (v) => mutate(set, get, "railSort", v),
   toggleRailGroup: (name) => {
     const cur = get().railCollapsedGroups;

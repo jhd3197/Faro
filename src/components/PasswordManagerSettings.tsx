@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Copy, Lock } from "lucide-react";
+import { Copy, Lock, RefreshCw } from "lucide-react";
 import { isComposing } from "@faro/file-ui";
 import { messageOf } from "@/lib/errors";
 import { SETTINGS_FOCUS } from "@/lib/settingsNav";
@@ -82,6 +82,7 @@ function ManagerSection({
 }) {
   const lock = usePasswordManagers((s) => s.lock);
   const unlock = usePasswordManagers((s) => s.unlock);
+  const sync = usePasswordManagers((s) => s.sync);
   const refresh = usePasswordManagers((s) => s.refresh);
   const isOp = pm.id === "1password";
   const toolId = isOp ? "op" : "bw";
@@ -129,6 +130,23 @@ function ManagerSection({
             {isOp && pm.state === "ready" && (
               <Btn size="sm" data-pm-op-signout disabled={busy} onClick={() => void run(() => lock("1password"))}>
                 Sign out
+              </Btn>
+            )}
+            {!isOp && pm.state === "ready" && (
+              <Btn
+                size="sm"
+                data-pm-sync
+                busy={busy}
+                icon={<RefreshCw size={12} />}
+                title="Pull the vault from the Bitwarden server, so a password changed elsewhere is used"
+                onClick={() =>
+                  void run(async () => {
+                    await sync("bitwarden");
+                    toast.success("Bitwarden vault synced");
+                  })
+                }
+              >
+                Sync vault
               </Btn>
             )}
             {!isOp && pm.state === "ready" && (
@@ -265,7 +283,8 @@ function AgentRow({ agent }: { agent?: AgentInfo }) {
 }
 
 /** Bitwarden master-password field. The password goes to the backend once
- *  and is cleared from the field right after, whatever the result. */
+ *  and is cleared from the field right after, whatever the result. Bitwarden
+ *  also offers Bitwarden Desktop (Windows Hello / Touch ID): no password. */
 export function UnlockForm({
   focusId,
   onUnlocked,
@@ -281,7 +300,25 @@ export function UnlockForm({
   const unlock = usePasswordManagers((s) => s.unlock);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  const [waitingDesktop, setWaitingDesktop] = useState(false);
   const [error, setError] = useState("");
+
+  const unlockWithDesktop = async () => {
+    if (busy) return;
+    setPassword("");
+    setError("");
+    setBusy(true);
+    setWaitingDesktop(true);
+    try {
+      await unlock("bitwarden", "");
+      onUnlocked?.();
+    } catch (e) {
+      setError(messageOf(e));
+    } finally {
+      setBusy(false);
+      setWaitingDesktop(false);
+    }
+  };
 
   const submit = async () => {
     if (busy) return;
@@ -323,10 +360,21 @@ export function UnlockForm({
           }}
           className="flex-1"
         />
-        <Btn variant="primary" data-pm-unlock-button busy={busy} onClick={() => void submit()}>
+        <Btn variant="primary" data-pm-unlock-button busy={busy && !waitingDesktop} disabled={waitingDesktop} onClick={() => void submit()}>
           {isOp ? "Sign in" : "Unlock"}
         </Btn>
       </div>
+      {!isOp && (
+        <button
+          type="button"
+          data-pm-bw-desktop
+          disabled={busy}
+          className="mt-1.5 text-xs text-accent hover:underline disabled:cursor-default disabled:text-text-muted disabled:no-underline"
+          onClick={() => void unlockWithDesktop()}
+        >
+          {waitingDesktop ? "Waiting for Bitwarden Desktop…" : "Unlock with Bitwarden Desktop (Windows Hello, Touch ID)"}
+        </button>
+      )}
       {error && <p role="alert" data-pm-unlock-error className="mt-1.5 text-xs text-danger">{error}</p>}
     </div>
   );

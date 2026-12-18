@@ -18,6 +18,8 @@ import {
   FolderPlus,
   Edit3,
   Trash2,
+  Undo2,
+  Redo2,
   Copy,
   CopyPlus,
   ShieldCheck,
@@ -67,7 +69,20 @@ import type {
   SortField,
 } from "../types";
 import { LOCAL_SESSION, opensAsFolder } from "../types";
-import { useFileUi } from "../context";
+import { useFileUi, type NotifyAction } from "../context";
+import {
+  clearActiveUndoHandler,
+  describe as describeUndo,
+  onUndoApplied,
+  peekRedo,
+  peekUndo,
+  recordOp,
+  redoLast,
+  setActiveUndoHandler,
+  stampOf,
+  undoLast,
+  type CopyPair,
+} from "../lib/fileUndo";
 import { usePathHistory } from "../hooks/usePathHistory";
 import { cn } from "../lib/cn";
 import { fmtSize, fmtMtime, formatMode } from "../lib/format";
@@ -173,6 +188,9 @@ const wantsCopy = (e: React.DragEvent) => e.ctrlKey || e.altKey;
 interface Props {
   paneId: string;
   title: string;
+  /** Clicking the title. It keeps its plain look: there is no pointer or
+   *  hover hint, so whatever this does is a small surprise. */
+  onTitleClick?: () => void;
   sessionId: SessionId | null;
   path: string;
   onPathChange: (path: string) => void;
@@ -251,13 +269,15 @@ type ModalState =
   | { type: "extractTo"; entry: DirEntry; stem: string }
   | { type: "mkdir"; parent?: string }
   | { type: "chmod"; entry: DirEntry }
-  | { type: "delete"; entries: DirEntry[] }
+  | { type: "delete"; entries: DirEntry[]; permanent: boolean; note?: string }
+  | { type: "undoAsk"; question: string; resolve: (yes: boolean) => void }
   | { type: "props"; entry: DirEntry }
   | null;
 
 export function FilePane({
   paneId,
   title,
+  onTitleClick,
   sessionId,
   path,
   onPathChange,
@@ -294,6 +314,7 @@ export function FilePane({
     keyBindings,
     columnWidths: savedColumnWidths,
     setColumnWidths,
+    confirmTrash = false,
   } = settings;
   // Column widths: the host's saved value (or this pane's own when the host
   // doesn't persist them), overridden live while a header handle is dragged.
@@ -370,6 +391,44 @@ export function FilePane({
   const menuOpenRef = useRef(false);
   menuOpenRef.current = menu != null;
   const [modal, setModal] = useState<ModalState>(null);
+
+  // ---- Trash and undo (Plan 38) ----
+  const trashable = !!sessionId && !!fs.trash && !!fs.canTrash?.(sessionId);
+  const trashName =
+    typeof navigator !== "undefined" && /win/i.test(navigator.platform || navigator.userAgent)
+      ? "the Recycle Bin"
+      : "the Trash";
+  /** Run an undo / redo here: questions use this pane's dialog, the result
+   *  goes to the toast / status line. Read through a ref so key handlers and
+   *  the shared handler always see the current pane. */
+  const runUndo = async (dir: "undo" | "redo", onlyId?: number) => {
+    const ask = (question: string) =>
+      new Promise<boolean>((resolve) => setModal({ type: "undoAsk", question, resolve }));
+    const out =
+      dir === "undo" ? await undoLast(fs, ask, trashName, onlyId) : await redoLast(fs, ask, trashName);
+    say(out.message, out.ok ? "success" : out.message.startsWith("Nothing") ? "info" : "error");
+  };
+  const runUndoRef = useRef(runUndo);
+  runUndoRef.current = runUndo;
+  const [undoHandler] = useState(
+    () => (dir: "undo" | "redo", onlyId?: number) => void runUndoRef.current(dir, onlyId)
+  );
+  useEffect(() => {
+    // The first pane on screen answers the palette until another is focused.
+    if (lastActivePane === null || lastActivePane === paneId) setActiveUndoHandler(undoHandler);
+    return () => clearActiveUndoHandler(undoHandler);
+  }, [undoHandler, paneId]);
+  // An undo anywhere changed this folder: reload it.
+  const undoPathRef = useRef(path);
+  undoPathRef.current = path;
+  useEffect(
+    () =>
+      onUndoApplied((touched, sid) => {
+        if (sid === sessionId && touched.some((d) => samePath(d, undoPathRef.current))) void load(undoPathRef.current);
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sessionId]
+  );
   // The row being renamed in place (by path).
   const [renaming, setRenaming] = useState<string | null>(null);
   // The folder row a same-pane drag would drop into (tinted), by path.
@@ -508,6 +567,29 @@ export function FilePane({
     }
   };
 
+  // Mouse side buttons walk the same history as the toolbar and shortcuts:
+  // button 3 (4th) = Back, button 4 (5th) = Forward. Every phase is
+  // cancelled so the webview never runs its own page-history navigation.
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onMouse = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.type !== "mouseup" || !sessionId) return;
+      if (e.button === 3) historyRef.current.back();
+      else historyRef.current.forward();
+    };
+    const phases = ["mousedown", "mouseup", "auxclick"] as const;
+    for (const t of phases) el.addEventListener(t, onMouse);
+    return () => {
+      for (const t of phases) el.removeEventListener(t, onMouse);
+    };
+  }, [sessionId]);
+
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -573,11 +655,20 @@ export function FilePane({
             e.preventDefault();
             setSelected(new Set(visible.map((x) => x.path)));
             return;
-          case "delete": {
+          case "delete":
+          case "deletePermanent": {
             const items = visible.filter((v) => selected.has(v.path));
-            if (items.length > 0) setModal({ type: "delete", entries: items });
+            if (items.length > 0) {
+              e.preventDefault();
+              requestDelete(items, action === "deletePermanent");
+            }
             return;
           }
+          case "undo":
+          case "redo":
+            e.preventDefault();
+            void runUndoRef.current(action);
+            return;
           case "rename": {
             const item = anchorItem();
             if (item) {
@@ -641,6 +732,13 @@ export function FilePane({
         }
       }
 
+      // Ctrl+Y redoes too (Windows habit), unless it is bound to something.
+      if (combo === "mod+y" && !action) {
+        e.preventDefault();
+        void runUndoRef.current("redo");
+        return;
+      }
+
       if (e.ctrlKey || e.metaKey || e.altKey) return; // leave app shortcuts alone
 
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -683,7 +781,10 @@ export function FilePane({
       const action = comboToAction[comboFromEvent(e)];
       if (action && GLOBAL_PANE_ACTIONS.has(action)) runGlobalAction(action, e);
     };
-    const onFocusIn = () => { lastActivePane = paneId; };
+    const onFocusIn = () => {
+      lastActivePane = paneId;
+      setActiveUndoHandler(undoHandler);
+    };
     el.addEventListener("keydown", handler);
     el.addEventListener("focusin", onFocusIn);
     window.addEventListener("keydown", onWindowKey);
@@ -725,17 +826,32 @@ export function FilePane({
     return () => ro.disconnect();
   }, []);
 
+  const pathRef = useRef(path);
+  pathRef.current = path;
   const goUp = () => {
     const isWin = isWindowsPath(path);
     const isUnc = path.startsWith("\\\\");
     // Relative POSIX path (e.g. "." / "./public_html" — the SFTP default
-    // home): going up must stay relative, and the relative root itself has
-    // no parent to go to.
+    // home): going up stays relative while there is a relative parent. At
+    // the relative root, ask the server where ".." is so the pane can keep
+    // climbing to "/" (#111).
     const isRelative = !isWin && !path.startsWith("/");
     const parts = path.split(pathSplitter(path)).filter(Boolean);
     const rootParts = isUnc ? 2 : 1; // UNC root is \\server\share
     if (parts.length <= rootParts) {
-      onPathChange(isWin || isRelative ? path : "/");
+      if (isRelative) {
+        const from = path;
+        const resolved = sessionId && fs.resolvePath
+          ? fs.resolvePath(sessionId, `${path.replace(/\/+$/, "")}/..`)
+          : Promise.reject(new Error("unsupported"));
+        resolved
+          .then((abs) => (abs.startsWith("/") ? abs : "/"))
+          .catch(() => "/")
+          // A slow answer must not move a pane the user already navigated.
+          .then((next) => { if (pathRef.current === from) onPathChange(next); });
+        return;
+      }
+      onPathChange(isWin ? path : "/");
       return;
     }
     parts.pop();
@@ -910,9 +1026,14 @@ export function FilePane({
 
   /** A short confirmation: a host toast when there is one, else the pane's
    *  own status line. */
-  const say = (text: string, variant: "info" | "success" | "error" = "success") => {
-    if (fs.notify) fs.notify(text, variant);
+  const say = (text: string, variant: "info" | "success" | "error" = "success", action?: NotifyAction) => {
+    if (fs.notify) fs.notify(text, variant, action);
     else setNotice({ text, error: variant === "error" });
+  };
+  /** Record a finished operation and confirm it with an Undo button. */
+  const sayDone = (text: string, op: Parameters<typeof recordOp>[1]) => {
+    const id = sessionId ? recordOp(sessionId, op) : 0;
+    say(text, "success", id ? { label: "Undo", undoId: id } : undefined);
   };
 
   const clipSelection = (mode: "copy" | "cut", items: DirEntry[]) => {
@@ -971,6 +1092,7 @@ export function FilePane({
     }
     const caseInsensitive = caseInsensitiveFor(destDir);
     const placed: string[] = [];
+    const donePairs: { from: string; to: string }[] = [];
     setWorking(`${op === "move" ? "Moving" : "Copying"} ${describeItems(pending)}…`);
     try {
       for (const it of pending) {
@@ -981,22 +1103,44 @@ export function FilePane({
         else await fs.copy!(sessionId, it.path, to);
         taken.push(name);
         placed.push(to);
+        donePairs.push({ from: it.path, to });
       }
     } catch (e) {
+      // What did land can still be undone.
+      if (donePairs.length) await recordPairs(op, donePairs, destDir);
       say(`Couldn't ${op} ${describeItems(pending)}: ${errorText(e)}`, "error");
       await load(path);
       return false;
     } finally {
       setWorking(null);
     }
+    const undoId = await recordPairs(op, donePairs, destDir);
     await load(path);
     if (samePath(destDir, path)) {
       setSelected(new Set(placed));
       setAnchor(placed[placed.length - 1] ?? null);
     }
     const where = samePath(destDir, path) ? "" : ` to ${baseName(destDir) || destDir}`;
-    say(`${doneVerb} ${describeItems(pending)}${where}`);
+    say(`${doneVerb} ${describeItems(pending)}${where}`, "success", undoId ? { label: "Undo", undoId } : undefined);
     return true;
+  };
+
+  /** Stamp the copies (size and time right after the copy) and record the
+   *  batch as one undo step. */
+  const recordPairs = async (op: "move" | "copy", pairs: { from: string; to: string }[], destDir: string) => {
+    if (!sessionId || pairs.length === 0) return 0;
+    if (op === "move") return recordOp(sessionId, { kind: "move", pairs, dest: destDir });
+    let listing: DirEntry[] = [];
+    try {
+      listing = await fs.listDirectory(sessionId, destDir);
+    } catch {
+      /* no stamps: an undo will ask first */
+    }
+    const stamped: CopyPair[] = pairs.map((p) => {
+      const e = listing.find((x) => samePath(x.path, p.to) || x.name === baseName(p.to));
+      return { ...p, stamp: e ? stampOf(e) : null };
+    });
+    return recordOp(sessionId, { kind: "copy", pairs: stamped });
   };
 
   const doPaste = async (destDir: string) => {
@@ -1294,9 +1438,19 @@ export function FilePane({
       icon: <Trash2 size={12} />,
       destructive: true,
       ...keyOf("delete"),
-      onClick: () => setModal({ type: "delete", entries: selectedItems }),
-      separatorAfter: true,
+      onClick: () => requestDelete(selectedItems, false),
+      separatorAfter: !trashable,
     });
+    if (trashable) {
+      items.push({
+        label: "Delete permanently",
+        icon: <Trash2 size={12} />,
+        destructive: true,
+        ...keyOf("deletePermanent"),
+        onClick: () => requestDelete(selectedItems, true),
+        separatorAfter: true,
+      });
+    }
     items.push({
       label: `Copy path${selectedItems.length > 1 ? `s (${selectedItems.length})` : ""}`,
       icon: <Copy size={12} />,
@@ -1373,6 +1527,28 @@ export function FilePane({
         separatorAfter: true,
       });
     }
+    const lastUndo = peekUndo();
+    const lastRedo = peekRedo();
+    if (lastUndo || lastRedo) {
+      if (lastUndo) {
+        items.push({
+          label: `Undo ${describeUndo(lastUndo, trashName)}`,
+          icon: <Undo2 size={12} />,
+          ...keyOf("undo"),
+          onClick: () => void runUndoRef.current("undo"),
+          separatorAfter: !lastRedo,
+        });
+      }
+      if (lastRedo) {
+        items.push({
+          label: `Redo ${describeUndo(lastRedo, trashName)}`,
+          icon: <Redo2 size={12} />,
+          ...keyOf("redo"),
+          onClick: () => void runUndoRef.current("redo"),
+          separatorAfter: true,
+        });
+      }
+    }
     items.push({
       label: "Refresh",
       icon: <RefreshCw size={12} />,
@@ -1403,6 +1579,7 @@ export function FilePane({
     } catch (e) {
       throw new Error(`Couldn't rename ${entry.name}: ${errorText(e)}`);
     }
+    if (entry.path !== to) sayDone(`Renamed ${entry.name} to ${newName}`, { kind: "rename", from: entry.path, to });
     await load(path);
     setSelected(new Set([to]));
     setAnchor(to);
@@ -1414,8 +1591,52 @@ export function FilePane({
     containerRef.current?.focus();
   };
 
-  const doDelete = async (items: DirEntry[]) => {
+  /** Delete key / menu: trash when this connection has one (asking first
+   *  only when the user wants that), otherwise the permanent confirm. */
+  const requestDelete = (items: DirEntry[], permanent: boolean) => {
+    if (items.length === 0) return;
+    if (permanent || !trashable) setModal({ type: "delete", entries: items, permanent: true });
+    else if (confirmTrash) setModal({ type: "delete", entries: items, permanent: false });
+    else void doDelete(items, false);
+  };
+
+  const doDelete = async (items: DirEntry[], permanent = !trashable) => {
     if (!sessionId) return;
+    if (!permanent && fs.trash) {
+      setWorking(`Moving ${describeItems(items)} to ${trashName}…`);
+      let res: Awaited<ReturnType<NonNullable<typeof fs.trash>>>;
+      try {
+        res = await fs.trash(sessionId, items.map((i) => i.path));
+      } catch (e) {
+        setWorking(null);
+        setError(errorText(e));
+        return;
+      }
+      setWorking(null);
+      const done = res.filter((r) => r.ok);
+      const noTrash = res.filter((r) => !r.ok && r.error?.kind === "unsupported");
+      const other = res.filter((r) => !r.ok && r.error?.kind !== "unsupported");
+      await load(path);
+      if (done.length) {
+        const movedItems = items.filter((i) => done.some((d) => d.path === i.path));
+        const text = `Moved ${describeItems(movedItems)} to ${trashName}`;
+        const items2 = done.map((d) => ({ path: d.path, restore: d.restore ?? null }));
+        if (items2.some((i) => i.restore)) sayDone(text, { kind: "trash", items: items2 });
+        else say(text);
+      }
+      if (other.length) say(other[0].error?.message ?? "Couldn't delete an item", "error");
+      if (noTrash.length) {
+        // No trash on that drive (network share, some USB drives): never
+        // delete permanently without asking.
+        setModal({
+          type: "delete",
+          entries: items.filter((i) => noTrash.some((n) => n.path === i.path)),
+          permanent: true,
+          note: `${noTrash.length === 1 ? "This item can't" : "These items can't"} go to ${trashName} on this drive.`,
+        });
+      }
+      return;
+    }
     try {
       for (const it of items) {
         await fs.remove(sessionId, it.path, it.kind === "directory");
@@ -1429,7 +1650,17 @@ export function FilePane({
   const doDuplicate = async (entry: DirEntry) => {
     if (!sessionId || !fs.duplicate) return;
     try {
-      await fs.duplicate(sessionId, entry.path, entry.kind);
+      const made = await fs.duplicate(sessionId, entry.path, entry.kind);
+      if (typeof made === "string" && made) {
+        let stamp: CopyPair["stamp"] = null;
+        try {
+          const e = (await fs.listDirectory(sessionId, parentOf(made))).find((x) => x.name === baseName(made));
+          if (e) stamp = stampOf(e);
+        } catch {
+          /* no stamp: an undo asks first */
+        }
+        sayDone(`Duplicated ${entry.name}`, { kind: "copy", duplicate: true, pairs: [{ from: entry.path, to: made, stamp }] });
+      }
       await load(path);
     } catch (e) {
       setError(errorText(e));
@@ -1467,7 +1698,9 @@ export function FilePane({
   const doMkdir = async (name: string, parent = path) => {
     if (!sessionId) return;
     try {
-      await fs.mkdir(sessionId, joinPath(parent, name));
+      const made = joinPath(parent, name);
+      await fs.mkdir(sessionId, made);
+      recordOp(sessionId, { kind: "mkdir", path: made });
       await load(path);
     } catch (e) {
       setError(errorText(e));
@@ -1609,6 +1842,8 @@ export function FilePane({
       <div className="flex min-w-0 items-center gap-1 border-b border-border bg-bg-subtle px-2 py-1.5">
         <span
           title={title}
+          data-pane-title
+          onClick={onTitleClick}
           className="min-w-0 truncate text-xs font-semibold uppercase tracking-wider text-text-muted"
         >
           {title}
@@ -2151,7 +2386,47 @@ export function FilePane({
           onClose={() => setModal(null)}
         />
       )}
-      {modal?.type === "delete" && (
+      {modal?.type === "delete" && !modal.permanent && (
+        <ConfirmModal
+          title={
+            modal.entries.length === 1
+              ? `Move this ${modal.entries[0].kind === "directory" ? "folder" : "file"} to ${trashName}?`
+              : `Move ${describeKinds(modal.entries)} to ${trashName}?`
+          }
+          message={
+            <span data-delete-summary>
+              {modal.entries.length === 1 ? (
+                <strong className="font-semibold text-text [overflow-wrap:anywhere]">{modal.entries[0].name}</strong>
+              ) : (
+                <span className="block font-mono text-xs text-text-dim [overflow-wrap:anywhere]">
+                  {modal.entries.slice(0, 5).map((e) => e.name).join("\n")}
+                  {modal.entries.length > 5 ? `\n…and ${modal.entries.length - 5} more` : ""}
+                </span>
+              )}
+              <span className="mt-1 block text-xs text-text-dim">You can undo this, or restore it from {trashName}.</span>
+            </span>
+          }
+          confirmLabel="Move to trash"
+          onClose={() => setModal(null)}
+          onConfirm={() => doDelete(modal.entries, false)}
+        />
+      )}
+      {modal?.type === "undoAsk" && (
+        <ConfirmModal
+          title="Undo?"
+          message={<span>{modal.question}</span>}
+          destructive
+          confirmLabel="Undo anyway"
+          onClose={() => {
+            modal.resolve(false);
+            setModal(null);
+          }}
+          onConfirm={() => {
+            modal.resolve(true);
+          }}
+        />
+      )}
+      {modal?.type === "delete" && modal.permanent && (
         <ConfirmModal
           title={
             modal.entries.length === 1
@@ -2159,7 +2434,15 @@ export function FilePane({
               : `Delete ${describeKinds(modal.entries)}?`
           }
           message={
-            modal.entries.length === 1 ? (
+            modal.note ? (
+              <span data-delete-summary>
+                {modal.note} {modal.entries.length === 1 ? (
+                  <><strong className="font-semibold text-text [overflow-wrap:anywhere]">{modal.entries[0].name}</strong> will be permanently deleted.</>
+                ) : (
+                  "Delete them permanently?"
+                )}
+              </span>
+            ) : modal.entries.length === 1 ? (
               <span data-delete-summary>
                 <strong className="font-semibold text-text [overflow-wrap:anywhere]">{modal.entries[0].name}</strong>
                 {modal.entries[0].kind === "directory"
@@ -2185,7 +2468,7 @@ export function FilePane({
           destructive
           confirmLabel="Delete"
           onClose={() => setModal(null)}
-          onConfirm={() => doDelete(modal.entries)}
+          onConfirm={() => doDelete(modal.entries, true)}
         />
       )}
     </div>

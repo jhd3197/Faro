@@ -108,6 +108,7 @@ const SECTION_SETTING_KEYS: Partial<Record<SettingsSectionId, (keyof PersistedSe
     "paneDensity",
     "browserLayout",
     "remoteImagePreviews",
+    "confirmTrash",
     "defaultEditor",
     "editorOpenWith",
     "editorAutoSave",
@@ -696,6 +697,13 @@ export function Settings({ onClose }: Props) {
               checked={s.remoteImagePreviews === "on"}
               onChange={(v) => s.setRemoteImagePreviews(v ? "on" : "off")}
             />
+            <CheckRow
+              label="Ask before moving to the trash"
+              keywords="delete recycle bin confirm undo"
+              help="Delete on this computer moves files to the Recycle Bin or Trash, and Undo (Ctrl+Z) brings them back. Shift+Delete always asks, then deletes permanently. Remote deletes are permanent and always ask."
+              checked={s.confirmTrash}
+              onChange={s.setConfirmTrash}
+            />
           </>
         );
 
@@ -884,7 +892,7 @@ export function Settings({ onClose }: Props) {
         data-settings-dialog
         className="anim-modal flex h-[min(46rem,90vh)] w-[min(66rem,94vw)] flex-col overflow-hidden rounded-md border border-border bg-bg-panel shadow-elev-3"
       >
-        {/* Top bar: title, search across everything, Done. */}
+        {/* Top bar: title, search across everything, close. */}
         <div className="flex h-12 shrink-0 items-center gap-3 border-b border-border px-3">
           <div id={titleId} className="w-[10.25rem] shrink-0 pl-1 text-sm font-semibold">
             Settings
@@ -920,9 +928,16 @@ export function Settings({ onClose }: Props) {
             )}
           </div>
           <div className="flex-1" />
-          <Btn variant="primary" onClick={onClose}>
-            Done
-          </Btn>
+          <button
+            type="button"
+            data-settings-close
+            aria-label="Close settings"
+            title="Close (Esc)"
+            onClick={onClose}
+            className="flex h-7 w-7 items-center justify-center rounded-md text-text-muted hover:bg-bg-hover hover:text-text"
+          >
+            <X size={16} />
+          </button>
         </div>
 
         <div className="flex min-h-0 flex-1">

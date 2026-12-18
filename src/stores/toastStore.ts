@@ -14,6 +14,8 @@ export interface ToastAction {
   connect?: { profileId: string; siteId?: string; path?: string };
   /** Open the CLIs page on a tool, or run its sign-in (Plan 35). */
   clis?: { tool: string; signIn?: boolean; account?: string };
+  /** Undo this file operation (Plan 38): the history entry's id. */
+  fileUndo?: number;
 }
 
 export interface Toast {
@@ -182,6 +184,12 @@ export function toastDetails(t: Pick<Toast, "title" | "message" | "detail" | "cr
 
 /** Follow a toast's link: a settings section in-app, or an external URL. */
 export function followToastAction(action: ToastAction): void {
+  if (action.fileUndo !== undefined) {
+    // The focused file pane runs it, so a question gets its dialog.
+    const id = action.fileUndo;
+    void import("@faro/file-ui").then((m) => m.requestUndo("undo", id));
+    return;
+  }
   if (action.settings) {
     useLayout.getState().openSettings(action.settings);
     return;

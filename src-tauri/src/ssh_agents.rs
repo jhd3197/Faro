@@ -8,7 +8,7 @@
 #[cfg(windows)]
 use anyhow::Context;
 use anyhow::{anyhow, Result};
-use russh_keys::agent::client::AgentClient;
+use russh::keys::agent::client::AgentClient;
 use serde::Serialize;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};

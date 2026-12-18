@@ -1,3 +1,5 @@
+import { trashLocal } from "@/lib/localTrash";
+import { LOCAL_SESSION } from "@faro/file-ui";
 import { create } from "zustand";
 import { ipc, onDiskScanEvent } from "@/lib/ipc";
 import { toast } from "./toastStore";
@@ -226,6 +228,13 @@ export const useDiskScan = create<DiskScanStoreState>((set, get) => ({
     // Never let the scan root itself be deleted from here.
     if (node.path === tree.path || node.path === root) return;
     try {
+      if (sessionId === LOCAL_SESSION) {
+        // On this computer: the Recycle Bin / Trash, with Undo (Plan 38).
+        const [r] = await trashLocal([node.path], node.name);
+        if (!r?.ok) throw r?.error ?? new Error("Couldn't move it to the trash");
+        set({ tree: pruneNode(tree, node.path) });
+        return;
+      }
       await ipc.deletePath(sessionId, node.path, node.kind === "directory");
     } catch (e) {
       // `deletePath` rejects with a structured {kind, message} error (Plan 12

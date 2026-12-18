@@ -16,6 +16,8 @@ interface PasswordManagersState {
   /** 1Password without the app: add the account to the CLI and sign in. */
   addOpAccount: (address: string, email: string, secretKey: string, password: string) => Promise<void>;
   lock: (provider: PasswordManagerId) => Promise<void>;
+  /** Bitwarden: `bw sync`. Rejects with the backend's plain message. */
+  sync: (provider: PasswordManagerId) => Promise<void>;
 }
 
 export const usePasswordManagers = create<PasswordManagersState>((set, get) => ({
@@ -58,6 +60,14 @@ export const usePasswordManagers = create<PasswordManagersState>((set, get) => (
   lock: async (provider) => {
     try {
       await ipc.passwordManagerLock(provider);
+    } finally {
+      await get().refresh();
+    }
+  },
+
+  sync: async (provider) => {
+    try {
+      await ipc.passwordManagerSync(provider);
     } finally {
       await get().refresh();
     }

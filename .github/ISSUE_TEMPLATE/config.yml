@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/jhd3197/Faro/security/advisories/new
+    about: Report security problems privately. Do not open a public issue.
+  - name: Ask a question on Discord
+    url: https://discord.gg/ZKk6tkCQfG
+    about: Questions, setup help, and general discussion.

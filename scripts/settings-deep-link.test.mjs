@@ -45,9 +45,9 @@ test("settings deep links", { timeout: 120000 }, async () => {
       page.$eval("[data-settings-heading]", (el) => el.dataset.settingsHeading);
     const closeSettings = async () => {
       await page.evaluate(() => {
-        const done = [...document.querySelectorAll("button")].find((b) => b.textContent.trim() === "Done");
-        if (!done) throw new Error("Settings Done button missing");
-        done.click();
+        const close = document.querySelector("[data-settings-close]");
+        if (!close) throw new Error("Settings close button missing");
+        close.click();
       });
       await page.waitForFunction(() => !window.__demo.useLayout.getState().dialog);
     };

@@ -24,6 +24,7 @@
 //! the cached artifact is already tiny; the frontend just wraps the bytes in a
 //! `Blob`, matching the existing local-preview path.
 
+use object_store::ObjectStoreExt as _;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

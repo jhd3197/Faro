@@ -371,6 +371,8 @@ mod tests {
             enabled: true,
             url: Some("http://127.0.0.1:4321".into()),
             port: Some(4321),
+            configured_port: 4321,
+            port_conflict: None,
             token: Some("secret-token".into()),
             enabled_sessions: sessions.iter().map(|s| s.to_string()).collect(),
             policy: Default::default(),

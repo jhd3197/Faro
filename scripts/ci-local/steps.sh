@@ -33,6 +33,7 @@ step "cargo check" bash -c "cd src-tauri && cargo check --locked --workspace"
 step "rust tests" bash -c "cd src-tauri && cargo test --locked -p faro --lib && cargo test --locked -p faro-cli"
 step "S3 CLI audit" bash -c "cargo build --locked --manifest-path src-tauri/Cargo.toml -p faro-cli && ln -sfn /cache/target src-tauri/target && python3 scripts/audit-s3-cli.py"
 step "clippy" bash -c "cd src-tauri && cargo clippy --locked --workspace --all-targets -- -D warnings"
+step "cargo audit" bash -c "cd src-tauri && cargo audit"
 
 echo
 echo "===== ci-local summary ($(rustc --version)) ====="

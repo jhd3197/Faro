@@ -342,7 +342,7 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
         let Some(rel) = entry.enclosed_name().and_then(|p| safe_relative(&p)) else {
-            bail!("The archive has an unsafe path: {}", entry.name());
+            bail!("The archive has an unsafe path: {}", entry.name().unwrap_or_default());
         };
         let target = dest.join(rel);
         if entry.is_dir() {

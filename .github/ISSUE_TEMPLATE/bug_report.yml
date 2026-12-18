@@ -1,0 +1,72 @@
+name: Bug report
+description: Something in Faro doesn't work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Never paste real passwords, private keys, tokens, or server addresses you don't want public.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Connect to an SFTP server
+        2. Drag a folder into the right pane
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Faro version
+      description: Settings › About shows it.
+      placeholder: "1.4.26"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Android (agent)
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - SFTP / SSH
+        - FTP / FTPS
+        - S3-compatible storage
+        - Azure / Google Cloud Storage
+        - WebDAV
+        - Dropbox / OneDrive / Google Drive / Box
+        - Terminal
+        - Transfers
+        - Folder sync
+        - Mount as folder
+        - Remote editing
+        - Agent Bridge / MCP
+        - Remote Agent
+        - CLI
+        - Installer / updater
+        - Other
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Error messages, screenshots, or log output. Remove anything sensitive first.
+      render: text
