@@ -818,8 +818,16 @@ pub async fn authorize_endpoint(site: &str) -> Result<(String, String)> {
 }
 
 pub async fn wordpress_connect(profile: &ConnectionProfile) -> Result<WordPressSession> {
+    let secret = crate::credentials::get_secret(&credential_key(&profile.id))?;
+    connect_with_secret(profile, secret).await
+}
+
+pub(crate) async fn connect_with_secret(
+    profile: &ConnectionProfile,
+    secret: Option<String>,
+) -> Result<WordPressSession> {
     let base = site_base(profile_site(profile))?;
-    let secret = crate::credentials::get_secret(&credential_key(&profile.id))?
+    let secret = secret
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
             anyhow!(

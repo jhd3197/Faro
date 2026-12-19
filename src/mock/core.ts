@@ -755,6 +755,7 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
         remotePath: a.remotePath,
         localTempPath: "C:\\Users\\demo\\AppData\\Local\\Temp\\faro-edits\\server.js",
       };
+    case "retry_edit":
     case "stop_edit":
       return null;
 

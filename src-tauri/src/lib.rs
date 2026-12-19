@@ -694,6 +694,7 @@ pub fn run() {
             commands::sync_recovery_purge,
             commands::sync_recovery_restore,
             commands::start_edit,
+            commands::retry_edit,
             commands::stop_edit,
             commands::editor_read,
             commands::editor_write,

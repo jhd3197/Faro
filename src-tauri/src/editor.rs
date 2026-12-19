@@ -9,8 +9,8 @@
 //!   4. A `notify` watcher monitors the tempfile's parent dir. On every Modify
 //!      event we debounce 500 ms, then upload the tempfile back to
 //!      `remote_path` and emit `editor://saved`.
-//!   5. Frontend can call `stop_edit(edit_id)` to clean up; or the manager's
-//!      Drop tears down the watcher when the AppState goes away.
+//!   5. Stopping rechecks the editable file, including saves still in debounce.
+//!      An unsent revision pauses uploads until retry or explicit discard.
 
 #[cfg(windows)]
 use crate::proc::NoConsoleWindow;
@@ -20,9 +20,9 @@ use anyhow::{Context, Result};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -55,7 +55,113 @@ pub struct EditErrorEvent {
 struct EditState {
     /// Held only to keep the watcher alive. Dropping it stops the watcher.
     _watcher: RecommendedWatcher,
-    tempdir: PathBuf,
+    edit: Arc<LiveEdit>,
+}
+
+struct LiveEdit {
+    id: String,
+    session: Arc<Session>,
+    remote: String,
+    local: PathBuf,
+    progress: Mutex<EditProgress>,
+}
+
+struct EditProgress {
+    stamp: Option<(u64, Option<i64>, Option<String>)>,
+    /// Digest of the download, then of the exact snapshot last uploaded.
+    synced: String,
+    failed: bool,
+    paused: bool,
+    stopped: bool,
+}
+
+impl EditProgress {
+    /// A save may be in the OS event queue, or the editor may have replaced
+    /// the file without advancing its timestamp. Always inspect the bytes.
+    async fn stop(&mut self, local: &Path, discard: Option<&str>) -> Result<Option<String>> {
+        let before = match tokio::fs::metadata(local).await {
+            Ok(metadata) => metadata,
+            // If the editor moved the copy elsewhere, detach the watcher
+            // without deleting anything at the old path.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.stopped = true;
+                return Ok(None);
+            }
+            Err(e) => return Err(e).context("Checking the local edit copy"),
+        };
+        let revision = crate::transfer::local_sha256(local).await
+            .with_context(|| format!("Checking local edit {}", local.display()))?;
+        // The external editor does not share our lock. An atomic save while
+        // hashing can leave the reader looking at the previous file.
+        let after = tokio::fs::metadata(local).await.context("Rechecking the local edit copy")?;
+        anyhow::ensure!(
+            before.len() == after.len() && before.modified()? == after.modified()?,
+            "The local edit changed while checking it. Try stopping again."
+        );
+        if (self.failed || revision != self.synced)
+            && !(self.paused && discard == Some(revision.as_str()))
+        {
+            self.paused = true;
+            return Ok(Some(revision));
+        }
+        // A user may have saved a sibling file here. Only remove our own copy.
+        tokio::fs::remove_file(local).await.context("Removing the local edit copy")?;
+        self.stopped = true;
+        Ok(None)
+    }
+}
+
+impl LiveEdit {
+    async fn upload(&self, app: &AppHandle, retry: bool) {
+        let mut progress = self.progress.lock().await;
+        if progress.stopped || (progress.paused && !retry) {
+            return;
+        }
+        // Editors can save again while the network is slow. Send an immutable
+        // snapshot and only acknowledge those bytes. Further saves stay queued.
+        let snapshot = self.local.with_file_name(format!(".faro-upload-{}", Uuid::new_v4()));
+        let result = self.upload_snapshot(app, &mut progress, &snapshot).await;
+        let _ = tokio::fs::remove_file(&snapshot).await;
+        match result {
+            Ok(Some(bytes)) => {
+                progress.failed = false;
+                progress.paused = false;
+                let _ = app.emit("editor://saved", EditSavedEvent {
+                    edit_id: self.id.clone(), remote_path: self.remote.clone(), bytes,
+                });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                progress.failed = true;
+                let _ = app.emit("editor://error", EditErrorEvent {
+                    edit_id: self.id.clone(), remote_path: self.remote.clone(), message: format!("{e:#}"),
+                });
+            }
+        }
+    }
+
+    async fn upload_snapshot(
+        &self, app: &AppHandle, progress: &mut EditProgress, snapshot: &Path,
+    ) -> Result<Option<u64>> {
+        tokio::fs::copy(&self.local, snapshot).await.context("Reading the local edit")?;
+        let revision = crate::transfer::local_sha256(snapshot).await?;
+        if revision == progress.synced && !progress.failed && !progress.paused {
+            return Ok(None);
+        }
+        let _ = app.emit("editor://saving", &self.id);
+        let now = remote_stamp(&self.session, &self.remote).await;
+        if progress.stamp.is_some() && now != progress.stamp {
+            anyhow::bail!(if now.is_none() {
+                "Could not check the server version. Reconnect and retry, or save a local copy."
+            } else {
+                "The server file changed. Save a local copy and reopen the server version to compare."
+            });
+        }
+        let bytes = upload_from(&self.session, &snapshot.to_string_lossy(), &self.remote).await?;
+        progress.synced = revision;
+        progress.stamp = remote_stamp(&self.session, &self.remote).await;
+        Ok(Some(bytes))
+    }
 }
 
 pub struct EditManager {
@@ -98,12 +204,19 @@ impl EditManager {
             .await
             .with_context(|| format!("downloading {remote_path}"))?;
 
-        // Record the mtime so the first watcher event triggered by *us* writing
-        // the file doesn't immediately re-upload it.
-        let initial_mtime = std::fs::metadata(&local_path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let edit = Arc::new(LiveEdit {
+            id: edit_id.clone(),
+            session: session.clone(),
+            remote: remote_path.clone(),
+            local: local_path.clone(),
+            progress: Mutex::new(EditProgress {
+                stamp: remote_stamp(&session, &remote_path).await,
+                synced: crate::transfer::local_sha256(&local_path).await?,
+                failed: false,
+                paused: false,
+                stopped: false,
+            }),
+        });
 
         // Channel from the sync notify thread → our async debounce task.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
@@ -124,22 +237,13 @@ impl EditManager {
 
         // Spawn the debounce + upload task. Lives as long as the watcher
         // sends events; exits cleanly when the watcher is dropped.
-        // What the remote file looked like when we fetched it. Each save first
-        // checks it's unchanged, so a teammate's or a deploy's edit made since
-        // isn't silently replaced.
-        let mut stamp = remote_stamp(&session, &remote_path).await;
-        let upload_session = session.clone();
-        let upload_remote = remote_path.clone();
-        let upload_local = local_path.clone();
-        let edit_id_for_task = edit_id.clone();
-        let app_for_task = app.clone();
+        let worker = edit.clone();
         let target_file = local_path
             .file_name()
             .map(|s| s.to_owned())
             .unwrap_or_default();
 
         tokio::spawn(async move {
-            let mut last_mtime = initial_mtime;
             let debounce = Duration::from_millis(500);
 
             loop {
@@ -167,59 +271,7 @@ impl EditManager {
                     }
                 }
 
-                // Skip if the mtime hasn't actually moved past last_mtime.
-                let meta = match std::fs::metadata(&upload_local) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                if mtime <= last_mtime {
-                    continue;
-                }
-                last_mtime = mtime;
-
-                let now = remote_stamp(&upload_session, &upload_remote).await;
-                if stamp.is_some() && now.is_some() && now != stamp {
-                    let _ = app_for_task.emit(
-                        "editor://error",
-                        EditErrorEvent {
-                            edit_id: edit_id_for_task.clone(),
-                            remote_path: upload_remote.clone(),
-                            message: "the file changed on the server since you opened it, so this save was not uploaded. Reopen it to get the new version.".into(),
-                        },
-                    );
-                    continue;
-                }
-
-                match upload_from(
-                    &upload_session,
-                    upload_local.to_string_lossy().as_ref(),
-                    &upload_remote,
-                )
-                .await
-                {
-                    Ok(bytes) => {
-                        stamp = remote_stamp(&upload_session, &upload_remote).await;
-                        let _ = app_for_task.emit(
-                            "editor://saved",
-                            EditSavedEvent {
-                                edit_id: edit_id_for_task.clone(),
-                                remote_path: upload_remote.clone(),
-                                bytes,
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        let _ = app_for_task.emit(
-                            "editor://error",
-                            EditErrorEvent {
-                                edit_id: edit_id_for_task.clone(),
-                                remote_path: upload_remote.clone(),
-                                message: e.to_string(),
-                            },
-                        );
-                    }
-                }
+                worker.upload(&app, false).await;
             }
         });
 
@@ -239,7 +291,7 @@ impl EditManager {
             edit_id,
             EditState {
                 _watcher: watcher,
-                tempdir: base,
+                edit,
             },
         );
         Ok(started)
@@ -252,18 +304,32 @@ impl EditManager {
             .lock()
             .await
             .values()
-            .map(|s| s.tempdir.clone())
+            .filter_map(|s| s.edit.local.parent().map(Path::to_owned))
             .collect()
     }
 
-    pub async fn stop(&self, edit_id: &str) -> Result<()> {
-        let removed = self.sessions.lock().await.remove(edit_id);
-        if let Some(state) = removed {
-            // Dropping `state` drops the watcher, which terminates the
-            // debounce task on its next recv. Clean up the temp dir.
-            let _ = std::fs::remove_dir_all(&state.tempdir);
-        }
+    async fn find(&self, edit_id: &str) -> Result<Arc<LiveEdit>> {
+        self.sessions.lock().await.get(edit_id)
+            .map(|state| state.edit.clone()).context("This edit is no longer open")
+    }
+
+    pub async fn retry(&self, edit_id: &str, app: &AppHandle) -> Result<()> {
+        self.find(edit_id).await?.upload(app, true).await;
         Ok(())
+    }
+
+    pub async fn stop(&self, edit_id: &str, discard: Option<&str>) -> Result<Option<String>> {
+        let edit = self.find(edit_id).await?;
+        let mut progress = edit.progress.try_lock()
+            .context("An upload is in progress. Save a copy or wait for it to finish.")?;
+        if let Some(revision) = progress.stop(&edit.local, discard).await? {
+            return Ok(Some(revision));
+        }
+        self.sessions.lock().await.remove(edit_id);
+        if let Some(dir) = edit.local.parent() {
+            let _ = tokio::fs::remove_dir(dir).await;
+        }
+        Ok(None)
     }
 }
 
@@ -812,7 +878,70 @@ pub(crate) async fn upload_from(
 
 #[cfg(test)]
 mod tests {
-    use super::local_edit_name;
+    use super::*;
+
+    async fn open_copy() -> (PathBuf, EditProgress) {
+        let dir = std::env::temp_dir().join(format!("faro-edit-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("notes.md");
+        std::fs::write(&path, b"sent").unwrap();
+        let progress = EditProgress {
+            synced: crate::transfer::local_sha256(&path).await.unwrap(),
+            stamp: None,
+            failed: false,
+            paused: false,
+            stopped: false,
+        };
+        (path, progress)
+    }
+
+    #[tokio::test]
+    async fn stopping_after_a_move_leaves_the_renamed_copy_alone() {
+        let (file, mut progress) = open_copy().await;
+        let moved = file.with_file_name("moved.md");
+        std::fs::write(&file, b"unsent").unwrap();
+        std::fs::rename(&file, &moved).unwrap();
+        assert!(progress.stop(&file, None).await.unwrap().is_none());
+        assert!(progress.stopped);
+        assert_eq!(std::fs::read(&moved).unwrap(), b"unsent");
+        std::fs::remove_file(moved).unwrap();
+        std::fs::remove_dir(file.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_during_debounce_keeps_same_size_edits_until_explicit_discard() {
+        let (file, mut progress) = open_copy().await;
+        std::fs::write(&file, b"edit").unwrap();
+        let first = progress.stop(&file, None).await.unwrap().unwrap();
+        assert!(progress.paused && !progress.stopped);
+        assert_eq!(std::fs::read(&file).unwrap(), b"edit");
+
+        // A confirmation for an older revision cannot discard a newer save.
+        std::fs::write(&file, b"next").unwrap();
+        let next = progress.stop(&file, Some(&first)).await.unwrap().unwrap();
+        assert_ne!(first, next);
+        assert_eq!(std::fs::read(&file).unwrap(), b"next");
+        assert!(progress.stop(&file, Some(&next)).await.unwrap().is_none());
+        assert!(!file.exists() && progress.stopped);
+        std::fs::remove_dir(file.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_upload_retains_local_copy_even_if_bytes_match_previous_download() {
+        let (file, mut progress) = open_copy().await;
+        progress.failed = true;
+        assert!(progress.stop(&file, None).await.unwrap().is_some());
+        assert_eq!(std::fs::read(&file).unwrap(), b"sent");
+        // A successful retry of these exact bytes allows ordinary cleanup.
+        progress.failed = false;
+        progress.paused = false;
+        let copy = file.with_file_name("kept.md");
+        std::fs::copy(&file, &copy).unwrap();
+        assert!(progress.stop(&file, None).await.unwrap().is_none());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"sent");
+        std::fs::remove_file(copy).unwrap();
+        std::fs::remove_dir(file.parent().unwrap()).unwrap();
+    }
 
     #[test]
     fn edit_name_drops_cmd_syntax() {

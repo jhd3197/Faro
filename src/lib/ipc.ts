@@ -169,6 +169,11 @@ export interface OAuthApp {
   clientSecret?: string;
 }
 
+/** One diagnostic request only. Omit to use the saved credential. */
+export type DiagnosticCredential =
+  | { kind: "apiKey"; value: string }
+  | { kind: "dynamicsDelegated" };
+
 const oauthAppArgs = (app?: OAuthApp) => ({
   clientId: app?.clientId?.trim() || null,
   clientSecret: app?.clientSecret?.trim() || null,
@@ -257,8 +262,8 @@ export const ipc = {
 
   /** Connect with a profile as it stands in the editor (saved or not), then
    *  disconnect. Keychain-held secrets must be set first. */
-  diagnoseConnection: (profile: ConnectionProfile) =>
-    invoke<DiagnosticReport>("diagnose_connection", { profile }),
+  diagnoseConnection: (profile: ConnectionProfile, credential?: DiagnosticCredential) =>
+    invoke<DiagnosticReport>("diagnose_connection", { profile, credential: credential ?? null }),
 
   testConnection: (profile: ConnectionProfile) =>
     invoke<void>("test_connection", { profile }),
@@ -791,7 +796,11 @@ export const ipc = {
   startEdit: (sessionId: SessionId, remotePath: string, editor?: string) =>
     invoke<EditStartedEvent>("start_edit", { sessionId, remotePath, editor }),
 
-  stopEdit: (editId: string) => invoke<void>("stop_edit", { editId }),
+  retryEdit: (editId: string) => invoke<void>("retry_edit", { editId }),
+
+  /** An unsent revision stays open until retried or explicitly discarded. */
+  stopEdit: (editId: string, discard?: string) =>
+    invoke<string | null>("stop_edit", { editId, discard }),
 
   // ---- Built-in editor and image viewer (Plan 37 Phase 3) ----
   /** Read a UTF-8 text file (up to 5 MB) and the stamp of the version read. */
@@ -1143,6 +1152,10 @@ export async function onVirtualFsChanged(cb: () => void): Promise<UnlistenFn> {
 
 export async function onCopyToProgress(cb: (job: CopyJob) => void): Promise<UnlistenFn> {
   return listen<CopyJob>("copyto://progress", (e) => cb(e.payload));
+}
+
+export async function onEditSaving(cb: (editId: string) => void): Promise<UnlistenFn> {
+  return listen<string>("editor://saving", (e) => cb(e.payload));
 }
 
 export async function onEditSaved(
