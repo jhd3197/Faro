@@ -65,7 +65,8 @@ import {
 import { cn } from "@/lib/cn";
 import { BrandIcon, protocolIcon } from "@/lib/brandIcons";
 import { BRAND_ICONS } from "@/lib/brandIconData";
-import { ServerSites, leaveSiteNavigation } from "./ServerSites";
+import { ServerSites } from "./ServerSites";
+import { browseLocalFiles, connectForFiles } from "@/lib/linkTarget";
 import { useSites } from "@/stores/sitesStore";
 import { toastError } from "@/lib/errors";
 import { openAgentOnProfile, useLocalAgents } from "@/lib/localAgents";
@@ -451,7 +452,7 @@ export function ServerRail() {
 
   const doConnect = (id: string) => {
     setPendingId(id);
-    connect(id)
+    connectForFiles({ profileId: id })
       .then(() => setPendingId((cur) => (cur === id ? null : cur)))
       .catch(() => {});
   };
@@ -903,15 +904,7 @@ export function ServerRail() {
   // otherwise open the bubble menu (Connect is the first item).
   const onBubbleClick = (e: React.MouseEvent, p: ConnectionProfile) => {
     if (selectClick(e, p)) return;
-    leaveSiteNavigation();
-    useSites.getState().select(p.id);
-    setBrowseLocal(false);
-    const sid = sidFor(p.id);
-    if (sid) {
-      setActiveSession(sid);
-      return;
-    }
-    if (p.autoConnect && !problemOf(p)) {
+    if (sidFor(p.id) || (p.autoConnect && !problemOf(p))) {
       doConnect(p.id);
       return;
     }
@@ -1000,12 +993,7 @@ export function ServerRail() {
   };
 
   const pickFromSearch = (p: ConnectionProfile) => {
-    leaveSiteNavigation();
-    useSites.getState().select(p.id);
-    setBrowseLocal(false);
-    const sid = sidFor(p.id);
-    if (sid) setActiveSession(sid);
-    else doConnect(p.id);
+    doConnect(p.id);
     setSearchOpen(false);
   };
 
@@ -1145,7 +1133,7 @@ export function ServerRail() {
               <RailRow
                 expanded={expanded}
                 tooltip="Local files"
-                onClick={() => { leaveSiteNavigation(); setBrowseLocal(true); }}
+                onClick={browseLocalFiles}
                 ariaLabel="Local files"
                 bubble={
                   <span

@@ -163,6 +163,28 @@ function ImporterTab({
   const [cliTool, setCliTool] = useState<ManagedToolId | "">(seed?.tool ?? "");
   const [cliAccount, setCliAccount] = useState<string>(seed?.account ?? "");
   const cliPicked = cliTool ? cliStatuses[cliTool] : undefined;
+  // Paths can change A → B → A before the first scan returns. Only the
+  // latest request can publish its preview, error or loading state.
+  const generation = useRef(0);
+  const clearPreview = useCallback(() => {
+    generation.current++;
+    setLoading(false);
+    setPreviews(null);
+    setSelected(new Set());
+    setResolutions({});
+    setWithSecrets(false);
+    setSavedCount(null);
+    setError(null);
+  }, []);
+  const changePath = (next: string, openNow = false) => {
+    clearPreview();
+    setQuery("");
+    setPath(next);
+    setPathTouched(true);
+    setLocked(false);
+    setPassphrase("");
+    setOpenRequested(openNow);
+  };
   useEffect(() => {
     if (kind !== "cli") return;
     if (!cliTool && discoverable[0]) setCliTool(discoverable[0].id);
@@ -170,9 +192,13 @@ function ImporterTab({
   useEffect(() => {
     if (kind !== "cli" || !cliPicked) return;
     if (!cliPicked.accounts.some((a) => a.id === cliAccount)) {
-      setCliAccount((cliPicked.accounts.find((a) => a.active) ?? cliPicked.accounts[0])?.id ?? "");
+      const next = (cliPicked.accounts.find((a) => a.active) ?? cliPicked.accounts[0])?.id ?? "";
+      if (cliAccount !== next) {
+        clearPreview();
+        setCliAccount(next);
+      }
     }
-  }, [kind, cliPicked, cliAccount]);
+  }, [kind, cliPicked, cliAccount, clearPreview]);
 
   // Pre-populate the path from the auto-detected default the moment paths arrive.
   useEffect(() => {
@@ -206,50 +232,48 @@ function ImporterTab({
   };
 
   const scan = useCallback(async () => {
-    if (missingDefault) {
-      setError(null);
-      setPreviews(null);
-      setAutoScanned(true);
-      return;
-    }
+    clearPreview();
+    const request = generation.current;
+    if (missingDefault) return;
     setLoading(true);
-    setError(null);
-    setSavedCount(null);
     try {
+      let result: ProfilePreview[] | null;
       if (kind === "faro") {
         const r = await ipc.importFaroFile(path, passphrase || undefined);
+        if (request !== generation.current) return;
         setLocked(r.encrypted);
         setWithSecrets(r.secrets);
-        if (r.previews) show(r.previews);
-        else setPreviews(null);
+        result = r.previews ?? null;
       } else if (kind === "openssh") {
-        show(await ipc.importOpenssh(path || undefined));
+        result = await ipc.importOpenssh(path || undefined);
       } else if (kind === "filezilla") {
-        show(await ipc.importFilezilla(path || undefined));
+        result = await ipc.importFilezilla(path || undefined);
       } else if (kind === "cli") {
         if (!cliTool) return;
-        show(await ipc.cliDiscover(cliTool, cliAccount || undefined));
+        result = await ipc.cliDiscover(cliTool, cliAccount || undefined);
       } else {
-        show(await ipc.importPutty());
+        result = await ipc.importPutty();
       }
+      if (request === generation.current && result) show(result);
     } catch (e) {
-      setError(String(e));
-      setPreviews(null);
+      if (request === generation.current) setError(String(e));
     } finally {
-      setLoading(false);
-      setAutoScanned(true);
+      if (request === generation.current) setLoading(false);
     }
-  }, [kind, path, missingDefault, passphrase, cliTool, cliAccount]);
+  }, [kind, path, missingDefault, passphrase, cliTool, cliAccount, clearPreview]);
 
-  // Auto-scan when the tab opens, but only when the path is autodetected.
+  // Wait for the account picker to settle before auto-scanning a CLI.
+  const waitingForAccount = !!cliPicked?.accounts.length && !cliPicked.accounts.some(a => a.id === cliAccount);
   useEffect(() => {
     if (active && !autoScanned && kind !== "faro" && kind !== "cli" && !pathTouched && (kind === "putty" || path)) {
+      setAutoScanned(true);
       scan();
     }
-    if (active && !autoScanned && kind === "cli" && seed && cliTool) {
+    if (active && !autoScanned && kind === "cli" && seed && cliTool && !waitingForAccount) {
+      setAutoScanned(true);
       scan();
     }
-  }, [active, autoScanned, kind, path, pathTouched, scan, seed, cliTool]);
+  }, [active, autoScanned, kind, path, pathTouched, scan, seed, cliTool, waitingForAccount]);
 
   useEffect(() => {
     if (active && openRequested && path) {
@@ -270,13 +294,7 @@ function ImporterTab({
             : undefined,
     });
     if (typeof picked !== "string") return;
-    setPath(picked);
-    setPathTouched(true);
-    setPreviews(null);
-    setLocked(false);
-    setPassphrase("");
-    setError(null);
-    setOpenRequested(true);
+    changePath(picked, true);
   };
 
   const toggle = (id: string) =>
@@ -307,7 +325,7 @@ function ImporterTab({
   );
 
   const importSelected = async () => {
-    if (toImport.length === 0) return;
+    if (loading || saving || savedCount !== null || toImport.length === 0) return;
     setSaving(true);
     setError(null);
     try {
@@ -335,14 +353,19 @@ function ImporterTab({
           "Open them from the rail to pick a key, enter a password or sign in."
         );
       }
-      // Auto-close after a moment so the user sees the success state.
-      setTimeout(onDone, 900);
     } catch (e) {
       setError(String(e));
     } finally {
       setSaving(false);
     }
   };
+
+  // A previous success must not close a new source or a different dialog.
+  useEffect(() => {
+    if (!active || saving || error || savedCount === null) return;
+    const timer = setTimeout(onDone, 900);
+    return () => clearTimeout(timer);
+  }, [active, saving, error, savedCount, onDone]);
 
   const isRegistry = kind === "putty" && path.startsWith("HKCU\\");
   const conflicts = (previews ?? []).filter((p) => p.conflict).length;
@@ -361,11 +384,12 @@ function ImporterTab({
             <div className="mb-1 text-[10px] uppercase tracking-wider text-text-muted">CLI</div>
             <select
               aria-label="CLI"
+              disabled={saving}
               value={cliTool}
               onChange={(e) => {
                 setCliTool(e.target.value as ManagedToolId);
                 setCliAccount("");
-                setPreviews(null);
+                clearPreview();
               }}
               className="w-full rounded-md border border-border bg-bg-subtle px-2 py-1.5 text-[12px] outline-none focus:border-accent"
             >
@@ -383,10 +407,11 @@ function ImporterTab({
               <div className="mb-1 text-[10px] uppercase tracking-wider text-text-muted">Account</div>
               <select
                 aria-label="Account"
+                disabled={saving}
                 value={cliAccount}
                 onChange={(e) => {
                   setCliAccount(e.target.value);
-                  setPreviews(null);
+                  clearPreview();
                 }}
                 className="w-full rounded-md border border-border bg-bg-subtle px-2 py-1.5 text-[12px] outline-none focus:border-accent"
               >
@@ -400,7 +425,7 @@ function ImporterTab({
           )}
           <button
             onClick={scan}
-            disabled={loading || !cliTool}
+            disabled={saving || loading || !cliTool}
             className="flex items-center gap-1.5 rounded-md border border-border bg-bg-subtle px-2.5 py-1.5 text-[12px] hover:bg-bg-hover disabled:opacity-40"
           >
             {loading ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
@@ -415,15 +440,11 @@ function ImporterTab({
           </div>
           <input
             value={path}
-            onChange={(e) => {
-              setPath(e.target.value);
-              setPathTouched(true);
-              setLocked(false);
-            }}
+            onChange={(e) => changePath(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !isComposing(e) && path) scan();
+              if (e.key === "Enter" && !isComposing(e) && path && !loading) scan();
             }}
-            disabled={isRegistry}
+            disabled={saving || isRegistry}
             className="w-full rounded-md border border-border bg-bg-subtle px-2.5 py-1.5 font-mono text-[11.5px] outline-none focus:border-accent disabled:opacity-60"
             placeholder={hintFor(kind)}
           />
@@ -431,6 +452,7 @@ function ImporterTab({
         {kind !== "putty" && (
           <button
             onClick={browse}
+            disabled={saving}
             className="flex items-center gap-1.5 rounded-md border border-border bg-bg-subtle px-2.5 py-1.5 text-[12px] hover:bg-bg-hover"
           >
             <FolderOpen size={12} />
@@ -439,7 +461,7 @@ function ImporterTab({
         )}
         <button
           onClick={scan}
-          disabled={loading || (kind !== "putty" && !path)}
+          disabled={saving || loading || (kind !== "putty" && !path)}
           className="flex items-center gap-1.5 rounded-md border border-border bg-bg-subtle px-2.5 py-1.5 text-[12px] hover:bg-bg-hover disabled:opacity-40"
           title="Re-scan"
         >
@@ -463,7 +485,7 @@ function ImporterTab({
           className="mb-3 flex items-end gap-2"
           onSubmit={(e) => {
             e.preventDefault();
-            if (passphrase) scan();
+            if (passphrase && !loading) scan();
           }}
         >
           <label className="flex-1">
@@ -475,7 +497,7 @@ function ImporterTab({
               type="password"
               aria-label="Passphrase"
               value={passphrase}
-              onChange={(e) => setPassphrase(e.target.value)}
+              onChange={(e) => { clearPreview(); setPassphrase(e.target.value); }}
               autoFocus
               placeholder="Passphrase"
               className="w-full rounded-md border border-border bg-bg-subtle px-2.5 py-1.5 text-[12px] outline-none focus:border-accent"
@@ -610,7 +632,7 @@ function ImporterTab({
         </button>
         <button
           onClick={importSelected}
-          disabled={saving || toImport.length === 0}
+          disabled={loading || saving || savedCount !== null || toImport.length === 0}
           className="btn-accent flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
         >
           {saving ? (

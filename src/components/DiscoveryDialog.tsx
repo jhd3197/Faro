@@ -6,6 +6,7 @@ import { useDiscovery, type FoundSource } from "@/stores/discoveryStore";
 import { openExternal } from "@/lib/openExternal";
 import { cn } from "@/lib/cn";
 import { releaseChanges } from "@/lib/releaseNotes";
+import { browseLocalFiles } from "@/lib/linkTarget";
 import { formatCombo } from "@/lib/shortcuts";
 import { BrandIcon, protocolIcon } from "@/lib/brandIcons";
 import type { Protocol } from "@/lib/types";
@@ -93,7 +94,7 @@ function Welcome({ heading, titleId, close }: { heading: React.RefObject<HTMLHea
     </div>
     <footer className="flex flex-wrap items-center gap-3 border-t border-border bg-bg-subtle px-5 py-3">
       <p className="flex-1 text-[11px] text-text-dim"><kbd className="rounded border border-border bg-bg-panel px-1 font-mono text-[10px] text-text-muted">{formatCombo("mod+k")}</kbd> opens every command. Help › Welcome brings this back.</p>
-      <button className={secondary} onClick={close}>Browse local files</button>
+      <button className={secondary} onClick={() => { close(); browseLocalFiles(); }}>Browse local files</button>
     </footer>
   </>;
 }
