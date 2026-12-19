@@ -40,6 +40,13 @@ test("connection editor defaults and diagnostic drafts", { timeout: 90000 }, asy
           : { ok: true, steps: [] };
       };
     });
+    // Tests share a page. A failed assertion before close() would otherwise
+    // leave the previous draft mounted and suppress the next test's toasts.
+    t.afterEach(() => page.evaluate(() => {
+      const layout = window.__demo.useLayout.getState();
+      if (layout.dialog === "newConnection") layout.closeDialog();
+      if (layout.editProfileId) layout.openEditProfile(null);
+    }));
     const open = async (prefill, hasKey = false) => {
       await page.evaluate((profile, saved) => {
         window.hasKey = saved;
@@ -48,7 +55,9 @@ test("connection editor defaults and diagnostic drafts", { timeout: 90000 }, asy
         window.checked = null;
         window.__demo.useLayout.getState().openNewConnection(profile);
       }, prefill, hasKey);
-      await page.waitForSelector('[role="dialog"] nav button');
+      // useDialog moves focus on the next frame. Wait for that handoff so it
+      // cannot steal keystrokes from the first credential field.
+      await page.waitForSelector('[role="dialog"]:focus-within nav button', { visible: true });
     };
     const click = (text) => page.$$eval('[role="dialog"] button', (buttons, label) => {
       const button = buttons.find((b) => b.textContent.trim() === label);
