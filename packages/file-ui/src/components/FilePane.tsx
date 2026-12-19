@@ -77,6 +77,7 @@ import {
   peekRedo,
   peekUndo,
   recordOp,
+  trashRecovery,
   redoLast,
   setActiveUndoHandler,
   stampOf,
@@ -212,8 +213,8 @@ interface Props {
   /** "Tags…" for the selected files (host-provided). */
   onEditTags?: (entries: DirEntry[]) => void;
   toolbarActions?: ReactNode;
-  /** Called with the selected entries whenever the selection (or listing)
-   *  changes — lets the host drive a preview pane. */
+  /** Visible selected entries, including changes caused by filtering, for
+   *  hosts that drive a preview pane. */
   onSelectionChange?: (entries: DirEntry[]) => void;
 }
 
@@ -365,18 +366,18 @@ export function FilePane({
   const [draftPath, setDraftPath] = useState(path);
   const [editingPath, setEditingPath] = useState(false);
   const [filter, setFilter] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(!!sessionId);
   const [working, setWorking] = useState<string | null>(null);
+  // A failed listing has no known item count. Dismissing a separate action
+  // error must never turn it into a successful empty listing.
+  const [listingError, setListingError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [skippedEntries, setSkippedEntries] = useState(0);
   const loadVersion = useRef(0);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [anchor, setAnchor] = useState<string | null>(null);
+  const [selectedAnchor, setAnchor] = useState<string | null>(null);
   const onSelectionChangeRef = useRef(onSelectionChange);
   onSelectionChangeRef.current = onSelectionChange;
-  useEffect(() => {
-    onSelectionChangeRef.current?.(entries.filter((e) => selected.has(e.path)));
-  }, [selected, entries]);
   const [isDropTarget, setIsDropTarget] = useState(false);
   const [caps, setCaps] = useState<Capabilities | null>(null);
   // Width tier of THIS pane (not the viewport). Two panes share the window, so
@@ -458,7 +459,8 @@ export function FilePane({
     setEditingPath(false);
     setFilter("");
     setRenaming(null);
-  }, [path]);
+    setListingError(null);
+  }, [path, sessionId]);
 
   const load = useCallback(
     async (p: string) => {
@@ -480,8 +482,9 @@ export function FilePane({
         if (version !== loadVersion.current) return;
         setEntries(listing.entries);
         setSkippedEntries(listing.skippedEntries);
+        setListingError(null);
       } catch (e) {
-        if (version === loadVersion.current) setError(errorText(e));
+        if (version === loadVersion.current) setListingError(errorText(e) || "No details available.");
       } finally {
         if (version === loadVersion.current) setLoading(false);
       }
@@ -546,6 +549,27 @@ export function FilePane({
       });
   }, [entries, showHiddenFiles, filter, sortField, sortDirection]);
 
+  // Keep the full selection while filtering. Only the rows in view contribute
+  // to actions, counts, size, keyboard focus and the host's preview.
+  const visibleSelection = useMemo(
+    () => selected.size ? visible.filter((entry) => selected.has(entry.path)) : [],
+    [visible, selected]
+  );
+  const selectionCount = visibleSelection.length;
+  const hiddenSelectionCount = selected.size - selectionCount;
+  const selectedBytes = useMemo(
+    () => visibleSelection.reduce((sum, e) => sum + (e.kind === "file" ? e.size : 0), 0),
+    [visibleSelection]
+  );
+  // Fall back to the sole match if filtering hid the anchor. Select All
+  // alone must not turn the first folder into an implicit Paste target.
+  const anchorEntry = visibleSelection.find((v) => v.path === selectedAnchor)
+    ?? (hiddenSelectionCount > 0 && selectionCount === 1 ? visibleSelection[0] : null);
+  const anchor = anchorEntry?.path ?? null;
+  useEffect(() => {
+    onSelectionChangeRef.current?.(visibleSelection);
+  }, [visibleSelection]);
+
   // Pane actions that make sense from anywhere in the pane, a text box included.
   const runGlobalAction = (action: FileBrowserAction, e: KeyboardEvent) => {
     if (!sessionId) return;
@@ -594,8 +618,6 @@ export function FilePane({
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const anchorItem = () =>
-      anchor ? visible.find((v) => v.path === anchor) ?? null : null;
     const handler = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       // An inline rename and an open menu own their keys; something that
@@ -658,10 +680,9 @@ export function FilePane({
             return;
           case "delete":
           case "deletePermanent": {
-            const items = visible.filter((v) => selected.has(v.path));
-            if (items.length > 0) {
+            if (visibleSelection.length > 0) {
               e.preventDefault();
-              requestDelete(items, action === "deletePermanent");
+              requestDelete(visibleSelection, action === "deletePermanent");
             }
             return;
           }
@@ -671,18 +692,16 @@ export function FilePane({
             void runUndoRef.current(action);
             return;
           case "rename": {
-            const item = anchorItem();
-            if (item) {
+            if (anchorEntry) {
               e.preventDefault();
-              setRenaming(item.path);
+              setRenaming(anchorEntry.path);
             }
             return;
           }
           case "quickInfo": {
-            const item = anchorItem();
-            if (item) {
+            if (anchorEntry) {
               e.preventDefault();
-              setModal({ type: "props", entry: item });
+              setModal({ type: "props", entry: anchorEntry });
             }
             return;
           }
@@ -690,10 +709,9 @@ export function FilePane({
             if (sessionId && caps?.hasDirectories !== false) {
               e.preventDefault();
               // A focused folder row is where the new folder goes.
-              const item = anchorItem();
               setModal({
                 type: "mkdir",
-                parent: item && opensAsFolder(item) && selected.has(item.path) ? item.path : undefined,
+                parent: anchorEntry && opensAsFolder(anchorEntry) ? anchorEntry.path : undefined,
               });
             }
             return;
@@ -704,10 +722,9 @@ export function FilePane({
             }
             return;
           case "open": {
-            const item = anchorItem();
-            if (item) {
+            if (anchorEntry) {
               e.preventDefault();
-              onRowActivate(item);
+              onRowActivate(anchorEntry);
             }
             return;
           }
@@ -717,17 +734,16 @@ export function FilePane({
             return;
           case "copy":
           case "cut": {
-            const items = visible.filter((v) => selected.has(v.path));
-            if (items.length > 0) {
+            if (visibleSelection.length > 0) {
               e.preventDefault();
-              clipSelection(action, items);
+              clipSelection(action, visibleSelection);
             }
             return;
           }
           case "paste":
             if (getFileClipboard()) {
               e.preventDefault();
-              void doPaste(pasteTargetFor(anchorItem()));
+              void doPaste(pasteTargetFor(anchorEntry));
             }
             return;
         }
@@ -794,11 +810,10 @@ export function FilePane({
       el.removeEventListener("focusin", onFocusIn);
       window.removeEventListener("keydown", onWindowKey);
     };
-  }, [visible, selected, filter, anchor, comboToAction, caps, path, sessionId]);
+  }, [visible, visibleSelection, selected, filter, anchor, anchorEntry, comboToAction, caps, path, sessionId]);
 
   // Tell the app which row has keyboard focus here, so commands such as
   // "Open terminal here" can act on it.
-  const anchorEntry = anchor ? visible.find((v) => v.path === anchor) ?? null : null;
   useEffect(() => {
     const detail: FocusedFileItem | null =
       sessionId && anchorEntry
@@ -898,17 +913,13 @@ export function FilePane({
   };
 
   const transferSelection = () => {
-    const items = visible.filter((e) => selected.has(e.path));
-    if (items.length === 0) return;
-    onTransfer?.(items);
+    if (visibleSelection.length > 0) onTransfer?.(visibleSelection);
   };
 
   // --- Drag & drop ---
 
   const onRowDragStart = (e: React.DragEvent, entry: DirEntry) => {
-    const dragSet = selected.has(entry.path)
-      ? visible.filter((x) => selected.has(x.path))
-      : [entry];
+    const dragSet = selected.has(entry.path) ? visibleSelection : [entry];
     if (!selected.has(entry.path)) {
       setSelected(new Set([entry.path]));
       setAnchor(entry.path);
@@ -1033,8 +1044,10 @@ export function FilePane({
   };
   /** Record a finished operation and confirm it with an Undo button. */
   const sayDone = (text: string, op: Parameters<typeof recordOp>[1]) => {
+    const recovery = op.kind === "trash" ? trashRecovery(op.items, trashName) : null;
     const id = sessionId ? recordOp(sessionId, op) : 0;
-    say(text, "success", id ? { label: "Undo", undoId: id } : undefined);
+    say(recovery?.instructions ? text + "\n" + recovery.instructions : text, "success",
+      id ? { label: recovery?.undoLabel ?? "Undo", undoId: id } : undefined);
   };
 
   const clipSelection = (mode: "copy" | "cut", items: DirEntry[]) => {
@@ -1190,9 +1203,7 @@ export function FilePane({
       setSelected(new Set([entry.path]));
       setAnchor(entry.path);
     }
-    const selectedItems = selected.has(entry.path)
-      ? visible.filter((v) => selected.has(v.path))
-      : [entry];
+    const selectedItems = selected.has(entry.path) ? visibleSelection : [entry];
     const single = selectedItems.length === 1 ? selectedItems[0] : null;
 
     // A remote (non-local) session that exposes a shell, used to gate
@@ -1621,9 +1632,8 @@ export function FilePane({
       if (done.length) {
         const movedItems = items.filter((i) => done.some((d) => d.path === i.path));
         const text = `Moved ${describeItems(movedItems)} to ${trashName}`;
-        const items2 = done.map((d) => ({ path: d.path, restore: d.restore ?? null }));
-        if (items2.some((i) => i.restore)) sayDone(text, { kind: "trash", items: items2 });
-        else say(text);
+        const trashed = done.map(d => ({ path: d.path, restore: fs.restoreTrashed ? d.restore ?? null : null }));
+        sayDone(text, { kind: "trash", items: trashed });
       }
       if (other.length) say(other[0].error?.message ?? "Couldn't delete an item", "error");
       if (noTrash.length) {
@@ -1723,7 +1733,6 @@ export function FilePane({
     }
   };
 
-  const selectionCount = selected.size;
   const activeIdx = anchor ? visible.findIndex((v) => v.path === anchor) : -1;
   const activeDescId = activeIdx >= 0 ? `${paneId}-row-${activeIdx}` : undefined;
   const segments = parseSegments(path);
@@ -1788,9 +1797,6 @@ export function FilePane({
     document.addEventListener("pointerup", end);
     document.addEventListener("pointercancel", end);
   };
-  const selectedBytes = visible
-    .filter((e) => selected.has(e.path))
-    .reduce((a, e) => a + (e.kind === "file" ? e.size : 0), 0);
 
   const onSort = (f: SortField) => {
     if (sortField === f) {
@@ -2210,6 +2216,32 @@ export function FilePane({
               dismiss
             </button>
           </div>
+        ) : listingError ? (
+          <div className="flex items-start gap-2.5 px-3 py-3 text-xs">
+            <AlertTriangle size={15} aria-hidden="true" className="mt-0.5 shrink-0 text-danger" />
+            <div className="min-w-0">
+              <div role="alert">
+                <p className="font-medium text-text">Couldn't read this folder</p>
+                <p className="mt-1 whitespace-pre-wrap text-text-muted [overflow-wrap:anywhere]">{listingError}</p>
+              </div>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <button
+                  disabled={loading}
+                  onClick={() => void load(path)}
+                  className="rounded-md border border-border bg-bg-subtle px-2.5 py-1 hover:bg-bg-hover disabled:opacity-60"
+                >
+                  {loading ? "Retrying…" : "Retry"}
+                </button>
+                <button
+                  disabled={!history.canBack}
+                  onClick={history.back}
+                  className="rounded-md px-2.5 py-1 text-text-muted hover:bg-bg-hover hover:text-text disabled:opacity-40"
+                >
+                  Back
+                </button>
+              </div>
+            </div>
+          </div>
         ) : loading ? (
           <FileListSkeleton />
         ) : visible.length === 0 ? (
@@ -2284,10 +2316,12 @@ export function FilePane({
       {sessionId && (
         <div className="flex shrink-0 items-center gap-1.5 border-t border-border bg-bg-subtle px-2.5 py-1 text-[10px] text-text-dim">
           <span>
-            {visible.length} item{visible.length === 1 ? "" : "s"}
-            {filter && entries.length !== visible.length
-              ? ` of ${entries.length}`
-              : ""}
+            {listingError ? "Item count unknown" : loading ? "Loading…" : (
+              <>
+                {visible.length} item{visible.length === 1 ? "" : "s"}
+                {filter && entries.length !== visible.length ? ` of ${entries.length}` : ""}
+              </>
+            )}
           </span>
           {selectionCount > 0 && (
             <span className="text-text-muted">
@@ -2298,6 +2332,11 @@ export function FilePane({
                   <span title={exactBytes(selectedBytes)}>{fmtSize(selectedBytes)}</span>
                 </>
               )}
+            </span>
+          )}
+          {!loading && !listingError && hiddenSelectionCount > 0 && (
+            <span title="Actions only apply to visible selections.">
+              · {hiddenSelectionCount} {filter ? "selected outside filter" : "selected but hidden"}
             </span>
           )}
           {notice && (
@@ -2404,7 +2443,7 @@ export function FilePane({
                   {modal.entries.length > 5 ? `\n…and ${modal.entries.length - 5} more` : ""}
                 </span>
               )}
-              <span className="mt-1 block text-xs text-text-dim">You can undo this, or restore it from {trashName}.</span>
+              <span className="mt-1 block text-xs text-text-dim">You can restore items from {trashName}. Faro offers Undo when available.</span>
             </span>
           }
           confirmLabel="Move to trash"

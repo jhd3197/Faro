@@ -31,8 +31,23 @@ function launch(storage) {
   const trash = load("../src/lib/localTrash.ts", storage, {
     "@faro/file-ui": { ...ui, LOCAL_SESSION: "local" }, "./ipc": { ipc }, "@/stores/toastStore": notifications,
   });
-  return { ...ui, ...notifications, ...trash };
+  return { ...ui, ...notifications, ...trash, ipc };
 }
+
+test("trash alerts distinguish manual recovery from partial Undo", async () => {
+  const app = launch({ getItem() {}, setItem() {} });
+  const paths = ["/a/report.txt", "/b/photo.png"];
+  for (const available of [0, 1, 2]) {
+    app.ipc.trashPaths = async () => paths.map((path, i) => ({
+      path, ok: true, restore: i < available ? "token" + i : null,
+    }));
+    await app.trashLocal(paths, "2 files");
+    const card = app.useToasts.getState().toasts.at(-1);
+    assert.equal(card.action?.label, [undefined, "Undo (1 of 2)", "Undo"][available]);
+    assert.equal(!!card.message, available < 2);
+    for (const [i, path] of paths.entries()) assert.equal(!!card.message?.includes(path), i >= available);
+  }
+});
 
 test("a trash notification keeps its message but never undoes a new launch's operation", async () => {
   const data = new Map();

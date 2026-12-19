@@ -277,6 +277,70 @@ test("trash without restore tokens is not recorded", () => {
   assert.equal(U.peekUndo(), null);
 });
 
+for (const available of [0, 1, 2]) {
+  test(`trash restores only the ${available} of 2 items with a token`, async () => {
+    const fs = fakeFs({ trash: true });
+    const paths = ["/a/one.txt", "/b/two.txt"];
+    paths.forEach(p => fs.add(p));
+    const items = (await fs.trash(SID, paths)).map(({ path, restore }, i) =>
+      ({ path, restore: i < available ? restore : null }));
+    const bin = "the Recycle Bin";
+    const recovery = U.trashRecovery(items, bin);
+    const id = U.recordOp(SID, { kind: "trash", items });
+    assert.equal(!!id, available > 0);
+    for (const [i, path] of paths.entries()) {
+      assert.equal(recovery.instructions.includes(path), i >= available);
+    }
+    if (!available) {
+      assert.match(recovery.instructions, /Open the Recycle Bin/);
+      assert.equal(U.peekUndo(), null);
+      assert.equal(fs.bin.size, 2);
+      return;
+    }
+    const out = await U.undoLast(fs, yes, bin);
+    assert.equal(fs.files.size, available);
+    assert.equal(fs.bin.size, 2 - available);
+    assert.equal(out.ok, available === 2);
+    if (available === 1) {
+      assert.equal(recovery.undoLabel, "Undo (1 of 2)");
+      assert.match(out.message, /Restored 1 of 2 items/);
+      assert.match(out.message, /Open the Recycle Bin.*manually/);
+      assert.ok(out.message.includes(paths[1]) && !out.message.includes(paths[0]));
+      assert.deepEqual(out.touched, ["/a"]);
+    } else {
+      assert.match(out.message, /Restored 2 items/);
+      assert.equal(recovery.instructions, "");
+    }
+    assert.equal(U.peekUndo(), null);
+    assert.deepEqual(U.peekRedo().items.map(i => i.path), paths.slice(0, available));
+    assert.ok((await U.redoLast(fs, yes, bin)).ok);
+    assert.equal(U.peekUndo().items.length, available);
+  });
+}
+
+test("restore counts acknowledgements, retries missing results and never redoes a failed restore", async () => {
+  const items = [{ path: "/a/one", restore: "t1" }, { path: "/b/two", restore: "t2" }];
+  U.recordOp(SID, { kind: "trash", items });
+  const fs = { restoreTrashed: async () => [{ token: "t1", ok: true }, { token: "t1", ok: true }] };
+  const out = await U.undoLast(fs, yes, "the Trash");
+  assert.equal(out.ok, false);
+  assert.match(out.message, /Restored 1 of 2 items/);
+  assert.ok(out.message.includes("/b/two"));
+  assert.deepEqual(U.peekUndo().items, [items[1]]);
+  assert.deepEqual(U.peekRedo().items, [items[0]]);
+  fs.restoreTrashed = async () => [{ token: "t2", ok: false, error: { message: "Filename taken" } }];
+  const failed = await U.undoLast(fs, yes, "the Trash");
+  assert.match(failed.message, /Filename taken/);
+  assert.equal(failed.ok, false);
+  assert.deepEqual(U.peekUndo().items, [items[1]]);
+  fs.restoreTrashed = async () => [{ token: "t2", ok: true }];
+  assert.ok((await U.undoLast(fs, yes)).ok);
+  fs.trash = async () => [{ path: "/b/two", ok: true, restore: null }];
+  const redone = await U.redoLast(fs, yes, "the Trash");
+  assert.match(redone.message, /Open the Trash/);
+  assert.equal(U.peekUndo(), null, "no unusable Undo entry after a tokenless redo");
+});
+
 test("a new operation clears redo; onlyId refuses a stale toast", async () => {
   const fs = fakeFs();
   fs.add("/a/y");

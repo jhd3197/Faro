@@ -112,7 +112,7 @@ test("trash and undo in the app", { timeout: 300_000, skip: !CHROME && "no Chrom
       const buttons = await page.$$("button");
       await buttons[undoBtn[1]].click();
       await page.waitForSelector(notes);
-      await toast(`Undid move notes.txt to ${bin}`);
+      await toast(`Restored notes.txt from ${bin}`);
     });
 
     await t.test("Ctrl+Z restores, Ctrl+Shift+Z and Ctrl+Y trash again", async () => {
@@ -179,6 +179,34 @@ test("trash and undo in the app", { timeout: 300_000, skip: !CHROME && "no Chrom
       assert.ok(await page.$(budget), "nothing deleted before the answer");
       await page.keyboard.press("Escape");
       await demo(() => (window.__trashUnavailable = undefined));
+    });
+
+    await t.test("partial Undo names the file that needs manual recovery", async () => {
+      await clearToasts();
+      await demo(async () => {
+        const { ipc } = await import("/src/lib/ipc.ts");
+        const trash = ipc.trashPaths;
+        ipc.trashPaths = async (...args) => {
+          ipc.trashPaths = trash;
+          const rows = await trash(...args);
+          return rows.map(r => r.path.endsWith("budget.xlsx") ? { ...r, restore: null } : r);
+        };
+      });
+      await page.click(notes);
+      await page.keyboard.down("Control");
+      await page.click(budget);
+      await page.keyboard.up("Control");
+      await page.keyboard.press("Delete");
+      await toast("Undo (1 of 2)");
+      await page.evaluate(() => [...document.querySelectorAll("button")]
+        .find(b => b.textContent.trim() === "Undo (1 of 2)").click());
+      await page.waitForSelector(notes);
+      assert.equal(await page.$(budget), null);
+      await toast("Restored 1 of 2 items");
+      const result = await demo(() => window.__demo.useToasts.getState().toasts.at(-1));
+      assert.ok(result.message.includes(bin));
+      assert.match(result.message, /budget\.xlsx/);
+      assert.doesNotMatch(result.message, /notes\.txt/);
     });
 
     // ---- remote pane: undo for rename, move, new folder ---------------------

@@ -136,6 +136,21 @@ export function canUndo(op: UndoOp): boolean {
   return true;
 }
 
+/** OS trash can accept an item without giving Faro a way to put it back. */
+export function trashRecovery(items: TrashedItem[], trashName: string) {
+  const manual = items.filter(i => !i.restore);
+  const available = items.length - manual.length;
+  return {
+    undoLabel: manual.length ? `Undo (${available} of ${items.length})` : "Undo",
+    instructions: manual.length ? manualRestore(manual, trashName) : "",
+  };
+}
+
+function manualRestore(items: TrashedItem[], trashName: string): string {
+  const what = items.length === 1 ? "this item" : "these items";
+  return `Open ${trashName} to restore ${what} manually.\n${items.map(i => i.path).join("\n")}`;
+}
+
 /** A stamp describes only the entry itself. A directory's timestamp cannot
  *  tell us whether files inside it have been edited. */
 export function stampOf(e: DirEntry): Stamp {
@@ -388,12 +403,18 @@ async function invert(r: UndoRunner, e: UndoEntry, ask: Ask, trashName: string):
     case "trash": {
       const withToken = e.items.filter((i) => i.restore);
       if (!r.restoreTrashed || withToken.length === 0) {
-        return { done: null, left: e, problems: ["these items can't be restored from here"], touched: [] };
+        return { done: null, left: null, problems: [], touched: [] };
       }
       const res = await r.restoreTrashed(sid, withToken.map((i) => i.restore!));
-      const okTokens = new Set(res.filter((x) => x.ok).map((x) => x.token));
-      const back = withToken.filter((i) => okTokens.has(i.restore!));
-      const stuck = withToken.filter((i) => !okTokens.has(i.restore!));
+      // Count a positive acknowledgement once, even for an incomplete or
+      // duplicated reply. Only failed requests can be retried through Undo.
+      const okTokens = new Set(res.filter(x => x.ok).map(x => x.token));
+      const back: TrashedItem[] = [];
+      const stuck: TrashedItem[] = [];
+      for (const item of withToken) {
+        if (okTokens.delete(item.restore!)) back.push(item);
+        else stuck.push(item);
+      }
       return {
         done: back.length ? { kind: "trash", items: back } : null,
         left: stuck.length ? { kind: "trash", items: stuck } : null,
@@ -504,7 +525,7 @@ async function step(
     if (dir === "undo") past.push(kept);
     else future.push(kept);
   }
-  if (res.done) {
+  if (res.done && (dir === "undo" || canUndo(res.done))) {
     const moved = { ...res.done, id: nextId++, sessionId: entry.sessionId } as UndoEntry;
     if (dir === "undo") future.push(moved);
     else past.push(moved);
@@ -514,6 +535,28 @@ async function step(
   if (touched.length) for (const l of appliedListeners) l(touched, entry.sessionId);
 
   const verb = dir === "undo" ? "Undid" : "Redid";
+  if (entry.kind === "trash" && dir === "undo") {
+    const restored = res.done?.kind === "trash" ? res.done.items : [];
+    const returned = new Set(restored.map(i => i.path));
+    const remaining = entry.items.filter(i => !returned.has(i.path));
+    if (!remaining.length) {
+      const what = restored.length === 1 ? leafName(restored[0].path) : count(restored.length, "item");
+      return { ok: true, message: `Restored ${what} from ${trashName}`, touched };
+    }
+    const summary = `Restored ${restored.length} of ${entry.items.length} ${entry.items.length === 1 ? "item" : "items"}.`;
+    return {
+      ok: false,
+      message: [summary, firstProblem(res.problems), manualRestore(remaining, trashName)].filter(Boolean).join("\n"),
+      touched,
+    };
+  }
+  if (dir === "redo" && res.done?.kind === "trash") {
+    const { instructions } = trashRecovery(res.done.items, trashName);
+    const summary = res.left
+      ? `Moved ${count(res.done.items.length, "item")} to ${trashName}.`
+      : `${verb} ${label}`;
+    return { ok: !res.left, message: [summary, firstProblem(res.problems), instructions].filter(Boolean).join("\n"), touched };
+  }
   if (res.done && !res.left) return { ok: true, message: `${verb} ${label}`, touched };
   if (res.done && res.left) {
     return { ok: false, message: `${verb} part of ${label}. ${firstProblem(res.problems)}`, touched };
