@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useConnections } from "@/stores/connectionsStore";
 import { useSettings } from "@/stores/settingsStore";
 import { useLayout } from "@/stores/layoutStore";
@@ -70,6 +70,7 @@ import { ipc, type DiagnosticCredential, type OAuthApp } from "@/lib/ipc";
 import { messageOf } from "@/lib/errors";
 import { ConnectionHelp } from "@/components/ui/ConnectionHelp";
 import { CopyTextButton } from "@/components/ui/CopyText";
+import { ConnectionNotices } from "@/components/ui/Toaster";
 import { ShowMore } from "@/components/ui/ShowMore";
 import { toast } from "@/stores/toastStore";
 import { isComposing } from "@faro/file-ui";
@@ -192,7 +193,8 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
   const saveProfile = useConnections((s) => s.saveProfile);
   const connectProfile = useConnections((s) => s.connect);
   const profiles = useConnections((s) => s.profiles);
-  const defaultPort = useSettings((s) => s.defaultPort);
+  const defaultSftpPort = useSettings((s) => s.defaultPort);
+  const defaultPortFor = (p: Protocol) => p === "sftp" ? defaultSftpPort : PROTOCOL_DEFAULT_PORT[p];
 
   // Existing rail groups, offered as datalist suggestions for the Group field.
   const knownGroups = Array.from(
@@ -233,8 +235,10 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
   const [notes, setNotes] = useState(seed?.notes ?? "");
   const [agentKey, setAgentKey] = useState<string | undefined>(seed?.agentKey);
   const [host, setHost] = useState(seed?.host ?? "");
-  const [port, setPort] = useState(seed?.port ?? defaultPort);
-  const [portTouched, setPortTouched] = useState<boolean>(!!seed?.port);
+  // Welcome can choose a protocol before the editor opens. Use the same
+  // defaults as the protocol picker, unless the profile supplies its own port.
+  const [port, setPort] = useState(seed?.port ?? defaultPortFor(protocol));
+  const [portTouched, setPortTouched] = useState(seed?.port != null);
   const [username, setUsername] = useState(seed?.username ?? "");
   // A duplicate's prefill carries the source's auth so only what differs needs
   // retyping. A keychain-held key (keyref) is tied to the source's id and can't
@@ -336,7 +340,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
   const onProtocolChange = (p: Protocol) => {
     setProtocol(p);
     if (!portTouched) {
-      setPort(PROTOCOL_DEFAULT_PORT[p]);
+      setPort(defaultPortFor(p));
     }
     if (isObjectProtocol(p)) {
       // Object stores authenticate by key material, not interactive login. S3 /
@@ -733,6 +737,8 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
     credential: draftCredential(),
     shopifyMode,
     dynamicsAuthed,
+    cloudAuthed,
+    reach,
   });
   const checkedDraft = useRef<ReturnType<typeof testDraft> | null>(null);
   const [testing, setTesting] = useState(false);
@@ -740,7 +746,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
   const [testResult, setTestResult] = useState<
     { ok: true } | { ok: false; title: string; message: string } | null
   >(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!checkedDraft.current || JSON.stringify(checkedDraft.current) === JSON.stringify(testDraft())) return;
     checkedDraft.current = null;
     setTesting(false);
@@ -1338,7 +1344,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
                   value={port}
                   onChange={(e) => {
                     setPort(
-                      parseInt(e.target.value) || PROTOCOL_DEFAULT_PORT[protocol]
+                      parseInt(e.target.value) || defaultPortFor(protocol)
                     );
                     setPortTouched(true);
                   }}
@@ -1497,7 +1503,10 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
               if (fromUrl && ["sftp", "ftp", "ftps"].includes(protocol)) {
                 if (!host.trim()) {
                   setHost(fromUrl.host);
-                  if (fromUrl.port && !portTouched) setPort(fromUrl.port);
+                  if (fromUrl.port && !portTouched) {
+                    setPort(fromUrl.port);
+                    setPortTouched(true);
+                  }
                 }
               } else if (fromUrl && (isWebdav || isHttp) && !endpoint.trim()) {
                 setEndpoint(item.url!);
@@ -1639,7 +1648,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
             <div
               role={testResult.ok ? "status" : "alert"}
               className={cn(
-                "mx-5 mb-0 mt-2 flex items-start gap-2 rounded-md border px-2.5 py-2 text-xs",
+                "mx-5 mb-0 mt-2 flex max-h-[18vh] shrink-0 items-start gap-2 overflow-y-auto rounded-md border px-2.5 py-2 text-xs",
                 testResult.ok
                   ? "border-success/30 bg-success/10"
                   : "border-danger/30 bg-danger/10"
@@ -1670,7 +1679,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
             </div>
           )}
 
-          {diagnostic && <details className="mx-5 my-2 max-h-40 shrink-0 overflow-auto text-[11px]">
+          {diagnostic && <details className="mx-5 my-2 max-h-[16vh] shrink-0 overflow-auto text-[11px]">
             <summary className="cursor-pointer text-text-muted">Connection diagnostics</summary>
             <div className="mb-2 flex items-center justify-between">
               <span className="font-semibold">Connection diagnostics</span>
@@ -1684,7 +1693,9 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
             <p className="mt-2 text-text-dim">The copied report excludes addresses, usernames, paths, and credentials.</p>
           </details>}
 
-          <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3">
+          <ConnectionNotices />
+
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border px-5 py-3">
             {!canSave ? (
               <span className="mr-auto text-[11px] text-text-dim">
                 Needs {missing.join(", ")}

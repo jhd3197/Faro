@@ -1,5 +1,6 @@
 import { CheckCircle2, AlertCircle, Info, AlertTriangle, X, ExternalLink } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
+import { create } from "zustand";
 import {
   followToastAction,
   toastDetails,
@@ -29,10 +30,47 @@ const ACCENT: Record<ToastVariant, string> = {
 // burst (a big drag-and-drop upload) can't grow the stack over the title bar.
 const MAX_VISIBLE = 5;
 
+// The rail's edit dialog is a portal and doesn't set the new-connection
+// layout flag. Register from the shared editor before the browser paints.
+const useOpenEditors = create(() => 0);
+
+export function ConnectionNotices() {
+  useLayoutEffect(() => {
+    useOpenEditors.setState((count) => count + 1);
+    return () => useOpenEditors.setState((count) => count - 1);
+  }, []);
+
+  const toasts = useToasts((s) => s.toasts);
+  const dismiss = useToasts((s) => s.dismiss);
+  const notices = toasts.filter((t) => t.variant === "error" || t.variant === "warning" || t.action);
+  const region = useRef<HTMLDivElement>(null);
+  const newest = notices[notices.length - 1];
+  useLayoutEffect(() => {
+    const el = region.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [newest]);
+
+  return (
+    <div
+      ref={region}
+      role="region"
+      aria-label="Notifications"
+      aria-live="polite"
+      className="mx-5 flex max-h-[20vh] shrink-0 flex-col gap-1 overflow-y-auto overscroll-contain"
+    >
+      {notices.map((t) => (
+        <ToastCard key={t.id} toast={t} onDismiss={() => dismiss(t.id)} inline />
+      ))}
+    </div>
+  );
+}
+
 // Stacked transient toasts, bottom-right, clear of the 28px status bar and
 // never above the 36px title bar, however many there are.
 export function Toaster() {
-  const toasts = useToasts((s) => s.toasts);
+  const editing = useOpenEditors((count) => count > 0);
+  const active = useToasts((s) => s.toasts);
+  const toasts = editing ? [] : active;
   const dismiss = useToasts((s) => s.dismiss);
   const older = toasts.slice(0, Math.max(0, toasts.length - MAX_VISIBLE));
   const shown = toasts.slice(older.length);
@@ -78,9 +116,11 @@ export function Toaster() {
 function ToastCard({
   toast,
   onDismiss,
+  inline = false,
 }: {
   toast: ToastT;
   onDismiss: () => void;
+  inline?: boolean;
 }) {
   const Icon = ICON[toast.variant];
   const version = useDiscovery((s) => s.version);
@@ -88,7 +128,10 @@ function ToastCard({
   return (
     <div
       role={toast.variant === "error" ? "alert" : "status"}
-      className="anim-slide-up pointer-events-auto flex shrink-0 items-start gap-2.5 rounded-lg border border-border bg-bg-panel px-3 py-2.5 shadow-elev-3"
+      className={cn(
+        "pointer-events-auto flex shrink-0 items-start gap-2.5 border border-border bg-bg-panel",
+        inline ? "rounded-md px-2 py-1.5" : "anim-slide-up rounded-lg px-3 py-2.5 shadow-elev-3"
+      )}
     >
       <Icon size={15} className={cn("mt-0.5 shrink-0", ACCENT[toast.variant])} />
       <div className="min-w-0 flex-1">
@@ -101,7 +144,10 @@ function ToastCard({
           )}
         </div>
         {toast.message && (
-          <div className="mt-0.5 max-h-40 select-text overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[11px] text-text-muted">
+          <div className={cn(
+            "mt-0.5 select-text overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[11px] text-text-muted",
+            inline ? "max-h-[6vh]" : "max-h-40"
+          )}>
             {toast.message}
           </div>
         )}
