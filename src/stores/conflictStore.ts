@@ -16,6 +16,9 @@ export interface ConflictInfo {
   /** Which side already has the file (download → local, upload → remote). */
   side: "local" | "remote";
   kind: "file" | "directory";
+  /** A failed listing leaves existence unknown. Only an explicit overwrite
+   *  can authorize a write when a free name cannot be established. */
+  unchecked?: boolean;
   /** How many items still follow in this batch (drives the "apply to all" hint). */
   remaining: number;
   // Optional metadata for a source-vs-existing comparison in the dialog.

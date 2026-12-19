@@ -23,11 +23,15 @@ async function harness(options = {}) {
     return kind === 'directory' ? ids : ids[0];
   };
   const ipc = {
+    startDownload: async (...args) => start('download', args),
     startDirectoryUpload: async (...args) => start('directory', args),
     startUpload: async (...args) => start('file', args),
     capabilities: async () => ({ hasDirectories: true, canRename: true }),
     createDirectory: async (...args) => calls.push(['mkdir', ...args]),
-    listDirectory: async () => [],
+    listDirectory: async () => {
+      if (options.listError) throw new Error('Cannot read destination');
+      return options.existing ?? [];
+    },
     renamePath: async (...args) => calls.push(['publish', ...args]),
   };
   const dependencies = {
@@ -46,10 +50,16 @@ async function harness(options = {}) {
       onTransferProgressBatch: async () => () => {},
       onTransferQueue: async () => () => {},
     },
-    './settingsStore': { useSettings: { getState: () => ({ overwritePolicy: 'overwrite', promptOnOverwrite: false }) } },
+    './settingsStore': { useSettings: { getState: () => ({ overwritePolicy: 'overwrite', promptOnOverwrite: !!options.prompt }) } },
     './toastStore': { toast: { error() {}, info() {}, success() {} } },
     './tipsStore': { useTips: { getState: () => ({ trigger() {} }) } },
-    './conflictStore': { useConflicts: { getState: () => { throw new Error('unexpected conflict prompt'); } } },
+    './conflictStore': { useConflicts: { getState: () => ({
+      ask: async info => {
+        calls.push(['prompt', info]);
+        if (!options.decision) throw new Error('unexpected conflict prompt');
+        return options.decision;
+      },
+    }) } },
     '@/lib/format': { baseName: path => path.split(/[\\/]/).pop() },
     '@/lib/types': { LOCAL_SESSION: 'local' },
   };
@@ -63,6 +73,41 @@ async function harness(options = {}) {
   const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
   return { store, single, folder, calls, settle };
 }
+
+for (const side of ['local', 'remote']) {
+  for (const action of ['cancel', 'skip', 'overwrite']) {
+    test(`unreadable ${side} destination waits for permission before writing (${action})`, async () => {
+      const { store, single, folder, calls } = await harness({
+        prompt: true, listError: true, decision: { action, applyToAll: true, remember: true },
+      });
+      if (side === 'local') {
+        await store.getState().enqueueDownloads('server', [{ kind: 'file', path: '/index.html' }], 'C:/target');
+      } else {
+        await store.getState().enqueueUploads('server', [single, folder], '/target');
+      }
+      assert.equal(calls[0][0], 'prompt');
+      assert.equal(calls[0][1].unchecked, true);
+      assert.equal(calls[0][1].side, side);
+      assert.equal(calls.filter(([kind]) => kind === 'prompt').length, 1);
+      const writes = calls.filter(([kind]) => ['file', 'directory', 'download'].includes(kind));
+      assert.equal(writes.length, action === 'overwrite' ? (side === 'local' ? 1 : 2) : 0);
+      for (const write of writes) assert.equal(write[4], 'overwrite');
+    });
+  }
+}
+
+test('a listed collision keeps its facts and an empty listing does not prompt', async () => {
+  const { store, single, calls } = await harness({
+    prompt: true, existing: [{ name: 'index.html', size: 34 }], decision: { action: 'rename' },
+  });
+  await store.getState().enqueueUploads('server', [single], '/target');
+  assert.equal(calls[0][1].existingSize, 34);
+  assert.equal(calls[0][1].unchecked, false);
+  assert.equal(calls[1][4], 'rename');
+  const empty = await harness({ prompt: true });
+  await empty.store.getState().enqueueUploads('server', [single], '/empty');
+  assert.equal(empty.calls[0][0], 'file');
+});
 
 test('mixed upload queues every file and folder with the inventoried fingerprint', async () => {
   const { store, single, folder, calls, settle } = await harness();

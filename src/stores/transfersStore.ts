@@ -175,16 +175,17 @@ async function runBatch(
     return outcome;
   }
 
-  // Snapshot the destination's names so we can spot collisions. If it can't be
-  // listed (e.g. doesn't exist yet), assume no conflicts.
+  // listDirectory also rejects missing or incomplete directories. None of
+  // those failures proves that a write to the target name is safe.
   const existing = new Map<string, { size: number; modified?: number }>();
+  let unchecked = false;
   try {
     const list = await ipc.listDirectory(destSessionId, destDir);
     for (const e of list) {
       existing.set(e.name, { size: e.size, modified: e.modified ?? undefined });
     }
   } catch {
-    // destination unreadable / missing → treat as no conflicts
+    unchecked = true;
   }
 
   let remembered: ConflictDecision | null = null;
@@ -195,7 +196,7 @@ async function runBatch(
     const hit = existing.get(name);
     let policy = defaultPolicy;
 
-    if (hit) {
+    if (hit || unchecked) {
       const decision: ConflictDecision =
         remembered ??
         (await useConflicts.getState().ask({
@@ -203,22 +204,26 @@ async function runBatch(
           destDir,
           side,
           kind: item.kind,
+          unchecked,
           remaining: items.length - i - 1,
-          existingSize: item.kind === "file" ? hit.size : undefined,
-          existingModified: hit.modified ?? undefined,
+          existingSize: item.kind === "file" ? hit?.size : undefined,
+          existingModified: hit?.modified ?? undefined,
           sourceSize: item.kind === "file" ? item.size : undefined,
           sourceModified: item.modified,
         }));
 
       if (decision.applyToAll) remembered = decision;
-      if (decision.remember && decision.action !== "cancel") {
+      if (!unchecked && decision.remember && decision.action !== "cancel") {
         // Persist as the default AND stop asking from now on.
         settings.setOverwritePolicy(
           decision.action === "skip" ? "skip" : actionToPolicy(decision.action)
         );
         settings.setPromptOnOverwrite(false);
       }
-      if (decision.action === "cancel") { outcome.canceled = true; break; }
+      if (decision.action === "cancel" || (unchecked && decision.action === "rename")) {
+        outcome.canceled = true;
+        break;
+      }
       if (decision.action === "skip") { outcome.skipped++; continue; }
       policy = actionToPolicy(decision.action);
     }

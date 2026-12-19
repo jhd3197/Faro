@@ -12,11 +12,9 @@ export function OverwriteDialogHost() {
   const pending = useConflicts((s) => s.queue[0]);
   const respond = useConflicts((s) => s.respond);
   if (!pending) return null;
-  // Key on the resolver so each queued conflict gets a fresh dialog (resetting
-  // the checkboxes) instead of reusing the previous one's component state.
   return (
     <OverwriteModal
-      key={pending.remaining + pending.name + pending.destDir}
+      key={JSON.stringify([pending.unchecked, pending.remaining, pending.name, pending.destDir])}
       info={pending}
       onResolve={respond}
     />
@@ -37,10 +35,11 @@ function OverwriteModal({
   const [applyToAll, setApplyToAll] = useState(false);
   const [remember, setRemember] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   // Escape = Cancel (stops the transfer) — the non-destructive default.
   const cancel = () => onResolve({ action: "cancel", applyToAll: false, remember: false });
-  useDialog(panelRef, { onClose: cancel });
+  useDialog(panelRef, { onClose: cancel, initialFocus: cancelRef });
 
   const pick = (action: "overwrite" | "rename" | "skip") =>
     onResolve({ action, applyToAll, remember });
@@ -68,16 +67,22 @@ function OverwriteModal({
         <div className="flex items-center gap-2 border-b border-border px-5 py-3.5">
           <FileWarning size={15} className="text-warning" />
           <span id={titleId} className="text-[15px] font-semibold tracking-tight">
-            {info.kind === "directory" ? "Folder already exists" : "File already exists"}
+            {info.unchecked ? "Couldn't check the destination" : info.kind === "directory" ? "Folder already exists" : "File already exists"}
           </span>
         </div>
 
         <div className="px-5 py-4">
-          <div className="text-sm text-text-muted">
+          {info.unchecked ? (
+            <div className="break-words text-sm text-text-muted">
+              Faro couldn't list the folder {where}. Transferring{" "}
+              <strong className="text-text">{info.name}</strong> could overwrite existing files in this folder.
+              Cancel to check the destination first.
+            </div>
+          ) : <div className="text-sm text-text-muted">
             A {info.kind === "directory" ? "folder" : "file"} named{" "}
             <span className="font-medium text-text">{info.name}</span> already
             exists {where} in:
-          </div>
+          </div>}
           <div
             className="mt-1 truncate font-mono text-xs text-text-dim"
             title={info.destDir}
@@ -85,7 +90,7 @@ function OverwriteModal({
             {info.destDir}
           </div>
 
-          {hasMeta && (
+          {hasMeta && !info.unchecked && (
             <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
               <FileFacts
                 label="Existing"
@@ -106,14 +111,15 @@ function OverwriteModal({
               Apply to the rest of this transfer
               {info.remaining > 0 ? ` (${info.remaining} more)` : ""}
             </Check>
-            <Check checked={remember} onChange={setRemember}>
+            {!info.unchecked && <Check checked={remember} onChange={setRemember}>
               Remember my choice as the default
-            </Check>
+            </Check>}
           </div>
         </div>
 
         <div className="flex items-center justify-between gap-2 border-t border-border px-5 py-3">
           <button
+            ref={cancelRef}
             onClick={cancel}
             className="rounded-md px-3 py-1.5 text-sm text-text-muted hover:bg-bg-hover hover:text-text"
           >
@@ -126,17 +132,17 @@ function OverwriteModal({
             >
               <SkipForward size={13} /> Skip
             </button>
-            <button
+            {!info.unchecked && <button
               onClick={() => pick("rename")}
               className="flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-sm text-text-muted hover:bg-bg-hover hover:text-text"
             >
               <Copy size={13} /> Keep both
-            </button>
+            </button>}
             <button
               onClick={() => pick("overwrite")}
-              className="btn-accent flex items-center gap-1 rounded-md px-3.5 py-1.5 text-sm font-medium text-white"
+              className={cn("flex items-center gap-1 rounded-md px-3.5 py-1.5 text-sm font-medium text-white", info.unchecked ? "bg-danger" : "btn-accent")}
             >
-              <FolderSync size={14} /> Overwrite
+              <FolderSync size={14} /> {info.unchecked ? "Allow overwrite" : "Overwrite"}
             </button>
           </div>
         </div>
