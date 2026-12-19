@@ -875,6 +875,7 @@ export interface PairView extends SyncPair {
   inFlight: number;
   lastSynced: number | null; // ms epoch
   lastError: string | null;
+  unfinishedPaths?: string[];
 }
 
 // ---- On-demand virtual folders (Plan 9; mirrors src-tauri/src/virtualfs) ----

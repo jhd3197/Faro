@@ -16,6 +16,9 @@ import {
 import { ipc } from "@/lib/ipc";
 import { useConnections } from "@/stores/connectionsStore";
 import { useTransfers } from "@/stores/transfersStore";
+import { useSync } from "@/stores/syncStore";
+import { toast } from "@/stores/toastStore";
+import { messageOf } from "@/lib/errors";
 import { useDialog } from "@/hooks/useDialog";
 import type {
   SyncDirection,
@@ -42,13 +45,14 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
   const activeProfile = useConnections((s) =>
     s.profiles.find((p) => p.id === s.activeProfileId)
   );
-  const togglePanel = useTransfers((s) => s.togglePanel);
+  const setPanelOpen = useTransfers((s) => s.setPanelOpen);
+  const running = useSync((s) => sessionId ? s.runningPlans[sessionId] : undefined);
+  const executing = !!running;
 
   const [direction, setDirection] = useState<SyncDirection>("localToRemote");
   const [strategy, setStrategy] = useState<SyncStrategy>("additive");
   const [plan, setPlan] = useState<SyncPlan | null>(null);
   const [planning, setPlanning] = useState(false);
-  const [executing, setExecuting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showRecovery, setShowRecovery] = useState(false);
   const [skipped, setSkipped] = useState<Set<string>>(new Set());
@@ -62,7 +66,11 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
   }, [direction, strategy, sessionId, localPath, remotePath]);
   const panelRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
-  useDialog(panelRef, { onClose });
+  const close = () => {
+    if (executing) setPanelOpen(true);
+    onClose();
+  };
+  useDialog(panelRef, { onClose: close });
 
   // The remote pane can be browsing into a path that doesn't make sense as
   // a sync root (e.g. an object-store flat prefix). We don't gate on that
@@ -92,17 +100,28 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
   };
 
   const execute = async () => {
-    if (!sessionId || !plan) return;
-    setExecuting(true);
+    if (!sessionId || !plan || executing) return;
+    const request = ++generation.current;
+    const label = `${activeProfile?.name ?? "Server"} · ${localPath} ${direction === "localToRemote" ? "→" : "←"} ${remotePath}`;
+    const stillOpen = () => !!panelRef.current && generation.current === request;
     setError(null);
+    setPanelOpen(true);
     try {
       const copies = plan.copies.filter(c => !skipped.has(c.relative));
-      await ipc.syncExecute(sessionId, { ...plan, copies, totalBytes: copies.reduce((sum, c) => sum + c.size, 0) });
-      togglePanel(); // open the transfer queue so progress is visible
-      onClose();
+      await useSync.getState().executePlan(sessionId, label, {
+        ...plan, copies, totalBytes: copies.reduce((sum, c) => sum + c.size, 0),
+      });
+      // An additive plan returns as soon as its copies are queued. Only a
+      // plan with recovery moves waits for the copies to finish.
+      if (plan.deletes.length) toast.success("Sync recovery moves finished", activeProfile?.name);
+      if (stillOpen()) onClose();
     } catch (e) {
-      setError(String(e));
-      setExecuting(false);
+      if (stillOpen()) {
+        setPlan(null);
+        setError(messageOf(e));
+      } else {
+        toast.error("Directory sync failed", messageOf(e));
+      }
     }
   };
 
@@ -127,94 +146,100 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
             </span>
           )}
           <div className="flex-1" />
-          <button
-            onClick={onClose}
+          {!executing && <button
+            onClick={close}
             className="rounded-md px-2 py-0.5 text-[11px] text-text-muted hover:bg-bg-hover hover:text-text"
           >
             Close
-          </button>
+          </button>}
         </div>
 
-        <div className="space-y-3 px-4 py-3">
-          <PathBar localPath={localPath} remotePath={remotePath} direction={direction} />
+        {running ? (
+          <div role="status" className="space-y-2 px-4 py-3 text-xs">
+            <p className="break-all font-medium">{running}</p>
+            <p className="text-text-muted">
+              Sync is running. If you close this dialog, copies and any moves to recovery
+              will continue. Follow the sync in Transfers.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-3 px-4 py-3">
+            <PathBar localPath={localPath} remotePath={remotePath} direction={direction} />
 
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <div className="mb-1 text-[10px] uppercase tracking-wider text-text-muted">
-                Direction
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <div className="mb-1 text-[10px] uppercase tracking-wider text-text-muted">
+                  Direction
+                </div>
+                <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-bg-subtle p-1">
+                  <DirectionButton
+                    active={direction === "localToRemote"}
+                    onClick={() => setDirection("localToRemote")}
+                    icon={<ArrowRight size={12} />}
+                    label="Local → Remote"
+                  />
+                  <DirectionButton
+                    active={direction === "remoteToLocal"}
+                    onClick={() => setDirection("remoteToLocal")}
+                    icon={<ArrowLeft size={12} />}
+                    label="Remote → Local"
+                  />
+                </div>
               </div>
-              <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-bg-subtle p-1">
-                <DirectionButton
-                  active={direction === "localToRemote"}
-                  disabled={executing}
-                  onClick={() => setDirection("localToRemote")}
-                  icon={<ArrowRight size={12} />}
-                  label="Local → Remote"
-                />
-                <DirectionButton
-                  active={direction === "remoteToLocal"}
-                  disabled={executing}
-                  onClick={() => setDirection("remoteToLocal")}
-                  icon={<ArrowLeft size={12} />}
-                  label="Remote → Local"
-                />
+              <div>
+                <div className="mb-1 text-[10px] uppercase tracking-wider text-text-muted">
+                  Strategy
+                </div>
+                <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-bg-subtle p-1">
+                  <DirectionButton
+                    active={strategy === "additive"}
+                    onClick={() => setStrategy("additive")}
+                    icon={<Plus size={12} />}
+                    label="Additive"
+                    hint="copy only"
+                  />
+                  <DirectionButton
+                    active={strategy === "mirror"}
+                    onClick={() => setStrategy("mirror")}
+                    icon={<Trash2 size={12} />}
+                    label="Mirror"
+                    hint="moves to recovery"
+                    danger
+                  />
+                </div>
               </div>
             </div>
-            <div>
-              <div className="mb-1 text-[10px] uppercase tracking-wider text-text-muted">
-                Strategy
+
+            {strategy === "mirror" && (
+              <div className="flex items-start gap-2 rounded-md border border-danger/30 bg-danger-soft/60 px-2.5 py-2 text-[11.5px] text-text-muted">
+                <AlertTriangle size={12} className="mt-0.5 shrink-0 text-danger" />
+                Mirror moves destination-only files into .faro-sync-recovery.
+                Replaced files are kept there too, until you remove them yourself.
               </div>
-              <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-bg-subtle p-1">
-                <DirectionButton
-                  active={strategy === "additive"}
-                  disabled={executing}
-                  onClick={() => setStrategy("additive")}
-                  icon={<Plus size={12} />}
-                  label="Additive"
-                  hint="copy only"
-                />
-                <DirectionButton
-                  active={strategy === "mirror"}
-                  disabled={executing}
-                  onClick={() => setStrategy("mirror")}
-                  icon={<Trash2 size={12} />}
-                  label="Mirror"
-                  hint="includes deletes"
-                  danger
-                />
-              </div>
+            )}
+
+            <p className="text-[11px] text-text-muted">
+              Existing versions are saved before replacement. Skip a copy to keep the destination version.
+            </p>
+            <div className="flex justify-between">
+              <button onClick={() => setShowRecovery(!showRecovery)} className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-[12px] hover:bg-bg-hover">
+                <History size={12} /> {showRecovery ? "Back to preview" : "Recover files"}
+              </button>
+              <button
+                onClick={computePlan}
+                disabled={!sessionId || planning || showRecovery}
+                className="flex items-center gap-1.5 rounded-md border border-border bg-bg-subtle px-2.5 py-1.5 text-[12px] hover:bg-bg-hover disabled:opacity-40"
+              >
+                {planning ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <RefreshCw size={12} />
+                )}
+                {plan ? "Re-plan" : "Plan"}
+              </button>
             </div>
           </div>
-
-          {strategy === "mirror" && (
-            <div className="flex items-start gap-2 rounded-md border border-danger/30 bg-danger-soft/60 px-2.5 py-2 text-[11.5px] text-text-muted">
-              <AlertTriangle size={12} className="mt-0.5 shrink-0 text-danger" />
-              Mirror moves destination-only files into .faro-sync-recovery.
-              Replaced files are kept there too, until you remove them yourself.
-            </div>
-          )}
-
-          <p className="text-[11px] text-text-muted">
-            Existing versions are saved before replacement. Skip a copy to keep the destination version.
-          </p>
-          <div className="flex justify-between">
-            <button disabled={executing} onClick={() => setShowRecovery(!showRecovery)} className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-[12px] hover:bg-bg-hover disabled:opacity-40">
-              <History size={12} /> {showRecovery ? "Back to preview" : "Recover files"}
-            </button>
-            <button
-              onClick={computePlan}
-              disabled={!sessionId || planning || executing || showRecovery}
-              className="flex items-center gap-1.5 rounded-md border border-border bg-bg-subtle px-2.5 py-1.5 text-[12px] hover:bg-bg-hover disabled:opacity-40"
-            >
-              {planning ? (
-                <Loader2 size={12} className="animate-spin" />
-              ) : (
-                <RefreshCw size={12} />
-              )}
-              {plan ? "Re-plan" : "Plan"}
-            </button>
-          </div>
-        </div>
+        )}
 
         {error && (
           <div className="mx-4 mb-3 flex items-start gap-2 rounded-md border border-danger/30 bg-danger-soft px-2.5 py-2 text-[11.5px]">
@@ -239,14 +264,14 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
           <span>
             {plan
               ? `${plan.copies.filter(c => !skipped.has(c.relative)).length} copies · ${plan.deletes.length} to recovery · ${fmtBytes(plan.copies.filter(c => !skipped.has(c.relative)).reduce((sum, c) => sum + c.size, 0))}`
-              : "Nothing planned yet."}
+              : executing ? "Sync in progress" : "Nothing planned yet."}
           </span>
           <div className="flex items-center gap-2">
             <button
-              onClick={onClose}
+              onClick={close}
               className="rounded-md border border-border bg-bg-panel px-3 py-1.5 text-xs hover:bg-bg-hover"
             >
-              Cancel
+              {executing ? "Run in background" : "Cancel"}
             </button>
             <button
               onClick={execute}
@@ -258,7 +283,7 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
               ) : (
                 <ArrowRightLeft size={11} />
               )}
-              Execute{totalOps > 0 ? ` (${totalOps})` : ""}
+              {executing ? "Running" : `Execute${totalOps > 0 ? ` (${totalOps})` : ""}`}
             </button>
           </div>
         </div>
@@ -307,7 +332,6 @@ function DirectionButton({
   label,
   hint,
   danger,
-  disabled,
 }: {
   active: boolean;
   onClick: () => void;
@@ -315,12 +339,10 @@ function DirectionButton({
   label: string;
   hint?: string;
   danger?: boolean;
-  disabled?: boolean;
 }) {
   return (
     <button
       type="button"
-      disabled={disabled}
       onClick={onClick}
       className={cn(
         "flex flex-col items-start rounded-sm px-2 py-1.5 text-left transition-colors",

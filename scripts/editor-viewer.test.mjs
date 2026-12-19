@@ -226,6 +226,130 @@ test("the editor and image viewer in the app", { timeout: 300_000, skip: !CHROME
       assert.equal((await writes()).length, before);
     });
 
+    const saveAndClose = async () => {
+      await page.click("[data-editor-close]");
+      await page.waitForSelector("[data-editor-save-close]");
+      await page.click("[data-editor-save-close]");
+    };
+    await t.test("Save and close keeps both versions after a conflict", async () => {
+      await openText("/etc/nginx/site.conf");
+      await typeAtEnd("# local draft");
+      const before = (await writes()).length;
+      await demo(() => window.__demo.setEditorFile("/etc/nginx/site.conf", "# remote change"));
+      await saveAndClose();
+      await page.waitForSelector("[data-editor-conflict]");
+      const merge = await page.$eval("[data-editor-merge]", el => el.innerText);
+      assert.match(merge, /local draft/);
+      assert.match(merge, /remote change/);
+      assert.equal((await writes()).length, before);
+      assert.ok(await exists("[data-editor-dirty]"));
+    });
+
+    await t.test("Save and close survives failed and slow writes and only closes the saved revision", async () => {
+      await openText("/etc/retry.conf");
+      await typeAtEnd("# unsaved");
+      await demo(async () => {
+        const { ipc } = await import("/src/lib/ipc.ts");
+        window.__realWrite = ipc.editorWrite;
+        ipc.editorWrite = async () => { throw { kind: "permission", message: "Read-only destination" }; };
+      });
+      await saveAndClose();
+      await page.waitForSelector('[data-editor-note="error"]');
+      assert.match(await editorText(), /# unsaved/);
+      await demo(async () => {
+        const { ipc } = await import("/src/lib/ipc.ts");
+        ipc.editorWrite = (...args) => new Promise(resolve => {
+          window.__finishWrite = () => resolve(window.__realWrite(...args));
+        });
+      });
+      await saveAndClose();
+      await page.waitForFunction(() => !!window.__finishWrite);
+      await typeAtEnd(" and newer");
+      await demo(async () => {
+        const { ipc } = await import("/src/lib/ipc.ts");
+        ipc.editorWrite = window.__realWrite;
+        window.__finishWrite();
+      });
+      await page.waitForSelector("[data-editor-save]:enabled");
+      assert.match(await editorText(), /# unsaved and newer/);
+      assert.doesNotMatch((await writes()).at(-1).text, /and newer/);
+      await saveAndClose();
+      await page.waitForSelector("[data-file-viewer]", { hidden: true });
+      assert.match((await writes()).at(-1).text, /# unsaved and newer/);
+    });
+
+    const quit = async () => {
+      await demo(() => {
+        window.__destroyed = false;
+        window.__quitDone = false;
+        void window.__demo.requestClose().then(() => { window.__quitDone = true; });
+      });
+      await page.waitForSelector("[data-quit-gate] button:focus");
+    };
+    await t.test("native quit checks a draft alone, with a transfer, and after a save conflict", async () => {
+      await demo(() => {
+        window.__demo.useTransfers.setState({ byId: {} });
+        window.__demo.useEditor.setState({ edits: {} });
+      });
+      await openText("/etc/quit.conf");
+      await typeAtEnd("# keep me");
+      await quit();
+      assert.match(await page.$eval("[data-quit-gate]", el => el.innerText), /quit\.conf/);
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => window.__quitDone);
+      assert.equal(await demo(() => window.__destroyed), false);
+      assert.match(await editorText(), /# keep me/);
+      await demo(() => {
+        window.__demo.useTransfers.setState({ byId: { job: { id: "job", kind: "upload", status: "queued",
+          source: "a.txt", destination: "/a.txt", size: 1, transferred: 0, startedAt: Date.now() } } });
+        window.__demo.setEditorFile("/etc/quit.conf", "# changed by another user");
+      });
+      await quit();
+      assert.match(await page.$eval("[data-quit-list]", el => el.innerText), /a\.txt/);
+      await page.click("[data-quit-save]");
+      await page.waitForFunction(() => window.__quitDone);
+      assert.equal(await demo(() => window.__destroyed), false);
+      await page.waitForSelector("[data-editor-conflict]");
+      assert.match(await editorText(), /# keep me/);
+      await demo(() => window.__demo.useTransfers.setState({ byId: {} }));
+      const before = (await writes()).length;
+      await quit();
+      await page.click("[data-quit-anyway]");
+      await page.waitForFunction(() => window.__quitDone && window.__destroyed);
+      assert.equal((await writes()).length, before);
+    });
+
+    await t.test("Save and quit writes the draft before allowing a close", async () => {
+      await openText("/etc/quit-success.conf");
+      await typeAtEnd("# ready");
+      await quit();
+      await page.click("[data-quit-save]");
+      await page.waitForFunction(() => window.__quitDone && window.__destroyed);
+      assert.match((await writes()).at(-1).text, /# ready/);
+    });
+
+    await t.test("typing while window state flushes needs a fresh quit decision", async () => {
+      await openText("/etc/late-change.conf");
+      await typeAtEnd("# original");
+      await demo(async () => {
+        const { onBeforeClose } = await import("/src/lib/closeGuard.ts");
+        const remove = onBeforeClose(() => new Promise(resolve => {
+          remove();
+          window.__releaseFlush = resolve;
+        }));
+      });
+      await quit();
+      await page.click("[data-quit-save]");
+      await page.waitForFunction(() => !!window.__releaseFlush);
+      await typeAtEnd(" and more");
+      await demo(() => window.__releaseFlush());
+      await page.waitForSelector("[data-quit-gate] button:focus");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => window.__quitDone);
+      assert.equal(await demo(() => window.__destroyed), false);
+      assert.match(await editorText(), /# original and more/);
+    });
+
     await t.test("Windows line endings survive an edit", async () => {
       await demo(() => window.__demo.setEditorFile("/srv/site/web.config", "<a>\r\n<b>\r\n"));
       await openText("/srv/site/web.config");
