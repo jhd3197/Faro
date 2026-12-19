@@ -162,6 +162,73 @@ test("copy: unchanged copies go, a changed one asks first", async () => {
   assert.ok(fs.files.has("/a/f"), "the original is never touched");
 });
 
+for (const missingTime of [false, true]) {
+  test(`remote copy: protect nested edits with ${missingTime ? "missing" : "unchanged"} folder timestamps`, async () => {
+    const fs = fakeFs();
+    fs.add("/dest/photos", "directory");
+    fs.add("/dest/photos/album", "directory");
+    fs.add("/dest/photos/album/edited.jpg");
+    if (missingTime) delete fs.files.get("/dest/photos").modified;
+    const [folder] = await fs.listDirectory(SID, "/dest");
+    U.recordOp(SID, { kind: "copy", pairs: [{ from: "/src/photos", to: folder.path, stamp: U.stampOf(folder) }] });
+    fs.touch("/dest/photos/album/edited.jpg");
+
+    let prompt;
+    const kept = await U.undoLast(fs, async (question, permanent) => {
+      prompt = { question, permanent };
+      return false;
+    });
+    assert.equal(prompt?.permanent, true);
+    assert.match(prompt.question, /Permanently delete/);
+    assert.match(prompt.question, /\/dest\/photos/);
+    assert.equal(kept.ok, false);
+    assert.equal(kept.canceled, true);
+    assert.ok(fs.files.has("/dest/photos/album/edited.jpg"));
+    assert.deepEqual(U.historySizes(), { past: 1, future: 0 });
+
+    const confirmed = await U.undoLast(fs, yes);
+    assert.ok(confirmed.ok, confirmed.message);
+    assert.equal(fs.files.size, 0);
+  });
+}
+
+test("remote copy: confirm the whole mixed batch before removing anything", async () => {
+  const fs = fakeFs();
+  fs.add("/dest/notes.txt");
+  fs.add("/dest/photos", "directory");
+  const pairs = (await fs.listDirectory(SID, "/dest")).map((e) =>
+    ({ from: "/src/" + e.name, to: e.path, stamp: U.stampOf(e) }));
+  U.recordOp(SID, { kind: "copy", pairs });
+  const questions = [];
+  const result = await U.undoLast(fs, async (question) => {
+    questions.push(question);
+    return false;
+  });
+  assert.equal(result.ok, false);
+  assert.equal(questions.length, 1);
+  for (const { to } of pairs) {
+    assert.ok(questions[0].includes(to));
+    assert.ok(fs.files.has(to));
+  }
+});
+
+test("remote copy: an unconfirmed file removal cannot become a recursive folder removal", async () => {
+  const fs = fakeFs();
+  fs.add("/dest/item");
+  const [file] = await fs.listDirectory(SID, "/dest");
+  U.recordOp(SID, { kind: "copy", pairs: [{ from: "/src/item", to: file.path, stamp: U.stampOf(file) }] });
+  const list = fs.listDirectory;
+  fs.listDirectory = async (...args) => {
+    const entries = await list(...args);
+    fs.add("/dest/item", "directory");
+    fs.add("/dest/item/new.txt");
+    return entries;
+  };
+  const result = await U.undoLast(fs, no);
+  assert.equal(result.ok, false);
+  assert.ok(fs.files.has("/dest/item/new.txt"));
+});
+
 test("copy undo on a trash-capable connection trashes the copies", async () => {
   const fs = fakeFs({ trash: true });
   fs.add("/a/f");

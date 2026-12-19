@@ -6,6 +6,7 @@ interface Props {
   title: ReactNode;
   message: ReactNode;
   confirmLabel?: string;
+  cancelLabel?: string;
   destructive?: boolean;
   onClose: () => void;
   onConfirm: () => void;
@@ -15,6 +16,7 @@ export function ConfirmModal({
   title,
   message,
   confirmLabel = "Confirm",
+  cancelLabel = "Cancel",
   destructive,
   onClose,
   onConfirm,
@@ -54,7 +56,7 @@ export function ConfirmModal({
             onClick={onClose}
             className="rounded-md border border-border px-3.5 py-1.5 text-sm hover:bg-bg-hover"
           >
-            Cancel
+            {cancelLabel}
           </button>
           <button
             onClick={confirm}

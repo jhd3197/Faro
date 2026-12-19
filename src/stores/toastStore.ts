@@ -14,7 +14,7 @@ export interface ToastAction {
   connect?: { profileId: string; siteId?: string; path?: string };
   /** Open the CLIs page on a tool, or run its sign-in (Plan 35). */
   clis?: { tool: string; signIn?: boolean; account?: string };
-  /** Undo this file operation (Plan 38): the history entry's id. */
+  /** Undo this file operation by its window-local history id. Never persisted. */
   fileUndo?: number;
 }
 
@@ -80,10 +80,16 @@ const MAX_HISTORY = 100;
 let _seq = 0;
 const nextId = () => `n${Date.now().toString(36)}${++_seq}`;
 
+// File undo ids start over on every launch. Keep the message, but strip
+// its button on disk and when reading history saved by older versions.
+function persistentToast(t: Toast): Toast {
+  return t.action?.fileUndo !== undefined ? { ...t, action: undefined } : t;
+}
+
 function loadHistory(): Toast[] {
   try {
     const raw = localStorage.getItem(HISTORY_KEY);
-    return raw ? (JSON.parse(raw) as Toast[]) : [];
+    return raw ? (JSON.parse(raw) as Toast[]).map(persistentToast) : [];
   } catch {
     return [];
   }
@@ -104,7 +110,7 @@ export function unseenErrors(history: Toast[], seenAt: number): number {
 
 function saveHistory(h: Toast[]) {
   try {
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(h));
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(h.map(persistentToast)));
   } catch {
     // ignore quota / serialization failures
   }

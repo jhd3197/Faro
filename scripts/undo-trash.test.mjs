@@ -186,6 +186,27 @@ test("trash and undo in the app", { timeout: 300_000, skip: !CHROME && "no Chrom
     const remote = `[data-file-pane][data-file-path="${DIR}"]`;
     const row = (name, dir = DIR) => `[data-file-pane] [data-path="${dir}/${name}"]`;
 
+    await t.test("Undo a remote folder copy defaults to Keep and names the permanent deletion", async () => {
+      await page.click(row("logs"));
+      await chord("KeyC", "Control");
+      await chord("KeyV", "Control");
+      const copy = row("logs (2)");
+      await page.waitForSelector(copy);
+      await page.focus(remote);
+      await chord("KeyZ", "Control");
+      await page.waitForFunction(() => document.querySelector('[role="dialog"] button:focus')?.textContent === "Keep");
+      assert.match(await page.$eval('[role="dialog"]', (e) => e.textContent), /\/var\/www\/api\/logs \(2\)/);
+      await page.keyboard.press("Enter");
+      await page.waitForSelector('[role="dialog"]', { hidden: true });
+      assert.ok(await page.$(copy), "Keep leaves the copy in place");
+      await page.focus(remote);
+      await chord("KeyZ", "Control");
+      await page.waitForSelector('[role="dialog"]');
+      await page.$$eval('[role="dialog"] button', (bs) => bs.find((b) => b.textContent === "Delete permanently").click());
+      await page.waitForSelector(copy, { hidden: true });
+      assert.ok(await page.$(row("logs")), "the original folder remains");
+    });
+
     await t.test("rename: Ctrl+Z puts the old name back, Ctrl+Shift+Z renames again", async () => {
       await page.click(row("server.js"));
       await page.keyboard.press("F2");

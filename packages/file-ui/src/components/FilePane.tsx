@@ -270,7 +270,7 @@ type ModalState =
   | { type: "mkdir"; parent?: string }
   | { type: "chmod"; entry: DirEntry }
   | { type: "delete"; entries: DirEntry[]; permanent: boolean; note?: string }
-  | { type: "undoAsk"; question: string; resolve: (yes: boolean) => void }
+  | { type: "undoAsk"; question: string; permanent: boolean; resolve: (yes: boolean) => void }
   | { type: "props"; entry: DirEntry }
   | null;
 
@@ -402,10 +402,11 @@ export function FilePane({
    *  goes to the toast / status line. Read through a ref so key handlers and
    *  the shared handler always see the current pane. */
   const runUndo = async (dir: "undo" | "redo", onlyId?: number) => {
-    const ask = (question: string) =>
-      new Promise<boolean>((resolve) => setModal({ type: "undoAsk", question, resolve }));
+    const ask = (question: string, permanent: boolean) =>
+      new Promise<boolean>((resolve) => setModal({ type: "undoAsk", question, permanent, resolve }));
     const out =
       dir === "undo" ? await undoLast(fs, ask, trashName, onlyId) : await redoLast(fs, ask, trashName);
+    if (out.canceled) return;
     say(out.message, out.ok ? "success" : out.message.startsWith("Nothing") ? "info" : "error");
   };
   const runUndoRef = useRef(runUndo);
@@ -2413,10 +2414,11 @@ export function FilePane({
       )}
       {modal?.type === "undoAsk" && (
         <ConfirmModal
-          title="Undo?"
-          message={<span>{modal.question}</span>}
+          title="Undo copy?"
+          message={<span className="block max-h-[45vh] overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{modal.question}</span>}
           destructive
-          confirmLabel="Undo anyway"
+          cancelLabel="Keep"
+          confirmLabel={modal.permanent ? "Delete permanently" : "Move to trash"}
           onClose={() => {
             modal.resolve(false);
             setModal(null);
