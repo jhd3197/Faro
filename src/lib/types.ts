@@ -1358,7 +1358,8 @@ export interface LocalShell {
 /** Identifies one version of a file (built-in editor, Plan 37 Phase 3). */
 export interface FileStamp {
   size: number;
-  modified: number | null;
+  /** Opaque decimal timestamp. Local nanoseconds must round-trip without rounding. */
+  modified: string | null;
   etag: string | null;
 }
 

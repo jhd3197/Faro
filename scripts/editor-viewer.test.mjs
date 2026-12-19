@@ -350,6 +350,26 @@ test("the editor and image viewer in the app", { timeout: 300_000, skip: !CHROME
       assert.match(await editorText(), /# original and more/);
     });
 
+    await t.test("local editor stamps survive JSON and detect same-size edits a nanosecond apart", async () => {
+      const result = await demo(async () => {
+        const { ipc } = await import("/src/lib/ipc.ts");
+        const path = "/tmp/stamp.txt";
+        const roundTrip = (stamp) => JSON.parse(JSON.stringify(stamp));
+        window.__demo.setEditorFile(path, "open");
+        const opened = await ipc.editorRead("local", path);
+        const saved = await ipc.editorWrite("local", path, "mine", roundTrip(opened.stamp));
+        window.__demo.setEditorFile(path, "edit");
+        const error = await ipc.editorWrite("local", path, "more", roundTrip(saved)).then(() => null, (e) => e.kind);
+        const latest = await ipc.editorRead("local", path);
+        return { saved, error, latest };
+      });
+      assert.equal(typeof result.saved.modified, "string");
+      assert.ok(BigInt(result.saved.modified) > BigInt(Number.MAX_SAFE_INTEGER));
+      assert.equal(BigInt(result.latest.stamp.modified), BigInt(result.saved.modified) + 1n);
+      assert.equal(result.error, "conflict");
+      assert.equal(result.latest.text, "edit");
+    });
+
     await t.test("Windows line endings survive an edit", async () => {
       await demo(() => window.__demo.setEditorFile("/srv/site/web.config", "<a>\r\n<b>\r\n"));
       await openText("/srv/site/web.config");

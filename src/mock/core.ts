@@ -9,6 +9,7 @@ import * as docker from "./docker";
 import * as passwords from "./passwords";
 import * as clis from "./clis";
 import { emit } from "./event";
+import type { FileStamp } from "@/lib/types";
 
 type Args = Record<string, any>;
 
@@ -18,22 +19,23 @@ let terminalCounter = 0;
 // Terminals that have received input (see terminal_write).
 const echoed = new Set<string>();
 /** Files the built-in editor has opened or saved, by path. */
-const editorFiles = new Map<string, { text: string; stamp: { size: number; modified: number; etag: null } }>();
-let editorClock = 1_700_000_000;
+const editorFiles = new Map<string, { text: string; stamp: FileStamp }>();
+// Adjacent nanosecond timestamps would collide if converted to JS numbers.
+let editorClock = 1_796_593_535_701_656_399n;
 function editorFile(path: string) {
   let file = editorFiles.get(path);
   if (!file) {
     const text = path.endsWith(".bin")
       ? "MZ\u0000\u0000binary"
       : `# ${path.split("/").pop()}\nlisten 80;\nserver_name example.com;\n`;
-    file = { text, stamp: { size: text.length, modified: ++editorClock, etag: null } };
+    file = { text, stamp: { size: text.length, modified: (++editorClock).toString(), etag: null } };
     editorFiles.set(path, file);
   }
   return file;
 }
 /** Change a file "on the server" (tests use this to force a save conflict). */
 export function setEditorFile(path: string, text: string) {
-  editorFiles.set(path, { text, stamp: { size: text.length, modified: ++editorClock, etag: null } });
+  editorFiles.set(path, { text, stamp: { size: text.length, modified: (++editorClock).toString(), etag: null } });
 }
 /** Every save the built-in editor made. */
 export const editorWrites: { path: string; text: string; force: boolean }[] = [];
