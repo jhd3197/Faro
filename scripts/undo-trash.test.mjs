@@ -136,7 +136,7 @@ test("trash and undo in the app", { timeout: 300_000, skip: !CHROME && "no Chrom
     await t.test("Shift+Delete asks, then deletes permanently", async () => {
       await page.click(budget);
       await chord("Delete", "Shift");
-      await page.waitForSelector('[role="dialog"]');
+      await page.waitForSelector('[role="dialog"]:focus-within', { visible: true });
       assert.equal(await dialogTitle(), "Delete this file?");
       assert.match(await page.$eval('[role="dialog"]', (e) => e.textContent), /permanently deleted/);
       await shot("shift-delete-permanent-confirm");
@@ -174,10 +174,11 @@ test("trash and undo in the app", { timeout: 300_000, skip: !CHROME && "no Chrom
       await demo(() => (window.__trashUnavailable = "budget"));
       await page.click(budget);
       await page.keyboard.press("Delete");
-      await page.waitForSelector('[role="dialog"]');
+      await page.waitForSelector('[role="dialog"]:focus-within', { visible: true });
       assert.match(await page.$eval('[role="dialog"]', (e) => e.textContent), new RegExp(`can't go to ${bin} on this drive`));
       assert.ok(await page.$(budget), "nothing deleted before the answer");
       await page.keyboard.press("Escape");
+      await page.waitForSelector('[role="dialog"]', { hidden: true });
       await demo(() => (window.__trashUnavailable = undefined));
     });
 

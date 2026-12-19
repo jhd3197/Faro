@@ -163,7 +163,9 @@ test('file pane partial listings and navigation', { timeout: 90000 }, async (t) 
       await page.focus(pane);
       await page.keyboard.press('Enter');
       await page.keyboard.press('Delete');
-      await page.waitForSelector('[role="dialog"]');
+      // Escape only reaches the confirmation after the dialog takes focus.
+      await page.waitForSelector('[role="dialog"] button:focus', { visible: true });
+      assert.equal(await page.$eval('[role="dialog"] button:focus', el => el.textContent), 'Cancel');
       const message = await page.$eval('[role="dialog"]', el => el.innerText);
       assert.match(message, /dist.bin/);
       assert.doesNotMatch(message, /docs.bin|notes.txt/);
