@@ -10,6 +10,7 @@ import { useDialog } from "@/hooks/useDialog";
 import { matchCommand } from "@/lib/paletteMatch";
 import { parseQuickConnect, quickTargetLabel } from "@/lib/quickConnect";
 import { runQuickConnect } from "@/lib/quickConnectRun";
+import { connectLinkTarget } from "@/lib/linkTarget";
 import { searchRank } from "@/lib/serverSearch";
 import { formatCombo } from "@/lib/shortcuts";
 import { PROTOCOL_LABEL, type ConnectionProfile } from "@/lib/types";
@@ -164,7 +165,7 @@ export function CommandPalette() {
         return;
       case "server":
         close();
-        useConnections.getState().connect(r.p.id).catch(() => {});
+        void connectLinkTarget({ profileId: r.p.id });
         return;
       case "searchServers":
         setMode("servers");

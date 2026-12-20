@@ -413,6 +413,8 @@ function StatusBar({
   const connected = !!activeSessionId && !!profile;
   const edits = useEditor((s) => s.edits);
   const stopEditing = useEditor((s) => s.stopEditing);
+  const retryEditing = useEditor((s) => s.retryEditing);
+  const saveEditCopy = useEditor((s) => s.saveEditCopy);
   const editList = Object.values(edits);
   const serverViewOpen = useServerView((s) => s.open);
   const openServerView = useServerView((s) => s.openFor);
@@ -511,6 +513,7 @@ function StatusBar({
             onClick={onToggleEditsMenu}
             icon={<Edit3 size={11} />}
             badge={editList.length}
+            danger={editList.some((e) => !!e.unsent || !!e.lastError)}
           >
             Editing
           </PillButton>
@@ -520,12 +523,14 @@ function StatusBar({
               onClose={onCloseEditsMenu}
             >
               <div className="border-b border-border bg-bg-subtle px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-text-muted">
-                Live edits — saves upload automatically
+                External editor
               </div>
               {editList.map((e) => {
-                const since = e.lastSavedAt
-                  ? `${Math.max(1, Math.round((Date.now() - e.lastSavedAt) / 1000))}s ago`
-                  : "no saves yet";
+                const status = e.uploading
+                  ? "Uploading…"
+                  : e.unsent
+                    ? "Uploads paused. Retry to send the latest changes and resume."
+                    : e.lastSavedAt ? `Saved ${relTime(e.lastSavedAt)} ago` : "Saves upload automatically";
                 return (
                   <div
                     key={e.editId}
@@ -536,26 +541,58 @@ function StatusBar({
                       className="mt-0.5 shrink-0 text-accent"
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="truncate font-mono text-[11px]">
+                      <div className="truncate font-mono text-[11px]" title={e.remotePath}>
                         {e.remotePath}
                       </div>
-                      {e.lastError ? (
-                        <div className="text-[10px] text-danger">
+                      {e.lastError && !e.uploading && (
+                        <div className="break-words text-[11px] text-danger">
                           {e.lastError}
                         </div>
-                      ) : (
-                        <div className="text-[10px] text-text-dim">
-                          saved {since}
+                      )}
+                      {(!e.lastError || e.uploading || e.unsent) && (
+                        <div className={cn("text-[11px]", e.unsent ? "text-warning" : "text-text-dim")}>
+                          {status}
                         </div>
                       )}
+                      <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
+                        {(e.unsent || e.lastError) && (
+                          <button
+                            disabled={e.busy || e.uploading}
+                            onClick={() => void retryEditing(e.editId)}
+                            className="text-accent hover:underline disabled:opacity-50"
+                          >
+                            Retry upload
+                          </button>
+                        )}
+                        <button
+                          disabled={e.busy}
+                          onClick={() => void saveEditCopy(e.editId)}
+                          className="text-accent hover:underline disabled:opacity-50"
+                        >
+                          Save a copy…
+                        </button>
+                        {e.unsent && (
+                          <button
+                            disabled={e.busy || e.uploading}
+                            onClick={() => void stopEditing(e.editId, e.unsent!)}
+                            className="text-danger hover:underline disabled:opacity-50"
+                          >
+                            Discard local changes
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <button
-                      onClick={() => stopEditing(e.editId)}
-                      className="rounded p-0.5 text-text-muted hover:bg-bg-hover hover:text-danger"
-                      title="Stop editing (closes the watcher)"
-                    >
-                      <X size={11} />
-                    </button>
+                    {!e.unsent && (
+                      <button
+                        disabled={e.busy || e.uploading}
+                        onClick={() => void stopEditing(e.editId)}
+                        className="rounded p-1 text-text-muted hover:bg-bg-hover hover:text-danger disabled:opacity-50"
+                        title="Stop editing and check for unsent changes"
+                        aria-label={`Stop editing ${e.remotePath}`}
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
                   </div>
                 );
               })}

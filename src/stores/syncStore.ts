@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { ipc, onFolderSyncChanged } from "@/lib/ipc";
 import { toast } from "./toastStore";
-import type { PairView, SyncPair } from "@/lib/types";
+import type { PairView, SessionId, SyncPair, SyncPlan } from "@/lib/types";
 
 // Frontend view of the Folder Sync engine. The Rust backend owns the pairs,
 // watches the folders and runs the transfers; every command returns the full,
@@ -10,6 +10,10 @@ import type { PairView, SyncPair } from "@/lib/types";
 interface SyncStoreState {
   pairs: PairView[];
   loaded: boolean;
+  /** Manual plans can still be moving files into recovery after their dialog
+   *  closes and even when the transfer queue is empty. */
+  runningPlans: Record<SessionId, string>;
+  executePlan: (sessionId: SessionId, label: string, plan: SyncPlan) => Promise<void>;
 
   /** Fetch the current list and attach the change listener. Returns the
    *  unlisten fn — call it on teardown. */
@@ -24,6 +28,18 @@ interface SyncStoreState {
 export const useSync = create<SyncStoreState>((set, get) => ({
   pairs: [],
   loaded: false,
+  runningPlans: {},
+  executePlan: async (sessionId, label, plan) => {
+    if (get().runningPlans[sessionId]) throw new Error("A sync is already running for this connection.");
+    set((s) => ({ runningPlans: { ...s.runningPlans, [sessionId]: label } }));
+    try {
+      await ipc.syncExecute(sessionId, plan);
+    } finally {
+      const runningPlans = { ...get().runningPlans };
+      delete runningPlans[sessionId];
+      set({ runningPlans });
+    }
+  },
 
   init: async () => {
     if (!get().loaded) {

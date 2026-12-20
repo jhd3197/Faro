@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useConnections } from "@/stores/connectionsStore";
 import { useSettings } from "@/stores/settingsStore";
 import { useLayout } from "@/stores/layoutStore";
@@ -66,10 +66,11 @@ import { BRAND_ICONS } from "@/lib/brandIconData";
 import { monogram } from "@/lib/format";
 import { IconPicker } from "./IconPicker";
 import { generatePassword } from "@/lib/password";
-import { ipc, type OAuthApp } from "@/lib/ipc";
+import { ipc, type DiagnosticCredential, type OAuthApp } from "@/lib/ipc";
 import { messageOf } from "@/lib/errors";
 import { ConnectionHelp } from "@/components/ui/ConnectionHelp";
 import { CopyTextButton } from "@/components/ui/CopyText";
+import { ConnectionNotices } from "@/components/ui/Toaster";
 import { ShowMore } from "@/components/ui/ShowMore";
 import { toast } from "@/stores/toastStore";
 import { isComposing } from "@faro/file-ui";
@@ -192,7 +193,8 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
   const saveProfile = useConnections((s) => s.saveProfile);
   const connectProfile = useConnections((s) => s.connect);
   const profiles = useConnections((s) => s.profiles);
-  const defaultPort = useSettings((s) => s.defaultPort);
+  const defaultSftpPort = useSettings((s) => s.defaultPort);
+  const defaultPortFor = (p: Protocol) => p === "sftp" ? defaultSftpPort : PROTOCOL_DEFAULT_PORT[p];
 
   // Existing rail groups, offered as datalist suggestions for the Group field.
   const knownGroups = Array.from(
@@ -233,8 +235,10 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
   const [notes, setNotes] = useState(seed?.notes ?? "");
   const [agentKey, setAgentKey] = useState<string | undefined>(seed?.agentKey);
   const [host, setHost] = useState(seed?.host ?? "");
-  const [port, setPort] = useState(seed?.port ?? defaultPort);
-  const [portTouched, setPortTouched] = useState<boolean>(!!seed?.port);
+  // Welcome can choose a protocol before the editor opens. Use the same
+  // defaults as the protocol picker, unless the profile supplies its own port.
+  const [port, setPort] = useState(seed?.port ?? defaultPortFor(protocol));
+  const [portTouched, setPortTouched] = useState(seed?.port != null);
   const [username, setUsername] = useState(seed?.username ?? "");
   // A duplicate's prefill carries the source's auth so only what differs needs
   // retyping. A keychain-held key (keyref) is tied to the source's id and can't
@@ -336,7 +340,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
   const onProtocolChange = (p: Protocol) => {
     setProtocol(p);
     if (!portTouched) {
-      setPort(PROTOCOL_DEFAULT_PORT[p]);
+      setPort(defaultPortFor(p));
     }
     if (isObjectProtocol(p)) {
       // Object stores authenticate by key material, not interactive login. S3 /
@@ -432,10 +436,9 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
 
   /// The Shopify credential as stored in the keychain: the bare access token,
   /// or `client_id:client_secret` for a Dev Dashboard app.
-  const shopifySecretEntered =
-    !!shopifyToken.trim() ||
-    !!shopifyClientId.trim() ||
-    !!shopifyClientSecret.trim();
+  const shopifySecretEntered = shopifyMode === "token"
+    ? !!shopifyToken.trim()
+    : !!shopifyClientId.trim() || !!shopifyClientSecret.trim();
   const shopifySecret =
     shopifyMode === "token"
       ? shopifyToken.trim()
@@ -444,7 +447,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
     normalizeShopDomain(host)
   );
   const shopifySecretOk =
-    shopifySecretSaved ||
+    (shopifySecretSaved && !shopifySecretEntered) ||
     (shopifyMode === "token"
       ? !!shopifyToken.trim()
       : !!shopifyClientId.trim() && !!shopifyClientSecret.trim());
@@ -512,7 +515,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
   );
   const dynamicsCredOk =
     dynamicsMode === "client"
-      ? dynamicsSecretSaved ||
+      ? (dynamicsSecretSaved && !dynamicsSecretEntered) ||
         (!!dynamicsTenantId.trim() &&
           !!dynamicsClientId.trim() &&
           !!dynamicsClientSecret.trim())
@@ -717,54 +720,56 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
     };
   }
 
-  /// Write keychain-held credentials (Shopify/HubSpot/Dynamics/WordPress)
-  /// for this profile id. Shared by Save and Test connection, which needs
-  /// them in place before it can connect.
-  const persistSecrets = async () => {
-    // Shopify: persist the credential to the OS keychain first (one-way set —
-    // it never lands in profiles.json). Blank fields keep the saved one.
-    if (isShopify && shopifySecretEntered) {
-      await ipc.setApiKey(`shopify:${id}`, shopifySecret);
-    }
-    // WordPress: same one-way keychain set for the Application Password.
-    // WordPress shows it in groups of four; spaces are part of the display only.
-    if (isWordPress && wpPassword.trim()) {
-      await ipc.setApiKey(`wordpress:${id}`, wpPassword.replace(/\s+/g, ""));
-    }
-    // HubSpot: same one-way keychain set for the private-app token.
-    if (isHubSpot && hubspotToken.trim()) {
-      await ipc.setApiKey(`hubspot:${id}`, hubspotToken.trim());
-    }
-    // Dynamics: same one-way keychain set for the app-registration credential.
-    // In delegated mode the blob is cleared instead — the backend prefers it
-    // over the OAuth tokens when both exist.
-    if (isDynamics && dynamicsMode === "client" && dynamicsSecretEntered) {
-      await ipc.setApiKey(`dynamics:${id}`, dynamicsSecret);
-    }
-    if (isDynamics && dynamicsMode === "delegated") {
-      await ipc.setApiKey(`dynamics:${id}`, "");
-    }
+  // Test and Save use the same value. Blank fields keep the saved key.
+  // WordPress displays application passwords in groups separated by spaces.
+  const draftCredential = (): DiagnosticCredential | undefined => {
+    if (isDynamics && dynamicsMode === "delegated") return { kind: "dynamicsDelegated" };
+    if (isDynamics && dynamicsSecretEntered) return { kind: "apiKey", value: dynamicsSecret };
+    if (isShopify && shopifySecretEntered) return { kind: "apiKey", value: shopifySecret };
+    if (isWordPress && wpPassword.trim()) return { kind: "apiKey", value: wpPassword.replace(/\s+/g, "") };
+    if (isHubSpot && hubspotToken.trim()) return { kind: "apiKey", value: hubspotToken.trim() };
   };
 
-  // Test connection: connect with the form as it stands, then disconnect.
+  // A result belongs only to the draft that started it. Editing the form
+  // invalidates a pending check too, even if the user then undoes the edit.
+  const testDraft = () => ({
+    profile: buildProfile(),
+    credential: draftCredential(),
+    shopifyMode,
+    dynamicsAuthed,
+    cloudAuthed,
+    reach,
+  });
+  const checkedDraft = useRef<ReturnType<typeof testDraft> | null>(null);
   const [testing, setTesting] = useState(false);
   const [diagnostic, setDiagnostic] = useState<DiagnosticReport | null>(null);
   const [testResult, setTestResult] = useState<
     { ok: true } | { ok: false; title: string; message: string } | null
   >(null);
+  useLayoutEffect(() => {
+    if (!checkedDraft.current || JSON.stringify(checkedDraft.current) === JSON.stringify(testDraft())) return;
+    checkedDraft.current = null;
+    setTesting(false);
+    setTestResult(null);
+    setDiagnostic(null);
+  });
+
   const testConnection = async () => {
+    const draft = testDraft();
+    checkedDraft.current = draft;
     setTesting(true);
     setTestResult(null);
     setDiagnostic(null);
     try {
-      await persistSecrets();
-      const report = await ipc.diagnoseConnection(buildProfile());
+      const report = await ipc.diagnoseConnection(draft.profile, draft.credential);
+      if (checkedDraft.current !== draft) return;
       setDiagnostic(report);
       setTestResult(report.ok ? { ok: true } : { ok: false, title: "Connection check stopped", message: report.steps.find(step => !step.ok)?.detail ?? "No destination was verified." });
     } catch (e) {
+      if (checkedDraft.current !== draft) return;
       setTestResult({ ok: false, title: "Couldn't connect", message: messageOf(e) });
     } finally {
-      setTesting(false);
+      if (checkedDraft.current === draft) setTesting(false);
     }
   };
 
@@ -787,7 +792,11 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
   const sessions = useConnections((s) => s.sessions);
 
   const save = async () => {
-    await persistSecrets();
+    const credential = draftCredential();
+    if (credential) {
+      // Only Save may replace a key or clear an old Dynamics client login.
+      await ipc.setApiKey(`${protocol}:${id}`, credential.kind === "apiKey" ? credential.value : "");
+    }
     const built = buildProfile();
     await saveProfile(built);
     if (built.cliAuth) {
@@ -1335,7 +1344,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
                   value={port}
                   onChange={(e) => {
                     setPort(
-                      parseInt(e.target.value) || PROTOCOL_DEFAULT_PORT[protocol]
+                      parseInt(e.target.value) || defaultPortFor(protocol)
                     );
                     setPortTouched(true);
                   }}
@@ -1494,7 +1503,10 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
               if (fromUrl && ["sftp", "ftp", "ftps"].includes(protocol)) {
                 if (!host.trim()) {
                   setHost(fromUrl.host);
-                  if (fromUrl.port && !portTouched) setPort(fromUrl.port);
+                  if (fromUrl.port && !portTouched) {
+                    setPort(fromUrl.port);
+                    setPortTouched(true);
+                  }
                 }
               } else if (fromUrl && (isWebdav || isHttp) && !endpoint.trim()) {
                 setEndpoint(item.url!);
@@ -1636,7 +1648,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
             <div
               role={testResult.ok ? "status" : "alert"}
               className={cn(
-                "mx-5 mb-0 mt-2 flex items-start gap-2 rounded-md border px-2.5 py-2 text-xs",
+                "mx-5 mb-0 mt-2 flex max-h-[18vh] shrink-0 items-start gap-2 overflow-y-auto rounded-md border px-2.5 py-2 text-xs",
                 testResult.ok
                   ? "border-success/30 bg-success/10"
                   : "border-danger/30 bg-danger/10"
@@ -1667,7 +1679,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
             </div>
           )}
 
-          {diagnostic && <details className="mx-5 my-2 max-h-40 shrink-0 overflow-auto text-[11px]">
+          {diagnostic && <details className="mx-5 my-2 max-h-[16vh] shrink-0 overflow-auto text-[11px]">
             <summary className="cursor-pointer text-text-muted">Connection diagnostics</summary>
             <div className="mb-2 flex items-center justify-between">
               <span className="font-semibold">Connection diagnostics</span>
@@ -1681,7 +1693,9 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
             <p className="mt-2 text-text-dim">The copied report excludes addresses, usernames, paths, and credentials.</p>
           </details>}
 
-          <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3">
+          <ConnectionNotices />
+
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border px-5 py-3">
             {!canSave ? (
               <span className="mr-auto text-[11px] text-text-dim">
                 Needs {missing.join(", ")}

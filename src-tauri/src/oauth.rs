@@ -494,8 +494,7 @@ pub fn delete_tokens(service: &str, profile_id: &str) {
 /// re-persisting to the keychain. Each provider session embeds one so the
 /// refresh logic lives in exactly one place.
 pub struct RefreshingToken {
-    service: String,
-    profile_id: String,
+    storage: Option<(String, String)>,
     config: OAuthConfig,
     tokens: tokio::sync::Mutex<TokenSet>,
 }
@@ -503,8 +502,15 @@ pub struct RefreshingToken {
 impl RefreshingToken {
     pub fn new(service: &str, profile_id: &str, config: OAuthConfig, tokens: TokenSet) -> Self {
         Self {
-            service: service.to_string(),
-            profile_id: profile_id.to_string(),
+            storage: Some((service.to_string(), profile_id.to_string())),
+            ..Self::temporary(config, tokens)
+        }
+    }
+
+    /// A diagnostic may refresh its own copy but must leave saved tokens alone.
+    pub(crate) fn temporary(config: OAuthConfig, tokens: TokenSet) -> Self {
+        Self {
+            storage: None,
             config,
             tokens: tokio::sync::Mutex::new(tokens),
         }
@@ -532,7 +538,9 @@ impl RefreshingToken {
             .ok_or_else(|| anyhow!("no refresh token — re-authorize this connection"))?;
         let fresh = refresh(&self.config, &rt).await?;
         *guard = fresh;
-        store_tokens(&self.service, &self.profile_id, guard)?;
+        if let Some((service, profile_id)) = &self.storage {
+            store_tokens(service, profile_id, guard)?;
+        }
         Ok(())
     }
 }
@@ -670,6 +678,23 @@ mod tests {
             body
         });
         (url, task)
+    }
+
+    #[tokio::test]
+    async fn diagnostic_token_refresh_stays_in_memory() {
+        let (url, request) = capture_token_request().await;
+        let mut config = crate::session::dynamics::dynamics_config("example.invalid");
+        config.token_url = url;
+        let tokens = TokenSet {
+            access_token: "expired".into(),
+            refresh_token: Some("R0".into()),
+            expires_at: 0,
+        };
+        let temporary = RefreshingToken::temporary(config, tokens);
+        assert!(temporary.storage.is_none());
+        assert_eq!(temporary.access_token().await.unwrap(), "A");
+        assert!(request.await.unwrap().contains("refresh_token=R0"));
+        assert_eq!(temporary.tokens.lock().await.refresh_token.as_deref(), Some("R"));
     }
 
     #[tokio::test]

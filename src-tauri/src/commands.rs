@@ -263,8 +263,13 @@ pub async fn test_connection(
 }
 
 #[tauri::command]
-pub async fn diagnose_connection(profile: ConnectionProfile, app: AppHandle, state: State<'_, AppState>) -> Result<crate::diagnostics::DiagnosticReport, String> {
-    Ok(crate::diagnostics::run(profile, app, &state).await)
+pub async fn diagnose_connection(
+    profile: ConnectionProfile,
+    credential: Option<crate::diagnostics::DiagnosticCredential>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::diagnostics::DiagnosticReport, String> {
+    Ok(crate::diagnostics::run(profile, credential, app, &state).await)
 }
 
 #[tauri::command]
@@ -636,7 +641,9 @@ pub async fn dynamics_authorize(
         cli_auth: None,
         cli_source: None,
     };
-    let account_label = match crate::session::dynamics_connect(&probe).await {
+    // Probe the Microsoft account just authorized, even if the saved profile
+    // still has a client credential. Only Save changes the selected login.
+    let account_label = match crate::session::dynamics::connect_with_secret(&probe, None, true).await {
         Ok(session) => session.account_label().await.unwrap_or_default(),
         Err(_) => String::new(),
     };
@@ -2678,11 +2685,21 @@ async fn editor_session(
 }
 
 #[tauri::command]
-pub async fn stop_edit(
+pub async fn retry_edit(
     edit_id: String,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    state.editors.stop(&edit_id).await.map_err(err)
+    state.editors.retry(&edit_id, &app).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn stop_edit(
+    edit_id: String,
+    discard: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    state.editors.stop(&edit_id, discard.as_deref()).await.map_err(err)
 }
 
 // ---------- Agent Bridge ----------

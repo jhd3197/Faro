@@ -391,6 +391,9 @@ export interface ToolStatus extends CloudflaredStatus {
   installable?: boolean;
   /** Where to get a tool Faro doesn't install. */
   installUrl?: string;
+  /** When the publisher's current build came out, for a tool with no
+   *  version list ("20 Nov 2026"). */
+  published?: string;
 }
 
 export type ManagedToolId =
@@ -399,6 +402,7 @@ export type ManagedToolId =
   | "bw"
   | "aws"
   | "gcloud"
+  | "gwscli"
   | "az"
   | "gh"
   | "tailscale"
@@ -444,6 +448,10 @@ export interface CliToolStatus {
   docsUrl: string;
   /** Something to set up next to the CLI (the AWS Session Manager plugin). */
   hint?: string;
+  /** The publisher has a newer build than the installed copy. */
+  update?: string;
+  /** Where the publisher lists what changed. */
+  releaseNotesUrl?: string;
 }
 
 export interface CloudflaredStatus {
@@ -867,6 +875,7 @@ export interface PairView extends SyncPair {
   inFlight: number;
   lastSynced: number | null; // ms epoch
   lastError: string | null;
+  unfinishedPaths?: string[];
 }
 
 // ---- On-demand virtual folders (Plan 9; mirrors src-tauri/src/virtualfs) ----
@@ -1349,7 +1358,8 @@ export interface LocalShell {
 /** Identifies one version of a file (built-in editor, Plan 37 Phase 3). */
 export interface FileStamp {
   size: number;
-  modified: number | null;
+  /** Opaque decimal timestamp. Local nanoseconds must round-trip without rounding. */
+  modified: string | null;
   etag: string | null;
 }
 

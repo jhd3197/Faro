@@ -53,6 +53,7 @@ import { useConnections } from "@/stores/connectionsStore";
 import { useIndex } from "@/stores/indexStore";
 import { useTransfers } from "@/stores/transfersStore";
 import { useLayout } from "@/stores/layoutStore";
+import { connectLinkTarget } from "@/lib/linkTarget";
 import {
   useSettings,
   APP_THEMES,
@@ -105,7 +106,7 @@ export function useCommands(): Command[] {
   const profiles = useConnections((s) => s.profiles);
   const activeSessionId = useConnections((s) => s.activeSessionId);
   const activeProfileId = useConnections((s) => s.activeProfileId);
-  const connect = useConnections((s) => s.connect);
+  const browseLocal = useLayout((s) => s.browseLocal);
   const disconnect = useConnections((s) => s.disconnect);
   const reconnect = useConnections((s) => s.reconnect);
 
@@ -221,7 +222,7 @@ export function useCommands(): Command[] {
       title: "CLIs…",
       group: "General",
       icon: <TerminalSquare size={14} />,
-      keywords: "cli command line tools aws gcloud azure az gh github tailscale doctl digitalocean hcloud hetzner render hubspot hs shopify cloudflared 1password bitwarden sign in login import",
+      keywords: "cli command line tools aws gcloud gwscli google workspace azure az gh github tailscale doctl digitalocean hcloud hetzner render hubspot hs shopify cloudflared 1password bitwarden sign in login import",
       run: () => openDialog("clis"),
     },
     {
@@ -768,10 +769,8 @@ export function useCommands(): Command[] {
       group: "Connection",
       icon: <Plug size={14} />,
       keywords: `${p.username} ${p.host} ${p.protocol}`,
-      enabled: activeProfileId !== p.id,
-      run: () => {
-        connect(p.id).catch(() => {});
-      },
+      enabled: activeProfileId !== p.id || browseLocal,
+      run: () => void connectLinkTarget({ profileId: p.id }),
     });
   }
 

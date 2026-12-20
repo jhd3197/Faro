@@ -7,6 +7,7 @@ import {
 import { baseName } from "@/lib/format";
 import { useTransfers } from "@/stores/transfersStore";
 import { useEditor } from "@/stores/editorStore";
+import { useSync } from "@/stores/syncStore";
 
 /** Rows shown before collapsing the rest into "…N more". */
 export const QUIT_LIST_LIMIT = 5;
@@ -36,6 +37,8 @@ export function QuitGate() {
   const answer = useRef<((quit: boolean) => void) | null>(null);
 
   useEffect(() => {
+    const offSync = addPendingSource(() => Object.values(useSync.getState().runningPlans)
+      .map((label) => ({ kind: "sync", label: `Syncing ${label}` })));
     const offTransfers = addPendingSource(runningTransfers);
     const offEdits = addPendingSource(openEdits);
     setCloseGate((items) => new Promise<boolean>((resolve) => {
@@ -45,6 +48,7 @@ export function QuitGate() {
     }));
     installCloseGuard();
     return () => {
+      offSync();
       offTransfers();
       offEdits();
       setCloseGate(null);
@@ -72,14 +76,19 @@ function QuitGateDialog({
   const panelRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
+  const [saving, setSaving] = useState(false);
+  const draft = pending.find((p) => p.kind === "draft");
   useDialog(panelRef, { onClose: () => onDecide(false), initialFocus: cancelRef });
 
-  const shown = pending.slice(0, QUIT_LIST_LIMIT);
+  const shown = (draft ? [draft, ...pending.filter((p) => p !== draft)] : pending).slice(0, QUIT_LIST_LIMIT);
   const more = pending.length - shown.length;
   const transfers = pending.filter((p) => p.kind === "transfer").length;
-  const edits = pending.length - transfers;
+  const edits = pending.filter((p) => p.kind === "edit").length;
+  const syncs = pending.filter((p) => p.kind === "sync").length;
   const what = [
+    draft ? "Your editor has unsaved changes" : "",
     transfers ? `${transfers} transfer${transfers === 1 ? "" : "s"} still running` : "",
+    syncs ? `${syncs} sync${syncs === 1 ? "" : "s"} in progress` : "",
     edits ? `${edits} file${edits === 1 ? "" : "s"} open for editing` : "",
   ].filter(Boolean).join(" and ");
 
@@ -103,8 +112,9 @@ function QuitGateDialog({
         </div>
         <div className="px-4 py-4">
           <p className="mb-3 text-[12.5px] leading-relaxed text-text-muted">
-            {what[0]?.toUpperCase()}{what.slice(1)}. Unfinished transfers can be resumed next time;
-            unsaved changes in open files won't be uploaded.
+            {what[0]?.toUpperCase()}{what.slice(1)}.
+            {transfers + syncs > 0 && " Quitting interrupts work in progress."}
+            {edits > 0 && " Changes in external editors may not be uploaded."}
           </p>
           <ul className="space-y-1" data-quit-list>
             {shown.map((p, i) => (
@@ -122,7 +132,7 @@ function QuitGateDialog({
             )}
           </ul>
         </div>
-        <div className="flex items-center justify-end gap-2 border-t border-border bg-bg-subtle px-4 py-3">
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border bg-bg-subtle px-4 py-3">
           <button
             ref={cancelRef}
             type="button"
@@ -134,11 +144,29 @@ function QuitGateDialog({
           <button
             type="button"
             data-quit-anyway
+            disabled={saving}
             onClick={() => onDecide(true)}
             className="rounded-md bg-danger px-3 py-1.5 text-xs font-medium text-white hover:opacity-90"
           >
-            Quit anyway
+            {draft ? "Discard and quit" : "Quit anyway"}
           </button>
+          {draft && (
+            <button
+              type="button"
+              data-quit-save
+              disabled={saving}
+              onClick={async () => {
+                setSaving(true);
+                const ok = await draft.save().catch(() => false);
+                // Cancel or Escape may have returned to the editor while
+                // saving. Never resolve a newer quit request with this one.
+                if (panelRef.current) onDecide(ok);
+              }}
+              className="btn-accent rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+            >
+              {saving ? "Saving…" : "Save and quit"}
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -868,7 +868,15 @@ impl HubSpotSession {
 /// scopes unlock: a scope the app lacks hides that root instead of failing
 /// connect. Connect only fails when *no* surface is usable.
 pub async fn hubspot_connect(profile: &ConnectionProfile) -> Result<HubSpotSession> {
-    let token = crate::credentials::get_secret(&credential_key(&profile.id))?
+    let token = crate::credentials::get_secret(&credential_key(&profile.id))?;
+    connect_with_secret(profile, token).await
+}
+
+pub(crate) async fn connect_with_secret(
+    profile: &ConnectionProfile,
+    token: Option<String>,
+) -> Result<HubSpotSession> {
+    let token = token
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
             anyhow!(

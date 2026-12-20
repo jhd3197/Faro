@@ -82,6 +82,7 @@ export {
 } from "./lib/fileOps";
 export {
   recordOp,
+  trashRecovery,
   undoLast,
   redoLast,
   peekUndo,

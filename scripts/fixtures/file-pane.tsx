@@ -6,6 +6,8 @@ import "../../src/styles.css";
 // A transport boundary with controllable response order. Tests mount the real
 // pane, breadcrumbs, history, selection and warnings; no component mocks.
 const requests: Array<{ path: string; session: string; kind: string; resolve: (value: any) => void; reject: (error: string) => void; done?: boolean }> = [];
+const transfers: string[][] = [];
+let selection: string[] = [];
 const request = (kind: string, session: string, path: string) => new Promise<any>((resolve, reject) => {
   requests.push({ kind, session, path, resolve, reject });
 });
@@ -27,7 +29,8 @@ function Fixture() {
   const [session, setSession] = useState<string | null>("ftp");
   const [legacy, setLegacy] = useState(false);
   Object.assign(window, { listingTest: {
-    requests, setPath, setSession, setLegacy,
+    requests, setPath, setSession, setLegacy, transfers,
+    get selection() { return selection; },
     resolve(index: number, entries: any[], skippedEntries = 0) {
       const r = requests[index];
       r.done = true;
@@ -37,7 +40,12 @@ function Fixture() {
   } });
   return <FileUiProvider fs={legacy ? legacyFs : fs} settings={settings}>
     <div style={{ height: "100vh" }} data-path={path} data-session={session}>
-      <FilePane paneId="test" title="Test" sessionId={session} path={path} onPathChange={setPath} />
+      <FilePane
+        paneId="test" title="Test" sessionId={session} path={path} onPathChange={setPath}
+        transferLabel="Download"
+        onTransfer={items => transfers.push(items.map(e => e.name))}
+        onSelectionChange={items => { selection = items.map(e => e.name); }}
+      />
     </div>
   </FileUiProvider>;
 }

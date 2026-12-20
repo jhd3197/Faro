@@ -5,8 +5,8 @@
 // Every inverse is guarded so an undo never costs the user work:
 // - a rename / move goes back only if the moved item is still there and the
 //   old name is free (never replaces anything);
-// - a copy is removed only if it is unchanged since it was made (size and
-//   modification time), otherwise the caller is asked first;
+// - undoing a copy asks before permanently deleting a folder or removing
+//   a file whose size or modification time changed or couldn't be checked;
 // - a new folder is removed only while it is empty;
 // - a trashed item comes back only if its old path is free.
 //
@@ -76,6 +76,8 @@ export interface UndoOutcome {
   /** Short sentence for a toast: "Undid rename a.txt → b.txt". */
   message: string;
   ok: boolean;
+  /** The user chose to keep the copies. No failure to report. */
+  canceled?: boolean;
   /** Folders whose listing changed, so panes showing them can reload. */
   touched: string[];
 }
@@ -134,15 +136,30 @@ export function canUndo(op: UndoOp): boolean {
   return true;
 }
 
-/** The stamp an entry should match to count as unchanged. Folders compare
- *  only their modification time: a folder's size is not its contents. */
+/** OS trash can accept an item without giving Faro a way to put it back. */
+export function trashRecovery(items: TrashedItem[], trashName: string) {
+  const manual = items.filter(i => !i.restore);
+  const available = items.length - manual.length;
+  return {
+    undoLabel: manual.length ? `Undo (${available} of ${items.length})` : "Undo",
+    instructions: manual.length ? manualRestore(manual, trashName) : "",
+  };
+}
+
+function manualRestore(items: TrashedItem[], trashName: string): string {
+  const what = items.length === 1 ? "this item" : "these items";
+  return `Open ${trashName} to restore ${what} manually.\n${items.map(i => i.path).join("\n")}`;
+}
+
+/** A stamp describes only the entry itself. A directory's timestamp cannot
+ *  tell us whether files inside it have been edited. */
 export function stampOf(e: DirEntry): Stamp {
   return { size: e.size, modified: e.modified, kind: e.kind };
 }
 export function unchanged(stamp: Stamp | null, now: DirEntry | undefined): boolean {
   if (!now) return false;
   if (!stamp) return false;
-  if (stamp.kind !== now.kind) return false;
+  if (stamp.kind !== now.kind || stamp.modified == null) return false;
   if (stamp.kind === "directory") return stamp.modified === now.modified;
   return stamp.size === now.size && stamp.modified === now.modified;
 }
@@ -216,9 +233,10 @@ export function resetUndo(): void {
 
 // ---- running ---------------------------------------------------------------
 
-type Ask = (question: string) => Promise<boolean>;
+type Ask = (question: string, permanent: boolean) => Promise<boolean>;
 
 interface Step {
+  canceled?: boolean;
   /** The part that succeeded, as an op for the other stack. Null: nothing did. */
   done: UndoOp | null;
   /** The part that could not run and stays where it was. Null: all ran. */
@@ -284,12 +302,14 @@ async function runPairs(
   return { ok, failed, problems };
 }
 
-async function removeCreated(r: UndoRunner, sid: SessionId, paths: string[]): Promise<{ ok: string[]; failed: string[]; problems: string[] }> {
+async function removeCreated(
+  r: UndoRunner, sid: SessionId, paths: string[], confirmedFolders: "trash" | ReadonlySet<string>
+): Promise<{ ok: string[]; failed: string[]; problems: string[] }> {
   const ok: string[] = [];
   const failed: string[] = [];
   const problems: string[] = [];
-  if (r.trash && r.canTrash?.(sid)) {
-    const res = await r.trash(sid, paths);
+  if (confirmedFolders === "trash") {
+    const res = await r.trash!(sid, paths);
     for (const t of res) {
       if (t.ok) ok.push(t.path);
       else {
@@ -301,9 +321,8 @@ async function removeCreated(r: UndoRunner, sid: SessionId, paths: string[]): Pr
   }
   for (const p of paths) {
     try {
-      const cache = new Map<string, DirEntry[] | null>();
-      const e = await findEntry(r, sid, p, cache);
-      await r.remove(sid, p, e?.kind === "directory");
+      // Never upgrade a file removal to recursive based on a later listing.
+      await r.remove(sid, p, confirmedFolders.has(p));
       ok.push(p);
     } catch (err) {
       failed.push(p);
@@ -337,24 +356,32 @@ async function invert(r: UndoRunner, e: UndoEntry, ask: Ask, trashName: string):
     case "copy": {
       const cache = new Map<string, DirEntry[] | null>();
       const present: CopyPair[] = [];
-      const changed: string[] = [];
+      const folders = new Set<string>();
+      let changed = false;
       for (const p of e.pairs) {
         const now = await findEntry(r, sid, p.to, cache);
         if (!now) continue; // already gone: nothing to undo for it
         present.push(p);
-        if (!unchanged(p.stamp, now)) changed.push(leafName(p.to));
+        if (now.kind === "directory") folders.add(p.to);
+        if (!unchanged(p.stamp, now)) changed = true;
       }
       if (present.length === 0) {
         return { done: null, left: null, problems: ["the copies are already gone"], touched: [] };
       }
-      if (changed.length > 0) {
-        const where = r.canTrash?.(sid) ? `move them to ${trashName}` : "delete them permanently";
-        const yes = await ask(
-          `${changed.length === 1 ? changed[0] + " has" : changed.length + " copies have"} changed since the copy. Undo anyway and ${where}?`
-        );
-        if (!yes) return { done: null, left: e, problems: ["kept the changed copies"], touched: [] };
+      const paths = present.map((p) => p.to);
+      const permanent = !(r.trash && r.canTrash?.(sid));
+      if (changed || (permanent && folders.size > 0)) {
+        const copies = paths.length === 1 ? "this copy" : `these ${paths.length} copies`;
+        const warning = folders.size > 0
+          ? "Files inside may have changed since you copied them."
+          : "The copy may have changed.";
+        const question = permanent
+          ? `Permanently delete ${copies}${folders.size ? " and everything inside" : ""}?`
+          : `Move ${copies} to ${trashName}?`;
+        const yes = await ask(`${warning} ${question}\n\n${paths.join("\n")}`, permanent);
+        if (!yes) return { canceled: true, done: null, left: e, problems: [], touched: [] };
       }
-      const res = await removeCreated(r, sid, present.map((p) => p.to));
+      const res = await removeCreated(r, sid, paths, permanent ? folders : "trash");
       const okSet = new Set(res.ok);
       const failed = present.filter((p) => !okSet.has(p.to));
       return {
@@ -376,12 +403,18 @@ async function invert(r: UndoRunner, e: UndoEntry, ask: Ask, trashName: string):
     case "trash": {
       const withToken = e.items.filter((i) => i.restore);
       if (!r.restoreTrashed || withToken.length === 0) {
-        return { done: null, left: e, problems: ["these items can't be restored from here"], touched: [] };
+        return { done: null, left: null, problems: [], touched: [] };
       }
       const res = await r.restoreTrashed(sid, withToken.map((i) => i.restore!));
-      const okTokens = new Set(res.filter((x) => x.ok).map((x) => x.token));
-      const back = withToken.filter((i) => okTokens.has(i.restore!));
-      const stuck = withToken.filter((i) => !okTokens.has(i.restore!));
+      // Count a positive acknowledgement once, even for an incomplete or
+      // duplicated reply. Only failed requests can be retried through Undo.
+      const okTokens = new Set(res.filter(x => x.ok).map(x => x.token));
+      const back: TrashedItem[] = [];
+      const stuck: TrashedItem[] = [];
+      for (const item of withToken) {
+        if (okTokens.delete(item.restore!)) back.push(item);
+        else stuck.push(item);
+      }
       return {
         done: back.length ? { kind: "trash", items: back } : null,
         left: stuck.length ? { kind: "trash", items: stuck } : null,
@@ -483,6 +516,7 @@ async function step(
   } finally {
     running = false;
   }
+  if (res.canceled) return { ok: false, canceled: true, message: "Undo canceled", touched: [] };
   // Rewrite the stacks: what ran moves to the other stack, what didn't stays.
   if (dir === "undo") past.pop();
   else future.pop();
@@ -491,7 +525,7 @@ async function step(
     if (dir === "undo") past.push(kept);
     else future.push(kept);
   }
-  if (res.done) {
+  if (res.done && (dir === "undo" || canUndo(res.done))) {
     const moved = { ...res.done, id: nextId++, sessionId: entry.sessionId } as UndoEntry;
     if (dir === "undo") future.push(moved);
     else past.push(moved);
@@ -501,6 +535,28 @@ async function step(
   if (touched.length) for (const l of appliedListeners) l(touched, entry.sessionId);
 
   const verb = dir === "undo" ? "Undid" : "Redid";
+  if (entry.kind === "trash" && dir === "undo") {
+    const restored = res.done?.kind === "trash" ? res.done.items : [];
+    const returned = new Set(restored.map(i => i.path));
+    const remaining = entry.items.filter(i => !returned.has(i.path));
+    if (!remaining.length) {
+      const what = restored.length === 1 ? leafName(restored[0].path) : count(restored.length, "item");
+      return { ok: true, message: `Restored ${what} from ${trashName}`, touched };
+    }
+    const summary = `Restored ${restored.length} of ${entry.items.length} ${entry.items.length === 1 ? "item" : "items"}.`;
+    return {
+      ok: false,
+      message: [summary, firstProblem(res.problems), manualRestore(remaining, trashName)].filter(Boolean).join("\n"),
+      touched,
+    };
+  }
+  if (dir === "redo" && res.done?.kind === "trash") {
+    const { instructions } = trashRecovery(res.done.items, trashName);
+    const summary = res.left
+      ? `Moved ${count(res.done.items.length, "item")} to ${trashName}.`
+      : `${verb} ${label}`;
+    return { ok: !res.left, message: [summary, firstProblem(res.problems), instructions].filter(Boolean).join("\n"), touched };
+  }
   if (res.done && !res.left) return { ok: true, message: `${verb} ${label}`, touched };
   if (res.done && res.left) {
     return { ok: false, message: `${verb} part of ${label}. ${firstProblem(res.problems)}`, touched };

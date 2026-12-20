@@ -239,7 +239,7 @@ fn every_cli_is_registered_once_with_a_sign_in_or_none() {
     uniq.sort();
     uniq.dedup();
     assert_eq!(ids.len(), uniq.len());
-    for id in ["aws", "gcloud", "az", "gh", "tailscale", "doctl", "hcloud", "render", "hs", "shopify", "cloudflared", "op", "bw"] {
+    for id in ["aws", "gcloud", "gwscli", "az", "gh", "tailscale", "doctl", "hcloud", "render", "hs", "shopify", "cloudflared", "op", "bw"] {
         assert!(ids.contains(&id), "{id}");
         assert!(!specs::docs_url(id).is_empty(), "{id}");
     }
@@ -250,6 +250,76 @@ fn every_cli_is_registered_once_with_a_sign_in_or_none() {
         }
     }
     assert_eq!(specs::sign_in_display("aws", Some("client-a")).unwrap(), "aws sso login --profile client-a");
+}
+
+#[test]
+fn gwscli_is_found_dated_and_checked() {
+    // Recorded from gwscli 1.0.6 on Windows.
+    assert_eq!(managed_tools::plain_version("gwscli version 1.0.6.1026726559\n").as_deref(), Some("1.0.6.1026726559"));
+    let out = parse::gwscli_status(&ran(true, "No logged in user found.\n", ""));
+    assert_eq!(out.state, Some(CliState::SignedOut));
+    assert!(out.accounts.is_empty());
+    assert!(out.detail.unwrap().contains("gwscli auth setup"));
+
+    // Signed in: the scopes are URLs, the address is the account.
+    let c = parse::gwscli_status(&ran(true, "Logged in as: Ada Lovelace <ada@example.com>\nScopes:\n  https://www.googleapis.com/auth/drive.readonly\n  https://mail.google.com/\n", ""));
+    assert_eq!(c.state, Some(CliState::Ready));
+    assert_eq!(c.accounts[0].id, "ada@example.com");
+    // No profile scope: signed in, with no address to show.
+    let c = parse::gwscli_status(&ran(true, "Scopes:\n  https://www.googleapis.com/auth/drive.readonly\n", ""));
+    assert_eq!((c.state, c.accounts[0].label.as_str()), (Some(CliState::Ready), "Signed in"));
+    assert_eq!(parse::gwscli_status(&ran(false, "", "Error: token has expired")).state, Some(CliState::Expired));
+
+    assert_eq!(specs::gwscli_binary_url("windows", "x86_64").as_deref(), Some("https://dl.google.com/workspace-cli/windows/gwscli.exe"));
+    assert_eq!(specs::gwscli_binary_url("macos", "aarch64").as_deref(), Some("https://dl.google.com/workspace-cli/macos_silicon/gwscli"));
+    assert_eq!(specs::gwscli_binary_url("linux", "aarch64").as_deref(), Some("https://dl.google.com/workspace-cli/linux_arm64/gwscli"));
+    assert_eq!(specs::gwscli_binary_url("freebsd", "x86_64"), None);
+    assert!(specs::GWSCLI.feed.publish_date_only());
+    assert_eq!(specs::sign_in_display("gwscli", None).unwrap(), "gwscli auth login --bundle=readonly");
+}
+
+#[test]
+fn a_copy_written_before_the_current_build_came_out_is_behind() {
+    let published = managed_tools::http_date("Fri, 20 Nov 2026 23:23:14 GMT").unwrap();
+    assert_eq!(published.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_795_216_994);
+    assert!(managed_tools::http_date("yesterday").is_none());
+
+    let dir = std::env::temp_dir().join(format!("faro-published-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let copy = dir.join("gwscli");
+    std::fs::write(&copy, b"x").unwrap();
+    // Written just now: after that build, so it holds it (or a later one).
+    assert!(!managed_tools::older_than_published(&copy, published));
+    assert!(managed_tools::older_than_published(&copy, std::time::SystemTime::now() + std::time::Duration::from_secs(3600)));
+    assert!(!managed_tools::older_than_published(&dir.join("missing"), published));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Live, against Google's download and a real copy:
+/// `GWSCLI_LIVE=<path to gwscli> cargo test -p faro live_gwscli -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore]
+async fn live_gwscli_is_found_and_dated() {
+    let Some(real) = std::env::var_os("GWSCLI_LIVE").map(std::path::PathBuf::from) else { return };
+    let dir = std::env::temp_dir().join(format!("faro-gwscli-live-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let copy = dir.join(managed_tools::exe_name("gwscli"));
+    std::fs::copy(&real, &copy).unwrap();
+    let m = managed_tools::ToolManager::from_dir(&specs::GWSCLI, dir.clone());
+    let s = m.set_custom_path(Some(copy.display().to_string())).await.unwrap();
+    println!("version: {:?}", s.version);
+    assert!(s.version.is_some());
+
+    // Copied just now: it can't be behind Google's current build.
+    let s = m.check(&managed_tools::Installer::new(&specs::GWSCLI)).await;
+    println!("published: {:?}, behind: {}, message: {:?}", s.published, s.update_available, s.message);
+    assert!(s.published.is_some() && !s.update_available && !s.installable);
+
+    // The same copy as if it had been installed in 2023.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::File::options().write(true).open(&copy).unwrap().set_modified(old).unwrap();
+    assert!(m.status().await.update_available);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- discovery ------------------------------------------------------------------------

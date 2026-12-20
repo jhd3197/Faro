@@ -3,6 +3,8 @@ import { ArrowRight, ArrowLeft, ArrowLeftRight, Trash2, Plus } from "lucide-reac
 import { open } from "@tauri-apps/plugin-dialog";
 import { ipc } from "@/lib/ipc";
 import { useSync } from "@/stores/syncStore";
+import { useLayout } from "@/stores/layoutStore";
+import { useTransfers } from "@/stores/transfersStore";
 import { useConnections } from "@/stores/connectionsStore";
 import { relTime } from "@/lib/format";
 import { cn } from "@/lib/cn";
@@ -83,6 +85,7 @@ function pairStatus(pair: PairView): { tone: "ok" | "warn" | "bad" | "off" | "bu
   if (!pair.enabled) return { tone: "off", text: "Paused" };
   if (pair.state === "error") return { tone: "bad", text: "Error" };
   if (pair.mode === "onDemand") return { tone: "ok", text: "On demand" };
+  if (pair.state === "scanning") return { tone: "busy", text: "Scanning" };
   if (pair.state === "syncing")
     return { tone: "busy", text: `Syncing${pair.inFlight > 0 ? ` · ${pair.inFlight}` : ""}` };
   const live = pair.running || pair.state === "idle";
@@ -119,7 +122,7 @@ function PairRow({ pair }: { pair: PairView }) {
 
   const profile = profiles.find((p) => p.id === pair.profileId);
   const Arrow = pair.twoWay ? ArrowLeftRight : pair.direction === "localToRemote" ? ArrowRight : ArrowLeft;
-  const syncing = pair.state === "syncing";
+  const syncing = pair.state === "syncing" || pair.state === "scanning";
   const isOnDemand = pair.mode === "onDemand";
   const st = pairStatus(pair);
 
@@ -201,6 +204,20 @@ function PairRow({ pair }: { pair: PairView }) {
             <Note tone="danger">
               <span className="break-all">{pair.lastError}</span>
             </Note>
+          )}
+          {!!pair.unfinishedPaths?.length && (
+            <div className="flex items-start justify-between gap-2 text-xs">
+              <details className="min-w-0 flex-1">
+                <summary className="cursor-pointer">Unfinished files ({pair.unfinishedPaths.length})</summary>
+                <ul className="mt-1 max-h-36 overflow-auto break-all font-mono text-text-muted">
+                  {pair.unfinishedPaths.map(path => <li key={path}>{path}</li>)}
+                </ul>
+              </details>
+              <Btn size="sm" onClick={() => {
+                useTransfers.getState().setPanelOpen(true);
+                useLayout.getState().closeDialog();
+              }}>Show transfers</Btn>
+            </div>
           )}
           {conflictError && <Note tone="danger">{conflictError}</Note>}
           {showConflicts && (

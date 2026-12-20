@@ -13,6 +13,7 @@ import {
   Settings2,
 } from "lucide-react";
 import { useTransfers } from "@/stores/transfersStore";
+import { useSync } from "@/stores/syncStore";
 import { useLayout } from "@/stores/layoutStore";
 import { useSettings } from "@/stores/settingsStore";
 import { SETTINGS_ENTRY_POINTS } from "@/lib/settingsNav";
@@ -45,6 +46,7 @@ export function TransferQueue({ containerRef }: { containerRef: RefObject<HTMLEl
     move,
   } = useTransfers();
   const concurrency = useSettings((s) => s.transferConcurrency);
+  const runningPlans = useSync((s) => s.runningPlans);
 
   useEffect(() => {
     // Listeners first, so a failed initial load can't leave the queue deaf
@@ -138,7 +140,13 @@ export function TransferQueue({ containerRef }: { containerRef: RefObject<HTMLEl
       </div>
 
       <div className="flex-1 overflow-y-auto">
-        {transfers.length === 0 && (
+        {Object.entries(runningPlans).map(([id, label]) => (
+          <div key={id} role="status" data-sync-running className="flex items-center gap-2 border-b border-border px-3 py-2 text-xs">
+            <span className="shrink-0 font-medium text-accent">Sync in progress</span>
+            <span className="truncate text-text-muted" title={label}>{label}</span>
+          </div>
+        ))}
+        {transfers.length === 0 && !Object.keys(runningPlans).length && (
           <div className="flex flex-col items-center justify-center px-3 py-8 text-center anim-fade">
             <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-xl bg-bg-subtle text-text-dim">
               <ArrowDownUp size={16} />

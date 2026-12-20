@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager as _, State};
 use tokio::sync::Mutex;
 
@@ -125,11 +125,34 @@ pub enum Feed {
     /// Faro doesn't install this one (an MSI, an SDK bundle, a daemon, an
     /// npm package): it finds it, and the UI links the publisher's page.
     DetectOnly { install_url: &'static str },
+    /// Found, not installed, like [`Feed::DetectOnly`]: the publisher serves
+    /// one always-current binary per platform with no version list and no
+    /// checksum or signature, so Faro can't verify a download. The file's
+    /// `Last-Modified` still says when the current build came out, which is
+    /// enough to tell a person their copy is older.
+    Published {
+        install_url: &'static str,
+        /// The binary for an OS/arch (`std::env::consts` names).
+        binary_url: fn(os: &str, arch: &str) -> Option<String>,
+    },
 }
 
 impl Feed {
     pub fn installable(&self) -> bool {
-        !matches!(self, Feed::DetectOnly { .. })
+        matches!(self, Feed::GitHub { .. } | Feed::Signed { .. })
+    }
+
+    /// Where to get a tool Faro doesn't install.
+    pub fn install_url(&self) -> Option<&'static str> {
+        match self {
+            Feed::DetectOnly { install_url } | Feed::Published { install_url, .. } => Some(install_url),
+            _ => None,
+        }
+    }
+
+    /// The publisher only says when its current build came out.
+    pub fn publish_date_only(&self) -> bool {
+        matches!(self, Feed::Published { .. })
     }
 }
 
@@ -157,6 +180,23 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 
 fn version_key(v: &str) -> Vec<u64> {
     v.split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect()
+}
+
+/// An HTTP date: `Fri, 20 Nov 2026 23:23:14 GMT`.
+pub fn http_date(v: &str) -> Option<SystemTime> {
+    chrono::DateTime::parse_from_rfc2822(v.trim()).ok().map(SystemTime::from)
+}
+
+/// Whether a build published at `published` is newer than the copy at
+/// `path`. A copy is written when it is downloaded, so it's never older than
+/// the build it holds: one written before `published` holds an earlier build.
+pub fn older_than_published(path: &Path, published: SystemTime) -> bool {
+    std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|written| written < published)
+}
+
+/// `20 Nov 2026`.
+fn day(t: SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(t).format("%-d %b %Y").to_string()
 }
 
 // ---- Which copy runs ----------------------------------------------------------
@@ -196,7 +236,11 @@ pub struct ToolStatus {
     pub managed_path: String,
     /// Latest official release, once checked.
     pub latest: Option<String>,
-    /// The copy Faro runs is older than `latest`.
+    /// When the publisher's current build came out ("20 Nov 2026"), for a
+    /// tool whose publisher lists no versions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published: Option<String>,
+    /// The copy Faro runs is older than `latest` (or than `published`).
     pub update_available: bool,
     /// One line about the last action, for the UI.
     pub message: Option<String>,
@@ -472,11 +516,14 @@ pub struct Installer {
 impl Installer {
     pub fn new(spec: &'static ToolSpec) -> Self {
         let (api, base, key) = match &spec.feed {
-            Feed::GitHub { api, .. } => (*api, "", None),
-            Feed::Signed { check_url, download_base, key, .. } => (*check_url, *download_base, Some(key())),
-            Feed::DetectOnly { .. } => ("", "", None),
+            Feed::GitHub { api, .. } => (api.to_string(), "", None),
+            Feed::Signed { check_url, download_base, key, .. } => (check_url.to_string(), *download_base, Some(key())),
+            Feed::DetectOnly { .. } => (String::new(), "", None),
+            Feed::Published { binary_url, .. } => {
+                (binary_url(std::env::consts::OS, std::env::consts::ARCH).unwrap_or_default(), "", None)
+            }
         };
-        Self::with_urls(spec, api, base, key)
+        Self::with_urls(spec, &api, base, key)
     }
 
     pub fn with_urls(spec: &'static ToolSpec, api_url: &str, download_base: &str, key: Option<PgpKey>) -> Self {
@@ -543,10 +590,30 @@ impl Installer {
                 let file = path.rsplit('/').next().unwrap_or(&path).to_string();
                 Ok(Release { url: format!("{}/{path}", self.download_base), version, asset: file, check: Check::Signature })
             }
-            Feed::DetectOnly { install_url } => {
+            Feed::DetectOnly { install_url } | Feed::Published { install_url, .. } => {
                 bail!("Faro doesn't install {}; get it from {install_url}", self.spec.name)
             }
         }
+    }
+
+    /// When the publisher's current build came out: the `Last-Modified` of
+    /// its download, asked for without downloading it.
+    pub async fn published(&self) -> Result<SystemTime> {
+        let name = self.spec.name;
+        ensure!(!self.api_url.is_empty(), "{name} has no download for this machine");
+        let resp = self
+            .client
+            .head(&self.api_url)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .with_context(|| format!("couldn't reach the {name} download to look for a newer build"))?;
+        resp.headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .and_then(http_date)
+            .ok_or_else(|| anyhow!("the {name} download doesn't say when it was published"))
     }
 
     /// Stream `url` to `to`; returns the sha256 of what arrived.
@@ -623,7 +690,7 @@ impl Installer {
 // ---- One tool in the app ------------------------------------------------------------
 
 /// A `--version` answer: the path, its file time, and what it said.
-type VersionSeen = (PathBuf, Option<std::time::SystemTime>, Option<String>);
+type VersionSeen = (PathBuf, Option<SystemTime>, Option<String>);
 
 pub struct ToolManager {
     pub spec: &'static ToolSpec,
@@ -632,6 +699,8 @@ pub struct ToolManager {
     /// One install at a time.
     installing: Mutex<()>,
     latest: Mutex<Option<String>>,
+    /// When the publisher's current build came out ([`Feed::Published`]).
+    published: Mutex<Option<SystemTime>>,
     /// The last `--version` answer, by path and file time: some CLIs (az,
     /// gcloud) take seconds to say it, and the CLIs page lists them all.
     version_cache: std::sync::Mutex<Option<VersionSeen>>,
@@ -646,6 +715,7 @@ impl ToolManager {
             data_dir,
             installing: Mutex::new(()),
             latest: Mutex::new(None),
+            published: Mutex::new(None),
             version_cache: std::sync::Mutex::new(None),
         }
     }
@@ -678,16 +748,16 @@ impl ToolManager {
             _ => None,
         };
         let latest = self.latest.lock().await.clone();
+        let published = *self.published.lock().await;
+        let newer_build = matches!((&path, published), (Some(p), Some(at)) if older_than_published(p, at));
         ToolStatus {
             id: self.spec.id.to_string(),
             name: self.spec.name.to_string(),
             roles: self.spec.roles.to_vec(),
             installable: self.spec.feed.installable(),
-            install_url: match &self.spec.feed {
-                Feed::DetectOnly { install_url } => Some(install_url.to_string()),
-                _ => None,
-            },
-            update_available: matches!((&latest, &version), (Some(l), Some(v)) if is_newer(l, v)),
+            install_url: self.spec.feed.install_url().map(str::to_string),
+            update_available: newer_build || matches!((&latest, &version), (Some(l), Some(v)) if is_newer(l, v)),
+            published: published.map(day),
             source,
             path: path.map(|p| p.display().to_string()),
             version,
@@ -699,8 +769,18 @@ impl ToolManager {
     }
 
     /// Ask the publisher for the latest release, then report. A tool Faro
-    /// doesn't install just reports what is there.
+    /// doesn't install just reports what is there, after asking when its
+    /// current build came out if that is all the publisher says.
     pub async fn check(&self, installer: &Installer) -> ToolStatus {
+        if self.spec.feed.publish_date_only() {
+            let asked = installer.published().await;
+            if let Ok(at) = &asked {
+                *self.published.lock().await = Some(*at);
+            }
+            let mut s = self.status().await;
+            s.message = asked.err().map(|e| format!("{e:#}"));
+            return s;
+        }
         if !self.spec.feed.installable() {
             return self.status().await;
         }
@@ -757,9 +837,15 @@ impl ToolManager {
     }
 
     /// With a Faro-managed copy, look for an update and tell the UI if there
-    /// is one.
+    /// is one. The same for an installed copy of a tool whose publisher only
+    /// says when its current build came out.
     pub async fn check_on_launch(&self, app: &AppHandle, event: &str) {
-        if !self.managed_path().is_file() {
+        let watched = if self.spec.feed.publish_date_only() {
+            self.status().await.source != Source::Missing
+        } else {
+            self.managed_path().is_file()
+        };
+        if !watched {
             return;
         }
         let status = self.check(&Installer::new(self.spec)).await;

@@ -172,15 +172,16 @@ export const tauriFileSystem: FileSystemAdapter = {
 
   // Copy / paste / move confirmations and failures go to the toast stack.
   // Confirmations ("Copied 3 items") are ephemeral: they stay out of the
-  // notification centre and its unread count; failures are logged.
+  // notification centre. Keep failures and manual recovery instructions.
   notify: (message, variant = "success", action) => {
+    const [title, ...lines] = message.split("\n");
     useToasts.getState().push({
       variant,
-      title: message,
+      title,
+      message: lines.length ? lines.join("\n") : undefined,
       action: action ? { label: action.label, fileUndo: action.undoId } : undefined,
-      duration: variant === "error" ? 8000 : 3000,
-      log: variant === "error",
-      detail: variant === "error" ? message : undefined,
+      duration: variant === "error" || lines.length ? 8000 : 3000,
+      log: variant === "error" || lines.length > 0,
     });
   },
 

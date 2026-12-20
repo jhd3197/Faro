@@ -4,19 +4,20 @@ import { useConnections } from "@/stores/connectionsStore";
 import { useLayout } from "@/stores/layoutStore";
 import { toast } from "@/stores/toastStore";
 import { kindOf } from "./errors";
+import { connectForFiles, connectLinkTarget } from "./linkTarget";
 import { findSavedTarget, quickProfile, type QuickTarget } from "./quickConnect";
 
 export async function runQuickConnect(target: QuickTarget): Promise<void> {
   const conns = useConnections.getState();
   const saved = findSavedTarget(conns.profiles, target);
   if (saved) {
-    await conns.connect(saved.id).catch(() => {});
+    await connectLinkTarget({ profileId: saved.id });
     return;
   }
   const profile = quickProfile(target, crypto.randomUUID());
   await conns.saveProfile(profile);
   try {
-    await useConnections.getState().connect(profile.id);
+    await connectForFiles({ profileId: profile.id });
     toast.success("Connection saved", `${profile.name} is now in your connection list.`);
   } catch (e) {
     // A host that didn't connect is not kept.

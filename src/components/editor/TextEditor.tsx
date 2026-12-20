@@ -16,6 +16,7 @@ import { tags } from "@lezer/highlight";
 import { ExternalLink, GitCompare, Loader2, Save, X } from "lucide-react";
 import { ipc } from "@/lib/ipc";
 import { kindOf, messageOf } from "@/lib/errors";
+import { addPendingSource } from "@/lib/closeGuard";
 import { languageFor } from "@/lib/editorLang";
 import { baseName, fmtSize } from "@/lib/format";
 import { LOCAL_SESSION, type FileStamp, type SessionId } from "@/lib/types";
@@ -120,6 +121,7 @@ export default function TextEditor({ sessionId, path }: { sessionId: SessionId; 
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const writing = useRef(false);
   const [note, setNote] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [compare, setCompare] = useState<Compare | null>(null);
   const [askClose, setAskClose] = useState(false);
@@ -218,18 +220,25 @@ export default function TextEditor({ sessionId, path }: { sessionId: SessionId; 
 
   // ---- Save ----
   const save = useCallback(
-    async (force = false) => {
+    async (force = false): Promise<boolean> => {
       const v = view.current;
-      if (!v || saving) return;
+      if (!v || writing.current) return false;
+      writing.current = true;
       setSaving(true);
       setNote(null);
+      setAskClose(false);
       const doc = v.state.doc;
       try {
-        stamp.current = await ipc.editorWrite(sessionId, path, currentText(), stamp.current, force);
+        const nextStamp = await ipc.editorWrite(sessionId, path, currentText(), stamp.current, force);
+        if (view.current !== v) return false;
+        stamp.current = nextStamp;
         saved.current = doc;
-        setDirty(!v.state.doc.eq(doc));
+        const current = v.state.doc.eq(doc);
+        setDirty(!current);
+        if (current) setAskClose(false);
         setCompare(null);
-        setNote({ tone: "ok", text: "Saved" });
+        setNote(current ? { tone: "ok", text: "Saved" } : null);
+        return current;
       } catch (e) {
         if (kindOf(e) === "conflict") {
           // Show both versions rather than guess.
@@ -242,12 +251,14 @@ export default function TextEditor({ sessionId, path }: { sessionId: SessionId; 
         } else {
           setNote({ tone: "error", text: messageOf(e) });
         }
+        return false;
       } finally {
+        writing.current = false;
         setSaving(false);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sessionId, path, saving]
+    [sessionId, path]
   );
   const saveRef = useRef(save);
   saveRef.current = save;
@@ -255,20 +266,35 @@ export default function TextEditor({ sessionId, path }: { sessionId: SessionId; 
   // Auto-save a moment after typing stops. Never while two versions are
   // being compared: that needs a decision first.
   useEffect(() => {
-    if (!autoSave || !dirty || compare || saving) return;
+    if (!autoSave || !dirty || compare || saving || askClose || note?.tone === "error") return;
     const t = setTimeout(() => void saveRef.current(), 1500);
     return () => clearTimeout(t);
-  }, [autoSave, dirty, compare, saving, size, cursor]);
+  }, [autoSave, dirty, compare, saving, askClose, note, size, cursor]);
 
   // ---- Close guard ----
   useEffect(() => {
+    // Inspect the live document. React's last render can predate a keystroke
+    // or the completion of a write when a native close request arrives.
+    const pending = () => writing.current || !!(view.current && saved.current && !view.current.state.doc.eq(saved.current));
     useViewer.getState().setBeforeClose(() => {
-      if (!dirty) return true;
+      if (!pending()) return true;
       setAskClose(true);
       return false;
     });
-    return () => useViewer.getState().setBeforeClose(null);
-  }, [dirty]);
+    const removeDraft = addPendingSource(() => view.current && pending() ? [{
+      kind: "draft",
+      label: `Unsaved draft · ${name}`,
+      revision: view.current.state.doc,
+      save: async () => {
+        if (!pending()) return true;
+        return await saveRef.current() && !pending();
+      },
+    }] : []);
+    return () => {
+      removeDraft();
+      useViewer.getState().setBeforeClose(null);
+    };
+  }, [name]);
 
   const takeTheirs = () => {
     const v = view.current;
@@ -370,7 +396,7 @@ export default function TextEditor({ sessionId, path }: { sessionId: SessionId; 
         </button>
       </div>
 
-      {askClose && (
+      {askClose && dirty && !saving && (
         <div data-editor-ask-close className="flex shrink-0 items-center gap-2 border-b border-border bg-bg-subtle px-3 py-1.5 text-sm">
           <span className="min-w-0 flex-1">{name} has unsaved changes.</span>
           <Btn
@@ -378,8 +404,8 @@ export default function TextEditor({ sessionId, path }: { sessionId: SessionId; 
             variant="primary"
             data-editor-save-close
             onClick={() =>
-              void save().then(() => {
-                if (!compare) useViewer.getState().close(true);
+              void save().then((savedCurrent) => {
+                if (savedCurrent) useViewer.getState().close();
               })
             }
           >

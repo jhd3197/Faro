@@ -142,11 +142,18 @@ struct RuntimeStatus {
     /// ms epoch of the last successful reconcile, if any.
     last_synced: Option<i64>,
     last_error: Option<String>,
+    unfinished_paths: Vec<String>,
 }
 
 impl Default for RuntimeStatus {
     fn default() -> Self {
-        Self { state: PairState::Idle, in_flight: 0, last_synced: None, last_error: None }
+        Self {
+            state: PairState::Idle,
+            in_flight: 0,
+            last_synced: None,
+            last_error: None,
+            unfinished_paths: Vec::new(),
+        }
     }
 }
 
@@ -161,6 +168,7 @@ pub struct PairView {
     in_flight: u32,
     last_synced: Option<i64>,
     last_error: Option<String>,
+    unfinished_paths: Vec<String>,
 }
 
 // ---------- running task handle ----------
@@ -258,6 +266,7 @@ impl FolderSync {
                 in_flight: rt.in_flight,
                 last_synced: rt.last_synced,
                 last_error: rt.last_error,
+                unfinished_paths: rt.unfinished_paths,
                 pair,
             });
         }
@@ -438,31 +447,38 @@ async fn reconcile(
     session_id: &mut Option<String>,
 ) {
     let state = app.state::<AppState>();
-    set_state(app, status, PairState::Scanning, |_| {}).await;
+    {
+        let mut current = status.lock().await;
+        current.state = PairState::Scanning;
+        current.unfinished_paths.clear();
+        current.last_error = None;
+    }
+    let _ = app.emit("foldersync://changed", ());
+    let result = reconcile_inner(app, &state, pair, session_id, status).await;
+    if let Err(e) = &result {
+        // Reconnect on the next pass. Keep the previous success time.
+        *session_id = None;
+        tracing::warn!("folder sync '{}': {e:#}", pair.name);
+    }
+    finish_pass(&mut *status.lock().await, result);
+    let _ = app.emit("foldersync://changed", ());
+}
 
-    let result = reconcile_inner(app, &state, pair, session_id).await;
+fn finish_pass(status: &mut RuntimeStatus, result: Result<Option<String>>) {
+    status.in_flight = 0;
     match result {
         // `Some(warning)` = the reconcile completed, but the Mirror-delete guard
         // held some deletes back. Uploads still happened, so we report success
         // (Idle + last_synced) while surfacing the guard note in `last_error`.
         Ok(warning) => {
-            set_state(app, status, PairState::Idle, |s| {
-                s.in_flight = 0;
-                s.last_synced = Some(now_ms());
-                s.last_error = warning;
-            })
-            .await;
+            status.state = PairState::Idle;
+            status.last_synced = Some(now_ms());
+            status.last_error = warning;
+            status.unfinished_paths.clear();
         }
         Err(e) => {
-            // Drop the session so the next tick reconnects from scratch.
-            *session_id = None;
-            let msg = format!("{e:#}");
-            tracing::warn!("folder sync '{}': {msg}", pair.name);
-            set_state(app, status, PairState::Error, move |s| {
-                s.in_flight = 0;
-                s.last_error = Some(msg);
-            })
-            .await;
+            status.state = PairState::Error;
+            status.last_error = Some(format!("{e:#}"));
         }
     }
 }
@@ -475,6 +491,7 @@ async fn reconcile_inner(
     state: &AppState,
     pair: &SyncPair,
     session_id: &mut Option<String>,
+    status: &Mutex<RuntimeStatus>,
 ) -> Result<Option<String>> {
     // Delta-sync temp hygiene (Plan 23 Phase 3): a crash mid-delta can strand
     // `.faro-patch-*` / `.faro-new-*` / `.faro-delta-*.tmp` files next to the
@@ -533,6 +550,8 @@ async fn reconcile_inner(
     }
 
     let copies: Vec<String> = plan.copies.iter().map(|c| c.relative.clone()).collect();
+    status.lock().await.state = PairState::Syncing;
+    let _ = app.emit("foldersync://changed", ());
     let ids = crate::commands::execute_sync_plan(session, plan, &state.transfers, app)
         .await
         .context("executing sync")?;
@@ -541,41 +560,48 @@ async fn reconcile_inner(
     // still sees them as changed — otherwise a failed same-size edit would be
     // recorded as synced and never sent again.
     let unfinished = wait_for_transfers(state, &ids).await;
-    let not_synced: HashSet<String> = if unfinished.is_empty() {
-        HashSet::new()
-    } else {
-        copy_paths_for(state, &ids, &copies, &unfinished).await
-    };
+    let not_synced = unfinished_paths(&ids, &copies, &unfinished)?;
 
     // Record what the source looks like now, so the next reconcile compares
     // against reality rather than re-uploading (resume) and catches in-place
     // edits the live size/mtime diff would miss.
     snapshot_index(&state.db, &pair.id, &source_tree, &index, &not_synced);
-    Ok(warning)
+    if !not_synced.is_empty() {
+        let mut paths: Vec<_> = not_synced.into_iter().collect();
+        paths.sort();
+        status.lock().await.unfinished_paths = paths;
+    }
+    one_way_result(ids.len(), unfinished.len(), warning)
 }
 
-/// The relative paths (from `copies`) whose transfer is in `unfinished`. A
-/// transfer row's source path ends with its relative path, which is how the
-/// two are matched; when in doubt every copy counts as unfinished (the cost is
-/// one re-check next pass, never a lost edit).
-async fn copy_paths_for(
-    state: &AppState,
+// execute_sync_plan returns one id per copy, in plan order. Use that mapping
+// even if a transfer row vanished or two paths share a suffix.
+fn unfinished_paths(
     ids: &[String],
     copies: &[String],
     unfinished: &HashSet<String>,
-) -> HashSet<String> {
-    let mut sources = Vec::new();
-    for id in ids.iter().filter(|id| unfinished.contains(*id)) {
-        match state.transfers.snapshot(id).await {
-            Some(t) => sources.push(t.source.replace('\\', "/")),
-            None => return copies.iter().cloned().collect(),
-        }
-    }
-    copies
+) -> Result<HashSet<String>> {
+    anyhow::ensure!(
+        ids.len() == copies.len(),
+        "Incomplete sync transfer list. Run Sync now to retry."
+    );
+    Ok(ids
         .iter()
-        .filter(|rel| sources.iter().any(|src| src.ends_with(&format!("/{rel}"))))
-        .cloned()
-        .collect()
+        .zip(copies)
+        .filter(|(id, _)| unfinished.contains(*id))
+        .map(|(_, path)| path.clone())
+        .collect())
+}
+
+fn one_way_result(total: usize, unfinished: usize, warning: Option<String>) -> Result<Option<String>> {
+    if unfinished > 0 {
+        let extra = warning.map(|w| format!(" {w}")).unwrap_or_default();
+        let complete = total - unfinished;
+        anyhow::bail!(
+            "Sync incomplete. {complete} complete, {unfinished} of {total} unfinished. Use Sync now to retry.{extra}"
+        );
+    }
+    Ok(warning)
 }
 
 /// Persist the current source tree into `sync_state`: upsert a row per file and
@@ -686,42 +712,33 @@ async fn ensure_session(
 async fn wait_for_transfers(state: &AppState, ids: &[String]) -> HashSet<String> {
     let start = std::time::Instant::now();
     loop {
-        let mut remaining = 0u32;
-        let mut unfinished = HashSet::new();
+        let mut statuses = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(t) = state.transfers.snapshot(id).await {
-                match t.status {
-                    TransferStatus::Queued | TransferStatus::Transferring | TransferStatus::Paused => {
-                        remaining += 1;
-                        unfinished.insert(id.clone());
-                    }
-                    TransferStatus::Done | TransferStatus::Skipped => {}
-                    _ => {
-                        unfinished.insert(id.clone());
-                    }
-                }
-            } else { unfinished.insert(id.clone()); }
+            statuses.push((id, state.transfers.snapshot(id).await.map(|t| t.status)));
         }
-        if remaining == 0 || start.elapsed() > TRANSFER_WAIT_CAP {
+        if let Some(unfinished) = transfer_outcome(statuses, start.elapsed()) {
             return unfinished;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
 
-/// Update status, run a mutator, and emit a change event so the UI refreshes.
-async fn set_state(
-    app: &AppHandle,
-    status: &Arc<Mutex<RuntimeStatus>>,
-    state: PairState,
-    mutate: impl FnOnce(&mut RuntimeStatus),
-) {
-    {
-        let mut s = status.lock().await;
-        s.state = state;
-        mutate(&mut s);
+/// None means we still have time to wait. A missing row is never proof
+/// that a copy succeeded, even if the other transfers all finished.
+fn transfer_outcome<'a>(
+    statuses: impl IntoIterator<Item = (&'a String, Option<TransferStatus>)>,
+    elapsed: Duration,
+) -> Option<HashSet<String>> {
+    use TransferStatus::*;
+    let mut unfinished = HashSet::new();
+    for (id, status) in statuses {
+        match status {
+            Some(Done | Skipped) => continue,
+            Some(Queued | Transferring | Paused) if elapsed < TRANSFER_WAIT_CAP => return None,
+            _ => { unfinished.insert(id.clone()); }
+        }
     }
-    let _ = app.emit("foldersync://changed", ());
+    Some(unfinished)
 }
 
 // ---------- safety: exclude patterns + Mirror-delete guard ----------
@@ -842,9 +859,52 @@ fn glob_rec(p: &[u8], t: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{apply_safety, is_excluded, sweep_delta_temps, SyncMode, SyncPair};
+    use super::{finish_pass, one_way_result, unfinished_paths, PairState, RuntimeStatus};
+    use super::{transfer_outcome, TransferStatus::*, TRANSFER_WAIT_CAP};
     use crate::sync::{self, SyncDirection, SyncStrategy};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn incomplete_one_way_pass_keeps_the_last_success_and_failed_paths() {
+        let ids = ["ok", "failed", "canceled"].map(String::from);
+        let paths = ["a", "sub/a", "b"].map(String::from);
+        let statuses = ids.iter().zip([Some(Done), Some(Error), Some(Canceled)]);
+        let unfinished = transfer_outcome(statuses, std::time::Duration::ZERO).unwrap();
+        let retry = unfinished_paths(&ids, &paths, &unfinished).unwrap();
+        assert_eq!(retry, paths[1..].iter().cloned().collect());
+        assert!(unfinished_paths(&ids[..2], &paths, &unfinished).is_err());
+        let mut status = RuntimeStatus {
+            last_synced: Some(42),
+            unfinished_paths: paths[1..].to_vec(),
+            ..Default::default()
+        };
+        finish_pass(&mut status, one_way_result(3, retry.len(), None));
+        assert_eq!(status.state, PairState::Error);
+        assert_eq!(status.last_synced, Some(42));
+        assert_eq!(status.unfinished_paths, paths[1..]);
+        assert!(status.last_error.as_ref().unwrap().contains("2 of 3"));
+        finish_pass(&mut status, one_way_result(2, 0, None));
+        assert_eq!(status.state, PairState::Idle);
+        assert!(status.last_synced.unwrap() > 42);
+        assert_eq!(status.last_error, None);
+        assert!(status.unfinished_paths.is_empty());
+    }
+
+    #[test]
+    fn unfinished_at_timeout_does_not_turn_a_guard_warning_into_success() {
+        let ids = ["paused", "queued", "copying", "missing"].map(String::from);
+        let statuses = ids.iter().zip([Some(Paused), Some(Queued), Some(Transferring), None]);
+        assert!(transfer_outcome(statuses.clone(), std::time::Duration::ZERO).is_none());
+        let unfinished = transfer_outcome(statuses, TRANSFER_WAIT_CAP).unwrap();
+        assert_eq!(unfinished.len(), ids.len());
+        let mut status = RuntimeStatus::default();
+        let outcome = one_way_result(ids.len(), unfinished.len(), Some("Mirror guard".into()));
+        finish_pass(&mut status, outcome);
+        assert_eq!(status.state, PairState::Error);
+        assert_eq!(status.last_synced, None);
+        assert!(status.last_error.unwrap().contains("Mirror guard"));
+    }
 
     fn ex(rel: &str, pats: &[&str]) -> bool {
         let pats: Vec<String> = pats.iter().map(|s| s.to_string()).collect();

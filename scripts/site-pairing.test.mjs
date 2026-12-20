@@ -10,14 +10,13 @@ test('per-site navigation pairing and asynchronous isolation', { timeout: 180000
     .find(p => p && existsSync(p));
   assert.ok(executablePath, 'Install Chrome/Chromium or set CHROME_PATH');
   const server = await createServer({ mode: 'mock', cacheDir: 'node_modules/.vite-site-pairing-test',
-    server: { host: '127.0.0.1', port: 0, strictPort: false } });
+    server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false, watch: null } });
   let browser;
   try {
     await server.listen();
     browser = await puppeteer.launch({ executablePath, headless: true, args: ['--no-sandbox'] });
-    const page = await browser.newPage();
+    let page;
     const errors = [];
-    page.on('pageerror', e => errors.push(e.message));
     const url = `http://127.0.0.1:${server.httpServer.address().port}/scripts/fixtures/site-pairing.html`;
     const frame = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     const flush = () => page.evaluate(() => window.pairTest.useSites.getState().flushNavigation());
@@ -26,9 +25,20 @@ test('per-site navigation pairing and asynchronous isolation', { timeout: 180000
       return { local: h.localPath, remote: h.remotePath, enabled: h.enabled, hint: h.hint };
     });
     const load = async (clear = true, beforeMount) => {
-      await page.goto(url);
+      // A fresh tab starts with empty sessionStorage, without loading the whole
+      // fixture twice. Only restart cases should reuse the tab and its settings.
+      if (clear) {
+        await page?.close();
+        page = await browser.newPage();
+        page.on('pageerror', e => errors.push(e.message));
+        page.on('requestfailed', request => {
+          if (request.resourceType() === 'script') t.diagnostic(`${request.url()} failed: ${request.failure()?.errorText}`);
+        });
+        await page.goto(url);
+      } else {
+        await page.reload();
+      }
       await page.waitForFunction(() => !!window.pairTest);
-      if (clear) { await page.evaluate(() => sessionStorage.clear()); await page.reload(); await page.waitForFunction(() => !!window.pairTest); }
       if (beforeMount) await page.evaluate(beforeMount);
       await page.evaluate(() => window.pairTest.mount());
       await page.waitForFunction(() => window.pairTest.useSites.getState().loaded);

@@ -101,6 +101,16 @@ test("CLIs page", { timeout: 240000 }, async () => {
     await page.waitForFunction(() => window.__demo.cliCalls.some((c) => c.cmd === "cli_check" && c.args.id === "gh"));
     await shot("cli-hub");
 
+    // --- A found CLI whose publisher has a newer build says so, with links.
+    await click("[data-testid='cli-list'] [data-cli='gwscli']");
+    await page.waitForSelector("[data-testid='cli-detail'][data-cli='gwscli'] [data-testid='cli-update']");
+    const update = await text("[data-testid='cli-update']");
+    assert.match(update, /newer Google Workspace CLI build came out on 20 Nov 2026/);
+    assert.match(update, /What's new/);
+    assert.match(update, /Get it/);
+    await shot("cli-gwscli-update");
+    await click("[data-testid='cli-list'] [data-cli='aws']");
+
     // --- Detail: accounts, consent, and the backlink to the connection.
     await page.waitForSelector("[data-testid='cli-detail'][data-cli='aws']");
     const accounts = await text("[data-testid='cli-accounts']");

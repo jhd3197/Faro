@@ -98,6 +98,34 @@ pub async fn aws_check(wanted: &BTreeSet<String>) -> anyhow::Result<Checked> {
     Ok(Checked { state: Some(state), detail: accounts.iter().find(|a| a.state == state && state.is_problem()).and_then(|a| a.detail.clone()), accounts })
 }
 
+// ---- gwscli ---------------------------------------------------------------------------
+
+/// `gwscli auth status`. Signed out it still exits 0 and says "No logged in
+/// user found."; signed in it lists the granted scopes, and the profile's
+/// email when the profile scope was granted.
+pub fn gwscli_status(ran: &Ran) -> Checked {
+    const SETUP: &str = "Nobody is signed in to Google Workspace CLI. It needs a Google OAuth client of your own first: follow Docs, run `gwscli auth setup`, then click Sign in (runs `gwscli auth login --bundle=readonly`).";
+    if !ran.ok {
+        let state = classify_failure(&ran.both());
+        let detail = if state == CliState::SignedOut { Some(SETUP.to_string()) } else { state_detail("gwscli", state) };
+        return Checked { state: Some(state), accounts: Vec::new(), detail };
+    }
+    if ran.stdout.trim().is_empty() || ran.stdout.to_ascii_lowercase().contains("no logged in user") {
+        return Checked { state: Some(CliState::SignedOut), accounts: Vec::new(), detail: Some(SETUP.to_string()) };
+    }
+    // An address, not a scope URL such as `https://mail.google.com/`.
+    let email = ran
+        .stdout
+        .split(|c: char| c.is_whitespace() || "\"'<>(),;".contains(c))
+        .map(|w| w.trim_end_matches('.'))
+        .find(|w| w.len() <= 254 && !w.contains('/') && w.split_once('@').is_some_and(|(user, host)| !user.is_empty() && host.contains('.')));
+    let accounts = vec![match email {
+        Some(e) => account(e, e, CliState::Ready, true),
+        None => account("default", "Signed in", CliState::Ready, true),
+    }];
+    Checked { state: Some(CliState::Ready), accounts, detail: None }
+}
+
 // ---- gcloud ---------------------------------------------------------------------------
 
 /// `gcloud auth list --format=json`: `[{account, status: "ACTIVE"}]`.

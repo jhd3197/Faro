@@ -517,11 +517,18 @@ fn urlenc(s: &str) -> String {
 /// `GET /WhoAmI` so a bad credential or missing application user fails at
 /// connect, not on first browse.
 pub async fn dynamics_connect(profile: &ConnectionProfile) -> Result<DynamicsSession> {
+    let secret = crate::credentials::get_secret(&credential_key(&profile.id))?;
+    connect_with_secret(profile, secret, false).await
+}
+
+pub(crate) async fn connect_with_secret(
+    profile: &ConnectionProfile,
+    secret: Option<String>,
+    temporary: bool,
+) -> Result<DynamicsSession> {
     let host = org_host(profile)?;
 
-    let (auth, tenant) = match crate::credentials::get_secret(&credential_key(&profile.id))?
-        .filter(|s| !s.trim().is_empty())
-    {
+    let (auth, tenant) = match secret.filter(|s| !s.trim().is_empty()) {
         // Client credentials (app registration + application user). The blob
         // splits on the first two colons only, so a secret containing ':'
         // still parses.
@@ -564,13 +571,14 @@ pub async fn dynamics_connect(profile: &ConnectionProfile) -> Result<DynamicsSes
                      mode)."
                 )
             })?;
+            let config = dynamics_config(&host);
+            let token = if temporary {
+                RefreshingToken::temporary(config, tokens)
+            } else {
+                RefreshingToken::new(DYNAMICS_TOKEN_SERVICE, &profile.id, config, tokens)
+            };
             (
-                Auth::Delegated(RefreshingToken::new(
-                    DYNAMICS_TOKEN_SERVICE,
-                    &profile.id,
-                    dynamics_config(&host),
-                    tokens,
-                )),
+                Auth::Delegated(token),
                 // The delegated token endpoint is tenant-agnostic (`common`).
                 "common".to_string(),
             )

@@ -1,8 +1,69 @@
 //! Connection checks use the real route and trust prompts. Reports contain
 //! controlled descriptions only: never backend error strings, hosts or secrets.
 use crate::profiles::{ConnectionProfile, JumpVia};
+use crate::session::{dynamics, hubspot, shopify, wordpress, Session};
 use serde::Serialize;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Only accepted by diagnose_connection. Keep the editor's draft separate
+/// from saved profiles, reports, and the sessions used for real transfers.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DiagnosticCredential {
+    ApiKey { value: String },
+    DynamicsDelegated,
+}
+
+fn diagnostic_secret(
+    protocol: &str,
+    credential: Option<DiagnosticCredential>,
+    saved: impl FnOnce() -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<Option<String>> {
+    match credential {
+        None => saved(),
+        Some(DiagnosticCredential::ApiKey { value }) if !value.trim().is_empty() => Ok(Some(value)),
+        // Ignore an existing client credential without clearing it from the keychain.
+        Some(DiagnosticCredential::DynamicsDelegated) if protocol == "dynamics" => Ok(None),
+        Some(_) => anyhow::bail!("Invalid diagnostic credential for this connection"),
+    }
+}
+
+/// The four API-backed providers can test a draft without registering a live
+/// session. Other protocols use the usual prompt handling and need disconnect.
+async fn open_destination(
+    profile: ConnectionProfile,
+    credential: Option<DiagnosticCredential>,
+    app: tauri::AppHandle,
+    state: &crate::AppState,
+) -> anyhow::Result<(Arc<Session>, Option<String>)> {
+    let secret = |key: fn(&str) -> String| {
+        diagnostic_secret(&profile.protocol, credential, || {
+            crate::credentials::get_secret(&key(&profile.id))
+        })
+    };
+    let session = match profile.protocol.as_str() {
+        "shopify" => Session::Shopify(Arc::new(
+            shopify::connect_with_secret(&profile, secret(shopify::credential_key)?).await?,
+        )),
+        "hubspot" => Session::HubSpot(Arc::new(
+            hubspot::connect_with_secret(&profile, secret(hubspot::credential_key)?).await?,
+        )),
+        "wordpress" => Session::WordPress(Arc::new(
+            wordpress::connect_with_secret(&profile, secret(wordpress::credential_key)?).await?,
+        )),
+        "dynamics" => Session::Dynamics(Arc::new(
+            dynamics::connect_with_secret(&profile, secret(dynamics::credential_key)?, true).await?,
+        )),
+        _ => {
+            let id = state.sessions.connect(profile, app).await?;
+            let session = state.sessions.get(&id).await
+                .ok_or_else(|| anyhow::anyhow!("connection closed"))?;
+            return Ok((session, Some(id)));
+        }
+    };
+    Ok((Arc::new(session), None))
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -163,6 +224,7 @@ fn gateways(
 
 pub async fn run(
     profile: ConnectionProfile,
+    credential: Option<DiagnosticCredential>,
     app: tauri::AppHandle,
     state: &crate::AppState,
 ) -> DiagnosticReport {
@@ -255,11 +317,11 @@ pub async fn run(
     }
     let started = Instant::now();
     let requested_path = profile.default_remote_path.clone();
-    let connected = state.sessions.connect(profile, app).await;
-    let id = match connected {
-        Ok(id) => {
+    let connected = open_destination(profile, credential, app, state).await;
+    let (session, registered_id) = match connected {
+        Ok(connection) => {
             report.record("Destination connection and sign-in", started, Ok(()));
-            id
+            connection
         }
         Err(e) => {
             report.record("Destination connection and sign-in", started, Err(e));
@@ -267,33 +329,46 @@ pub async fn run(
         }
     };
     let started = Instant::now();
-    let result = match state.sessions.get(&id).await {
-        Some(session) => {
-            let path = requested_path.unwrap_or_else(|| match session.as_ref() {
-                crate::session::Session::Agent(agent) => agent.system_info.home_dir.clone(),
-                _ if matches!(session.protocol(), "sftp" | "ssh" | "") => ".".into(),
-                _ => "/".into(),
-            });
-            match tokio::time::timeout(
-                Duration::from_secs(30),
-                crate::commands::fs_for_session(&session).list_dir(&path),
-            )
-            .await
-            {
-                Ok(result) => result.map(|_| ()),
-                Err(_) => Err(anyhow::anyhow!("folder access timeout")),
-            }
-        }
-        None => Err(anyhow::anyhow!("connection closed")),
+    let path = requested_path.unwrap_or_else(|| match session.as_ref() {
+        Session::Agent(agent) => agent.system_info.home_dir.clone(),
+        _ if matches!(session.protocol(), "sftp" | "ssh" | "") => ".".into(),
+        _ => "/".into(),
+    });
+    let result = match tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::commands::fs_for_session(&session).list_dir(&path),
+    )
+    .await
+    {
+        Ok(result) => result.map(|_| ()),
+        Err(_) => Err(anyhow::anyhow!("folder access timeout")),
     };
     report.ok = report.record("Starting folder access", started, result);
-    let _ = state.sessions.disconnect(&id).await;
+    if let Some(id) = registered_id {
+        let _ = state.sessions.disconnect(&id).await;
+    }
     report
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn draft_keys_and_delegated_mode_never_touch_the_saved_api_key() {
+        for protocol in ["shopify", "wordpress", "hubspot", "dynamics"] {
+            let draft = serde_json::from_str(r#"{"kind":"apiKey","value":"draft"}"#).unwrap();
+            let key = diagnostic_secret(protocol, Some(draft), || panic!("read saved key")).unwrap();
+            assert_eq!(key.as_deref(), Some("draft"));
+            let unchanged = diagnostic_secret(protocol, None, || Ok(Some("saved".into()))).unwrap();
+            assert_eq!(unchanged.as_deref(), Some("saved"));
+        }
+        let delegated = serde_json::from_str(r#"{"kind":"dynamicsDelegated"}"#).unwrap();
+        let key = diagnostic_secret("dynamics", Some(delegated), || panic!("read client key")).unwrap();
+        assert!(key.is_none());
+        let empty = DiagnosticCredential::ApiKey { value: String::new() };
+        assert!(diagnostic_secret("dynamics", Some(empty), || panic!("read client key")).is_err());
+    }
+
     #[test]
     fn diagnostics_never_copy_private_error_details() {
         for error in [

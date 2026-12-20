@@ -293,7 +293,7 @@ test("file clipboard, drag-to-move and delete in the app", { timeout: 300_000, s
     await t.test("delete confirmation counts by type, names a single item in bold", async () => {
       await select("src", "uploads", "server (2).js", "package (2).json", "README (2).md");
       await page.keyboard.press("Delete");
-      await page.waitForSelector('[role="dialog"]');
+      await page.waitForSelector('[role="dialog"]:focus-within', { visible: true });
       assert.equal(await page.$eval('[role="dialog"] [id]', (e) => e.textContent), "Delete 2 folders and 3 files?");
       const btn = await page.$$eval('[role="dialog"] button', (b) => b.map((x) => [x.textContent, x.className]));
       assert.match(btn.find(([t]) => t === "Delete")[1], /bg-danger/, "red Delete button");
@@ -343,10 +343,11 @@ test("file clipboard, drag-to-move and delete in the app", { timeout: 300_000, s
       // Properties spells the size out too.
       await page.click(row("package.json"));
       await page.keyboard.press("Space");
-      await page.waitForSelector('[role="dialog"]');
+      await page.waitForSelector('[role="dialog"]:focus-within', { visible: true });
       assert.match(await page.$eval('[role="dialog"]', (e) => e.textContent), /1,842 bytes/);
       await shot("properties-exact-bytes");
       await page.keyboard.press("Escape");
+      await page.waitForSelector('[role="dialog"]', { hidden: true });
     });
 
     await t.test("Paste in the other pane becomes a transfer", async () => {

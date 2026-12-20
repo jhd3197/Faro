@@ -125,8 +125,10 @@ test("opening an AI agent on a connection", { timeout: 300_000, skip: !CHROME &&
       const text = await page.$eval('[data-testid="confirm-dialog"]', (e) => e.textContent);
       assert.match(text, /Open Claude Code on /);
       assert.match(text, /Nothing is installed on the server/);
+      // useDialog moves focus on the next frame. Until then Escape goes
+      // to the previous control instead of the confirmation.
+      await page.waitForSelector('[data-testid="confirm-dialog"]:focus-within', { visible: true, timeout: 5_000 });
       await page.keyboard.press("Escape");
-      // The dialog fades out; on a slow runner it outlives a fixed pause.
       await page.waitForSelector('[data-testid="confirm-dialog"]', { hidden: true, timeout: 5_000 });
       assert.deepEqual(await agentTabs(), []);
       const allowed = await demo((id) => window.__demo.useBridge.getState().status.enabledSessions.includes(id), sid);

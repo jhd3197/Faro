@@ -11,10 +11,7 @@ import { InlineRename } from "@faro/file-ui";
 import { useKeyOf } from "@/lib/keybindings";
 import { keyCombo } from "@/lib/shortcuts";
 import { isClipped } from "@/lib/truncation";
-
-let navigation = 0;
-/** A parent/local click cancels any pending site navigation. */
-export function leaveSiteNavigation() { navigation++; }
+import { beginFileNavigation } from "@/lib/linkTarget";
 
 export function ServerSites({ profileId, serverName, expanded, onMenuChange }: {
   profileId: string;
@@ -35,11 +32,11 @@ export function ServerSites({ profileId, serverName, expanded, onMenuChange }: {
   const [menu, setMenu] = useState<{ x: number; y: number; site: SiteShortcut } | null>(null);
   const closeMenu = () => { setMenu(null); onMenuChange(false); };
   const openSite = async (site: SiteShortcut, home = false) => {
-    const intent = ++navigation;
+    const current = beginFileNavigation();
     setOpening(site.id);
     try {
       await useConnections.getState().connect(profileId, { focus: false });
-      if (intent !== navigation || !useSites.getState().sites.some(s => s.id === site.id)) return;
+      if (!current() || !useSites.getState().sites.some(s => s.id === site.id)) return;
       const session = useConnections.getState().sessions.find(s => s.profileId === profileId);
       if (!session) return;
       useSites.getState().select(profileId, site.id);

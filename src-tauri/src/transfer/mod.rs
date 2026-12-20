@@ -29,6 +29,7 @@ mod verify;
 pub mod manifest;
 
 pub use partfile::is_part_file;
+pub(crate) use verify::local_sha256;
 use speed::Live;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]

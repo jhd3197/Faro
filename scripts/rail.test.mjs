@@ -245,21 +245,15 @@ test("the rail in the app", { timeout: 300_000, skip: !CHROME && "no Chrome/Edge
       const texts = (await menuItems()).map((i) => i.text);
       assert.equal(texts.at(-1), "Delete (4)…");
       await clickItem("Delete (4)");
-      // On a slow runner the click has now and then been lost before the
-      // dialog opened; open the menu again and click once more if so.
-      const asked = () => page.waitForSelector('[role="dialog"]', { timeout: 5_000 }).then(() => true, () => false);
-      if (!(await asked())) {
-        if (!(await page.$('[role="menu"]'))) {
-          await page.click(header, { button: "right" });
-          await page.waitForSelector('[role="menu"]');
-        }
-        await clickItem("Delete (4)");
-      }
-      await page.waitForSelector('[role="dialog"]');
-      const msg = await page.$eval('[role="dialog"]', (d) => d.textContent);
+      // useDialog moves focus on the next frame. Earlier Escape presses
+      // reach the rail and clear its selection instead of closing the dialog.
+      const dialog = '[data-testid="confirm-dialog"]';
+      await page.waitForSelector(dialog + ":focus-within", { visible: true });
+      const msg = await page.$eval(dialog, (d) => d.textContent);
       assert.match(msg, /Delete 4 connections/);
       await page.keyboard.press("Escape");
-      await page.waitForSelector('[role="dialog"]', { hidden: true });
+      await page.waitForSelector(dialog, { hidden: true });
+      assert.deepEqual((await selectedIds()).sort(), ["p-api", "p-cdn", "p-ftp", "p-s3"]);
       await page.keyboard.press("Escape");
       assert.deepEqual(await selectedIds(), []);
     });

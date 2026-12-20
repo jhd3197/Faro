@@ -25,7 +25,9 @@ pub const MAX_BYTES: u64 = 5 * 1024 * 1024;
 #[serde(rename_all = "camelCase")]
 pub struct FileStamp {
     pub size: u64,
-    pub modified: Option<i64>,
+    /// Opaque decimal text. Local nanoseconds exceed JavaScript's safe integer
+    /// range, and the webview must send the exact value back on save.
+    pub modified: Option<String>,
     pub etag: Option<String>,
 }
 
@@ -33,7 +35,7 @@ impl From<(u64, Option<i64>, Option<String>)> for FileStamp {
     fn from((size, modified, etag): (u64, Option<i64>, Option<String>)) -> Self {
         Self {
             size,
-            modified,
+            modified: modified.map(|value| value.to_string()),
             etag,
         }
     }
@@ -80,12 +82,10 @@ pub fn decode_text(bytes: Vec<u8>) -> Result<String, FaroError> {
 
 fn local_stamp(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        // Nanoseconds: two saves in the same second are still two versions.
-        .map(|d| d.as_nanos() as i64);
+    let modified = meta.modified().ok().map(|time| match time.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_nanos().to_string(),
+        Err(before_epoch) => format!("-{}", before_epoch.duration().as_nanos()),
+    });
     Some(FileStamp {
         size: meta.len(),
         modified,
@@ -245,6 +245,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn editor_stamps_survive_json_and_reject_same_size_changes() {
+        use std::time::Duration;
+
+        let path = temp_file("stamp.txt");
+        let p = path.to_string_lossy();
+        let set_modified = |nanos| {
+            std::fs::File::options().write(true).open(&path).unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_nanos(nanos)).unwrap();
+        };
+        std::fs::write(&path, "open").unwrap();
+        set_modified(1_796_593_535_701_656_400);
+        let opened = read(None, &p).await.unwrap();
+        let wire = serde_json::to_value(opened).unwrap();
+        let timestamp = std::fs::metadata(&path).unwrap().modified().unwrap()
+            .duration_since(UNIX_EPOCH).unwrap().as_nanos().to_string();
+        assert_eq!(wire["stamp"]["modified"], timestamp);
+        let expected = serde_json::from_value(wire["stamp"].clone()).unwrap();
+        let saved = write(None, &p, "mine".into(), Some(expected), false).await.unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+
+        // Only the timestamp distinguishes the external edit from our save.
+        let saved = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        std::fs::write(&path, "edit").unwrap();
+        set_modified(1_600_000_000_000_000_000);
+        let error = write(None, &p, "more".into(), Some(saved), false).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edit");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_local_file_round_trips_and_a_changed_file_is_not_overwritten() {
         let path = temp_file("notes.txt");
         let p = path.to_string_lossy().into_owned();
@@ -302,6 +333,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(big.parent().unwrap());
     }
 }
+
+#[cfg(all(test, windows, feature = "custom-protocol"))]
+mod webview_test;
 
 /// Against a real SSH host: `FARO_LIVE_SFTP=host:port:user:pass cargo test -p
 /// faro --lib builtin_editor::live_tests -- --ignored --nocapture`.
