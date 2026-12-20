@@ -79,6 +79,10 @@ interface TransfersState {
 
   togglePanel: () => void;
   setPanelOpen: (open: boolean) => void;
+  /** Open the panel for work that just started, if the setting allows it.
+   *  Everything Faro opens by itself goes through here; a click uses
+   *  `setPanelOpen`. */
+  autoOpenPanel: () => void;
 
   initListeners: () => Promise<() => void>;
   loadInitial: () => Promise<void>;
@@ -288,6 +292,9 @@ export const useTransfers = create<TransfersState>((set, get) => ({
 
   togglePanel: () => set((s) => ({ panelOpen: !s.panelOpen, uploadReportsOpen: !s.panelOpen })),
   setPanelOpen: (open) => set({ panelOpen: open, uploadReportsOpen: open }),
+  autoOpenPanel: () => {
+    if (!get().panelOpen && useSettings.getState().autoOpenTransferPanel) set({ panelOpen: true });
+  },
 
   initListeners: async () => {
     const unlistenEvents = await onTransferEvent((kind, t) => {

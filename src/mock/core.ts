@@ -159,6 +159,7 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
     // ---- profiles ----
     case "folder_sync_conflicts": return [];
     case "folder_sync_resolve": return null;
+    case "folder_sync_compare": return { local: "", remote: "" };
     case "credential_providers": return ["1password", "bitwarden"];
     case "group_gateways": return groupGateways;
     case "set_group_gateway": { if (a.gateway) groupGateways[a.group] = a.gateway; else delete groupGateways[a.group]; return null; }

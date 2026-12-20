@@ -78,6 +78,7 @@ import { PROTOCOL_DEFAULT_PORT } from "./lib/types";
 import { Toaster } from "./components/ui/Toaster";
 import { Popover } from "./components/ui/Popover";
 import { OverwriteDialogHost } from "./components/OverwriteModal";
+import { ReplanDialogHost } from "./components/SyncDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { KeyboardShortcutsDialog } from "./components/KeyboardShortcutsDialog";
 import { AgentLaunchConfirm } from "./components/AgentLaunchConfirm";
@@ -268,6 +269,7 @@ export default function App() {
       <QuitGate />
       <AgentBridgeHost />
       <OverwriteDialogHost />
+      <ReplanDialogHost />
       <DirectoryDiffHost />
       <FindDuplicatesHost />
       <FleetSearchHost />

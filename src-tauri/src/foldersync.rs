@@ -273,6 +273,26 @@ impl FolderSync {
         out
     }
 
+    /// Store a pair, replacing the one with its id. When the settings file
+    /// can't be written the list goes back to what it was, so trying again
+    /// never leaves a second copy.
+    async fn save_pair(&self, pair: &SyncPair) -> Result<()> {
+        let before = {
+            let mut s = self.settings.lock().await;
+            let before = s.pairs.clone();
+            match s.pairs.iter_mut().find(|p| p.id == pair.id) {
+                Some(existing) => *existing = pair.clone(),
+                None => s.pairs.push(pair.clone()),
+            }
+            before
+        };
+        if let Err(e) = self.persist().await {
+            self.settings.lock().await.pairs = before;
+            return Err(e.context("The folder pair could not be saved"));
+        }
+        Ok(())
+    }
+
     /// Add or replace a pair. If it's enabled, (re)start it.
     pub async fn upsert(&self, app: &AppHandle, mut pair: SyncPair) -> Result<()> {
         if pair.id.is_empty() {
@@ -281,14 +301,7 @@ impl FolderSync {
         if pair.poll_interval_secs == 0 {
             pair.poll_interval_secs = DEFAULT_POLL_SECS;
         }
-        {
-            let mut s = self.settings.lock().await;
-            match s.pairs.iter_mut().find(|p| p.id == pair.id) {
-                Some(existing) => *existing = pair.clone(),
-                None => s.pairs.push(pair.clone()),
-            }
-        }
-        self.persist().await?;
+        self.save_pair(&pair).await?;
         self.stop_pair(&pair.id).await;
         if pair.enabled {
             self.start_pair(app, &pair).await?;
@@ -861,9 +874,37 @@ mod tests {
     use super::{apply_safety, is_excluded, sweep_delta_temps, SyncMode, SyncPair};
     use super::{finish_pass, one_way_result, unfinished_paths, PairState, RuntimeStatus};
     use super::{transfer_outcome, TransferStatus::*, TRANSFER_WAIT_CAP};
+    use super::{FolderSync, HashMap, Mutex, Settings};
     use crate::sync::{self, SyncDirection, SyncStrategy};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// The setup form stays open when its save fails, so the second try must
+    /// not find a pair the first one left behind.
+    #[tokio::test]
+    async fn a_failed_save_leaves_no_pair_and_the_retry_adds_one() {
+        let dir = scratch("failed_save");
+        let parent = dir.join("settings");
+        let sync = FolderSync {
+            settings_path: parent.join("foldersync.json"),
+            settings: Mutex::new(Settings::default()),
+            running: Mutex::new(HashMap::new()),
+        };
+        // A file where the settings folder belongs: the write can't succeed.
+        std::fs::write(&parent, b"in the way").unwrap();
+        assert!(sync.save_pair(&pair(&[], 0)).await.is_err());
+        assert!(sync.settings.lock().await.pairs.is_empty());
+
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        sync.save_pair(&pair(&[], 0)).await.unwrap();
+        // Saving the same pair again replaces it.
+        sync.save_pair(&pair(&["*.tmp"], 0)).await.unwrap();
+        let pairs = sync.settings.lock().await.pairs.clone();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].exclude, ["*.tmp"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn incomplete_one_way_pass_keeps_the_last_success_and_failed_paths() {

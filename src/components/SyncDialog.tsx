@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowRightLeft,
   ArrowRight,
@@ -12,6 +12,7 @@ import {
   Maximize2,
   Folder,
   History,
+  Search,
 } from "lucide-react";
 import { ipc } from "@/lib/ipc";
 import { useConnections } from "@/stores/connectionsStore";
@@ -34,18 +35,29 @@ import { ShowMore } from "@/components/ui/ShowMore";
 interface Props {
   localPath: string;
   remotePath: string;
+  /** Start with the choices of an earlier run (planning it again). */
+  initial?: { direction: SyncDirection; strategy: SyncStrategy };
   onClose: () => void;
+}
+
+/** Opens a sync that stopped for planning again, whichever folders the panes show. */
+export function ReplanDialogHost() {
+  const sync = useSync((s) => s.replanning);
+  const connected = useConnections((s) => !!s.activeSessionId && s.activeProfileId === sync?.profileId);
+  if (!sync || !connected) return null;
+  return <SyncDialog key={`${sync.profileId}:${sync.localPath}:${sync.remotePath}`} localPath={sync.localPath}
+    remotePath={sync.remotePath} initial={sync} onClose={() => useSync.getState().setReplanning(null)} />;
 }
 
 /// Pick direction + strategy → compute plan → preview → execute. Execution
 /// reuses the existing TransferManager so progress lands in the same queue
 /// the user already knows.
-export function SyncDialog({ localPath, remotePath, onClose }: Props) {
+export function SyncDialog({ localPath, remotePath, initial, onClose }: Props) {
   const sessionId = useConnections((s) => s.activeSessionId);
   const activeProfile = useConnections((s) =>
     s.profiles.find((p) => p.id === s.activeProfileId)
   );
-  const setPanelOpen = useTransfers((s) => s.setPanelOpen);
+  const autoOpenPanel = useTransfers((s) => s.autoOpenPanel);
   const running = useSync((s) => sessionId ? s.runningPlans[sessionId] : undefined);
   const executing = !!running;
 
@@ -67,7 +79,7 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
   const panelRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const close = () => {
-    if (executing) setPanelOpen(true);
+    if (executing) autoOpenPanel();
     onClose();
   };
   useDialog(panelRef, { onClose: close });
@@ -105,12 +117,12 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
     const label = `${activeProfile?.name ?? "Server"} · ${localPath} ${direction === "localToRemote" ? "→" : "←"} ${remotePath}`;
     const stillOpen = () => !!panelRef.current && generation.current === request;
     setError(null);
-    setPanelOpen(true);
+    autoOpenPanel();
     try {
       const copies = plan.copies.filter(c => !skipped.has(c.relative));
       await useSync.getState().executePlan(sessionId, label, {
         ...plan, copies, totalBytes: copies.reduce((sum, c) => sum + c.size, 0),
-      });
+      }, activeProfile?.id);
       // An additive plan returns as soon as its copies are queued. Only a
       // plan with recovery moves waits for the copies to finish.
       if (plan.deletes.length) toast.success("Sync recovery moves finished", activeProfile?.name);
@@ -263,7 +275,7 @@ export function SyncDialog({ localPath, remotePath, onClose }: Props) {
         <div className="mt-auto flex items-center justify-between gap-2 border-t border-border bg-bg-subtle px-4 py-3 text-[11px] text-text-dim">
           <span>
             {plan
-              ? `${plan.copies.filter(c => !skipped.has(c.relative)).length} copies · ${plan.deletes.length} to recovery · ${fmtBytes(plan.copies.filter(c => !skipped.has(c.relative)).reduce((sum, c) => sum + c.size, 0))}`
+              ? planTotals(plan, skipped)
               : executing ? "Sync in progress" : "Nothing planned yet."}
           </span>
           <div className="flex items-center gap-2">
@@ -332,8 +344,12 @@ function DirectionButton({
   label,
   hint,
   danger,
+  disabled,
+  title,
 }: {
   active: boolean;
+  disabled?: boolean;
+  title?: string;
   onClick: () => void;
   icon: React.ReactNode;
   label: string;
@@ -344,8 +360,10 @@ function DirectionButton({
     <button
       type="button"
       onClick={onClick}
+      disabled={disabled}
+      title={title}
       className={cn(
-        "flex flex-col items-start rounded-sm px-2 py-1.5 text-left transition-colors",
+        "flex flex-col items-start rounded-sm px-2 py-1.5 text-left transition-colors disabled:opacity-40",
         active
           ? danger
             ? "bg-danger-soft text-text ring-1 ring-inset ring-danger/40"
@@ -368,106 +386,158 @@ function DirectionButton({
   );
 }
 
+/** Rows a plan section shows at a time. */
+const PLAN_PAGE = 200;
+
+/** A path below the sync root, as the copies list shows it. */
+function belowRoot(path: string, root: string) {
+  const norm = (p: string) => p.replace(/\\/g, "/");
+  const base = norm(root).replace(/\/+$/, "");
+  return norm(path).startsWith(`${base}/`) ? norm(path).slice(base.length + 1) : path;
+}
+
+/** A section of a plan: the first page, with the rest one click away. */
+function PagedRows<T>({ items, noun, children }: { items: T[]; noun: string; children: (item: T) => React.ReactNode }) {
+  const [shown, setShown] = useState(PLAN_PAGE);
+  const left = items.length - shown;
+  return (
+    <>
+      {items.slice(0, shown).map(children)}
+      {left > 0 && (
+        <Row>
+          <Maximize2 size={10} className="text-text-dim" />
+          <button onClick={() => setShown((n) => n + PLAN_PAGE)} className="text-accent hover:underline">
+            Show more {noun} ({left} remaining)
+          </button>
+        </Row>
+      )}
+    </>
+  );
+}
+
 function PlanSummary({ plan, skipped, onToggle, onSetSkipped, disabled }: {
   plan: SyncPlan; skipped: Set<string>; onToggle: (relative: string) => void;
   onSetSkipped: (next: Set<string>) => void; disabled: boolean;
 }) {
-  const [visibleCopies, setVisibleCopies] = useState(200);
-  const both = plan.copies.length > 0 && plan.deletes.length > 0;
+  const [query, setQuery] = useState("");
+  const root = plan.direction === "localToRemote" ? plan.remoteRoot : plan.localRoot;
+  const all = useMemo(() => ({
+    directories: (plan.directories ?? []).map((path) => ({ path, relative: belowRoot(path, root) })),
+    copies: plan.copies,
+    deletes: plan.deletes,
+  }), [plan, root]);
+  const q = query.trim().toLowerCase();
+  const shown = useMemo(() => {
+    const match = <T extends { relative: string }>(items: T[]) =>
+      q ? items.filter((i) => i.relative.toLowerCase().includes(q)) : items;
+    return { directories: match(all.directories), copies: match(all.copies), deletes: match(all.deletes) };
+  }, [all, q]);
+  const total = all.directories.length + all.copies.length + all.deletes.length;
+  const matches = shown.directories.length + shown.copies.length + shown.deletes.length;
+  const count = (n: number, of: number) => (q ? `${n} of ${of}` : String(of));
+
+  if (total === 0) {
+    return (
+      <div className="mx-4 mb-3 flex-1 overflow-hidden rounded-md border border-border bg-bg-subtle px-4 py-10 text-center text-[12px] text-text-dim">
+        Everything is already in sync.
+      </div>
+    );
+  }
   return (
-    <div className="mx-4 mb-3 flex-1 overflow-hidden rounded-md border border-border bg-bg-subtle">
-      {plan.copies.length === 0 && plan.deletes.length === 0 && !plan.directories?.length ? (
-        <div className="px-4 py-10 text-center text-[12px] text-text-dim">
-          Everything is already in sync.
-        </div>
-      ) : (
-        <div className="max-h-[36vh] overflow-y-auto">
-          {!!plan.directories?.length && (
-            <PlanSection title={`Create folders (${plan.directories.length})`} icon={<ArrowRightLeft size={11} />}>
-              {plan.directories.slice(0, 200).map((directory) => (
-                <Row key={directory}><span className="min-w-0 flex-1 truncate font-mono">{directory}</span></Row>
-              ))}
-            </PlanSection>
-          )}
-          {plan.copies.length > 0 && (
-            <PlanSection
-              title={`Copy (${plan.copies.length})`}
-              icon={<ArrowRightLeft size={11} className="text-accent" />}
-            >
-              {plan.copies.length > 1 && (() => {
-                // One box for every copy: mixed when some are skipped.
-                const all = plan.copies.map((c) => c.relative);
-                const chosen = new Set(all.filter((r) => !skipped.has(r)));
-                return (
-                  <Row>
-                    <SelectAll
-                      visible={all}
-                      selected={chosen}
-                      disabled={disabled}
-                      label="Copy all"
-                      onChange={(next) => onSetSkipped(new Set(all.filter((r) => !next.has(r))))}
-                    />
-                    <span className="text-text-dim">
-                      {chosen.size === all.length ? "All copies" : `${chosen.size} of ${all.length} copies`}
-                    </span>
-                  </Row>
-                );
-              })()}
-              {plan.copies.slice(0, visibleCopies).map((c) => (
+    <div data-sync-plan="" className="mx-4 mb-3 flex min-h-0 flex-1 flex-col overflow-hidden rounded-md border border-border bg-bg-subtle">
+      <div className="flex items-center gap-2 border-b border-border px-3 py-1.5">
+        <Search size={11} className="shrink-0 text-text-dim" />
+        <input
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Find a path in this plan"
+          aria-label="Find a path in this plan"
+          spellCheck={false}
+          className="min-w-0 flex-1 bg-transparent text-[11.5px] outline-none placeholder:text-text-dim"
+        />
+        {q && <span role="status" className="shrink-0 text-[11px] text-text-dim">{matches} of {total}</span>}
+      </div>
+      <div className="max-h-[36vh] overflow-y-auto">
+        {matches === 0 && (
+          <div className="px-4 py-8 text-center text-[12px] text-text-dim">No path in this plan matches “{query.trim()}”.</div>
+        )}
+        {shown.directories.length > 0 && (
+          <PlanSection title={`Create folders (${count(shown.directories.length, all.directories.length)})`} icon={<ArrowRightLeft size={11} />}>
+            <PagedRows key={q} items={shown.directories} noun="folders">
+              {(d) => <Row key={d.path}><span className="min-w-0 flex-1 truncate font-mono" title={d.path}>{d.relative}</span></Row>}
+            </PagedRows>
+          </PlanSection>
+        )}
+        {shown.copies.length > 0 && (
+          <PlanSection
+            title={`Copy (${count(shown.copies.length, all.copies.length)})`}
+            icon={<ArrowRightLeft size={11} className="text-accent" />}
+          >
+            {shown.copies.length > 1 && (() => {
+              // One box for every copy listed: mixed when some are skipped.
+              // Copies hidden by the search keep their own choice.
+              const listed = shown.copies.map((c) => c.relative);
+              const chosen = new Set(all.copies.map((c) => c.relative).filter((r) => !skipped.has(r)));
+              const ticked = listed.filter((r) => chosen.has(r)).length;
+              const what = q ? "matching copies" : "copies";
+              return (
+                <Row>
+                  <SelectAll
+                    visible={listed}
+                    selected={chosen}
+                    disabled={disabled}
+                    label={q ? "Copy all matches" : "Copy all"}
+                    onChange={(next) => onSetSkipped(new Set(all.copies.map((c) => c.relative).filter((r) => !next.has(r))))}
+                  />
+                  <span className="text-text-dim">
+                    {ticked === listed.length ? `All ${what}` : `${ticked} of ${listed.length} ${what}`}
+                  </span>
+                </Row>
+              );
+            })()}
+            <PagedRows key={q} items={shown.copies} noun="copies">
+              {(c) => (
                 <Row key={c.relative}>
                   <input type="checkbox" checked={!skipped.has(c.relative)} disabled={disabled}
                     onChange={() => onToggle(c.relative)} aria-label={`Copy ${c.relative}`} />
                   <ReasonBadge reason={c.reason} />
-                  <span className="min-w-0 flex-1 truncate font-mono">
-                    {c.relative}
-                  </span>
-                  <span className="shrink-0 text-text-dim">
-                    {fmtBytes(c.size)}
-                  </span>
-                </Row>
-              ))}
-              {plan.copies.length > visibleCopies && (
-                <Row>
-                  <Maximize2 size={10} className="text-text-dim" />
-                  <span className="text-text-dim">
-                    <button disabled={disabled} onClick={() => setVisibleCopies(n => n + 200)} className="text-accent hover:underline">
-                      Show more ({plan.copies.length - visibleCopies} remaining)
-                    </button>
-                  </span>
+                  <span className="min-w-0 flex-1 truncate font-mono" title={c.relative}>{c.relative}</span>
+                  <span className="shrink-0 text-text-dim">{fmtBytes(c.size)}</span>
                 </Row>
               )}
-            </PlanSection>
-          )}
-          {both && <div className="h-px bg-border" />}
-          {plan.deletes.length > 0 && (
-            <PlanSection
-              title={`Move to recovery (${plan.deletes.length})`}
-              icon={<Trash2 size={11} className="text-danger" />}
-            >
-              {plan.deletes.slice(0, 200).map((d) => (
+            </PagedRows>
+          </PlanSection>
+        )}
+        {shown.deletes.length > 0 && (
+          <PlanSection
+            title={`Move to recovery (${count(shown.deletes.length, all.deletes.length)})`}
+            icon={<Trash2 size={11} className="text-danger" />}
+          >
+            <PagedRows key={q} items={shown.deletes} noun="moves">
+              {(d) => (
                 <Row key={d.relative} dangerTone>
                   <Pencil size={10} className="text-danger" />
-                  <span className="min-w-0 flex-1 truncate font-mono">
-                    {d.relative}
-                  </span>
-                  <span className="shrink-0 text-text-dim">
-                    {fmtBytes(d.size)}
-                  </span>
-                </Row>
-              ))}
-              {plan.deletes.length > 200 && (
-                <Row>
-                  <span className="text-text-dim">
-                    …and {plan.deletes.length - 200} more
-                  </span>
+                  <span className="min-w-0 flex-1 truncate font-mono" title={d.relative}>{d.relative}</span>
+                  <span className="shrink-0 text-text-dim">{fmtBytes(d.size)}</span>
                 </Row>
               )}
-            </PlanSection>
-          )}
-        </div>
-      )}
+            </PagedRows>
+          </PlanSection>
+        )}
+      </div>
     </div>
   );
+}
+
+/** What running the plan will do, in one line. */
+function planTotals(plan: SyncPlan, skipped: Set<string>): string {
+  const copies = plan.copies.filter((c) => !skipped.has(c.relative));
+  const n = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
+  return [
+    !!plan.directories?.length && n(plan.directories.length, "new folder", "new folders"),
+    `${n(copies.length, "copy", "copies")} (${fmtBytes(copies.reduce((sum, c) => sum + c.size, 0))})`,
+    `${plan.deletes.length} to recovery`,
+  ].filter(Boolean).join(" · ");
 }
 
 function PlanSection({

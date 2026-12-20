@@ -601,6 +601,7 @@ pub fn run() {
             foldersync::foldersync_list,
             foldersync::twoway_runtime::folder_sync_conflicts,
             foldersync::twoway_runtime::folder_sync_resolve,
+            foldersync::twoway_runtime::folder_sync_compare,
             foldersync::foldersync_upsert,
             foldersync::foldersync_remove,
             foldersync::foldersync_set_enabled,
