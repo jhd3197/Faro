@@ -1345,7 +1345,12 @@ pub async fn transfer_retry(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    state.transfers.retry(&transfer_id, &app).await.map_err(err)
+    let profile_id = state.transfers.snapshot(&transfer_id).await.and_then(|t| t.profile_id);
+    let open = match &profile_id {
+        Some(id) => state.sessions.find_by_profile(id).await,
+        None => None,
+    };
+    state.transfers.retry(&transfer_id, open, &app).await.map_err(err)
 }
 
 /// Reorder a waiting transfer in the queue FIFO (Plan 17). `direction` is

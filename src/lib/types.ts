@@ -1717,6 +1717,20 @@ export interface Transfer {
   restored?: boolean;
   /** Files carried by this one row: a folder sent as a single tar stream. */
   files?: number;
+  /** Existing files a folder stream left alone (not counted in `files`). */
+  kept?: number;
+  /** The server kept existing files without saying how many. */
+  uncounted?: boolean;
+  /** The connection this row runs on. */
+  profileId?: string;
+  /** The strongest check a finished upload passed on the server. "sent" means
+   *  the service reports no size that could be compared. */
+  verified?: "sent" | "size" | "checksum";
+  /** What gets a failed or canceled row moving again. "perFile": a folder
+   *  stream that failed and is being sent one file at a time instead. */
+  recovery?: "retry" | "replan" | "startAgain" | "perFile";
+  /** The rows that took over from a failed folder stream. */
+  replacedBy?: string[];
 }
 
 /** Live transfer-queue snapshot (Plan 17) — payload of `transfer://queue` and
