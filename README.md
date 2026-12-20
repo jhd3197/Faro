@@ -154,7 +154,7 @@ Use the same file browser across **17 connection types**. Available actions depe
 | **Object storage** | S3-compatible storage, Azure Blob, Google Cloud Storage |
 | **Web storage** | WebDAV, including Nextcloud and ownCloud; read-only HTTP(S) indexes and direct URLs |
 | **Cloud drives** | Dropbox, OneDrive, Google Drive, Box |
-| **Storefronts and CMS** | Shopify themes; HubSpot Design Manager, assets, and read-only HubDB exports; Dynamics 365 / Dataverse web resources; WordPress media and REST resources |
+| **Storefronts and CMS** | Shopify themes; HubSpot Design Manager, assets, editable HubDB tables, and page content; Dynamics 365 / Dataverse web resources; WordPress media and REST resources |
 | **Remote machines** | Faro Agent on Windows, macOS, and Linux |
 
 S3 presets include AWS, Cloudflare R2, Backblaze B2, Wasabi, DigitalOcean Spaces, MinIO, Storj, Hetzner, Scaleway, Oracle OCI, IBM COS, and Supabase, plus generic S3 endpoints. Cloud drives use browser OAuth sign-in with refresh tokens stored in your OS keychain.

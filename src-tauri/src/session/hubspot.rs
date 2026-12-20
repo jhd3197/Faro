@@ -120,12 +120,18 @@ pub struct HubDbTable {
     pub updated_at: Option<i64>,
     /// Column names in schema order (only the detail response carries them).
     pub columns: Vec<String>,
+    /// Column types (`TEXT`, `NUMBER`, `SELECT`, …), parallel to `columns`;
+    /// empty when the API omits one. Drives CSV cell → JSON value on write.
+    pub column_types: Vec<String>,
+    /// Whether a published version exists (the `hubdb (published)` root lists
+    /// only these).
+    pub published: bool,
 }
 
 /// One HubDB row: the stable row id plus its `values` map. The id rides the
-/// synthesized CSV as the first column so a future write-back can round-trip
-/// rows safely — a CSV import without row ids deletes rows missing from the
-/// file (the row-deletion caveat that keeps Phase 3 read-only).
+/// synthesized CSV as the first column so write-back can match rows: a row
+/// keeps its id, a row with an empty id is new, and a row missing from the
+/// file is deleted (see [`hubdb_plan_write`]).
 #[derive(Debug, Clone)]
 pub struct HubDbRow {
     pub id: String,
@@ -141,14 +147,54 @@ type FilesListingCache = StdMutex<HashMap<String, (Instant, Arc<Vec<FileEntry>>)
 /// HubDB table listing cache — the whole `/hubdb/` dir in one entry.
 type HubDbCache = StdMutex<Option<(Instant, Arc<Vec<HubDbTable>>)>>;
 
+/// One CMS page from `GET /cms/v3/pages/{site-pages|landing-pages}`,
+/// surfaced as a virtual `{slug}.{id}.json` file under the pages roots.
+#[derive(Debug, Clone)]
+pub struct PageEntry {
+    pub id: String,
+    /// URL slug ("" for the homepage); only used to build a readable name.
+    pub slug: String,
+    /// Whether a live version exists (the `pages (published)` root lists
+    /// only these).
+    pub published: bool,
+    pub updated_at: Option<i64>,
+}
+
+/// Page listing cache: API collection (`site-pages`) → (fetched at, pages).
+type PagesCache = StdMutex<HashMap<String, (Instant, Arc<Vec<PageEntry>>)>>;
+
+/// Cursor-paged listings stop after this many pages of 100.
+const MAX_PAGES: usize = 500;
+
+/// HubDB batch endpoints take at most 100 rows per call.
+const HUBDB_BATCH: usize = 100;
+
+/// Page properties HubSpot owns. Present in every page's JSON, never sent
+/// back — so pasting one page's JSON over another's copies content, not
+/// identity.
+const PAGE_READ_ONLY: &[&str] = &[
+    "id",
+    "createdAt",
+    "updatedAt",
+    "createdById",
+    "updatedById",
+    "archivedAt",
+    "archivedInDashboard",
+    "currentState",
+    "currentlyPublished",
+    "url",
+];
+
 /// Which HubSpot surfaces the private app's scopes unlock, detected at
-/// connect: `content` → the two design roots, `files` → `/files/`, `hubdb` →
-/// `/hubdb/`. A missing scope hides that root instead of failing connect.
+/// connect: `content` → the two design roots and the pages roots, `files` →
+/// `/files/`, `hubdb` → the HubDB roots. A missing scope hides that root
+/// instead of failing connect.
 #[derive(Clone, Copy, Default)]
 pub struct Surfaces {
     pub design: bool,
     pub files: bool,
     pub hubdb: bool,
+    pub pages: bool,
 }
 
 /// A live HubSpot connection. Stateless HTTP like the other cloud backends —
@@ -174,6 +220,8 @@ pub struct HubSpotSession {
     files_listings: FilesListingCache,
     /// The HubDB table listing, cached briefly.
     hubdb_tables: HubDbCache,
+    /// Page listings per collection, cached briefly.
+    pages_listings: PagesCache,
 }
 
 impl HubSpotSession {
@@ -751,7 +799,7 @@ impl HubSpotSession {
         self.files_listings.lock().unwrap().clear();
     }
 
-    // ---- HubDB API v3 (the `/hubdb/` root, read-only) ----
+    // ---- HubDB API v3 (the `hubdb` + `hubdb (published)` roots) ----
 
     /// GET a JSON API path with the standard status/error handling.
     async fn get_json(&self, api_path: &str) -> Result<Value> {
@@ -767,28 +815,34 @@ impl HubSpotSession {
         serde_json::from_str(&text).with_context(|| format!("parse hubspot {api_path}"))
     }
 
-    /// List all HubDB tables (paged), cached briefly. Read-only by design:
-    /// write-back (CSV draft import or sparse row PATCH) ships only once
-    /// row-id round-tripping is designed against the import semantics that
-    /// DELETE rows missing from the file.
-    pub async fn hubdb_list(&self) -> Result<Vec<HubDbTable>> {
-        {
-            if let Some((fetched, tables)) = self.hubdb_tables.lock().unwrap().as_ref() {
-                if fetched.elapsed() < METADATA_TTL {
-                    return Ok(tables.as_ref().clone());
-                }
-            }
+    /// Send a mutation and return its JSON body (`Null` when empty). A 207
+    /// from a batch endpoint means some inputs failed, so it is an error.
+    async fn send_json(&self, method: Method, api_path: &str, body: Option<&Value>) -> Result<Value> {
+        let resp = self.send(method, api_path, body).await?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() || status == StatusCode::MULTI_STATUS {
+            return Err(anyhow!(
+                "hubspot {api_path} failed ({}): {text}",
+                status.as_u16()
+            ));
         }
+        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    /// Every `results` item of a cursor-paged listing (`paging.next.after`).
+    async fn get_paged(&self, api_path: &str) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         let mut after: Option<String> = None;
-        loop {
-            let mut api_path = "/cms/v3/hubdb/tables?limit=100".to_string();
+        for _ in 0..MAX_PAGES {
+            let mut p = api_path.to_string();
             if let Some(a) = &after {
-                api_path += &format!("&after={}", urlenc_path(a));
+                p.push(if p.contains('?') { '&' } else { '?' });
+                p += &format!("after={}", urlenc_path(a));
             }
-            let v = self.get_json(&api_path).await?;
+            let v = self.get_json(&p).await?;
             if let Some(results) = v.get("results").and_then(|r| r.as_array()) {
-                out.extend(results.iter().filter_map(hubdb_table_from_json));
+                out.extend(results.iter().cloned());
             }
             match v
                 .get("paging")
@@ -797,11 +851,36 @@ impl HubSpotSession {
                 .and_then(|a| a.as_str())
             {
                 Some(a) => after = Some(a.to_string()),
-                None => break,
+                None => return Ok(out),
             }
         }
+        Err(anyhow!(
+            "hubspot {api_path}: more than {MAX_PAGES} pages of results"
+        ))
+    }
+
+    /// List all HubDB tables (paged), cached briefly.
+    pub async fn hubdb_list(&self) -> Result<Vec<HubDbTable>> {
+        {
+            if let Some((fetched, tables)) = self.hubdb_tables.lock().unwrap().as_ref() {
+                if fetched.elapsed() < METADATA_TTL {
+                    return Ok(tables.as_ref().clone());
+                }
+            }
+        }
+        let out: Vec<HubDbTable> = self
+            .get_paged("/cms/v3/hubdb/tables?limit=100")
+            .await?
+            .iter()
+            .filter_map(hubdb_table_from_json)
+            .collect();
         *self.hubdb_tables.lock().unwrap() = Some((Instant::now(), Arc::new(out.clone())));
         Ok(out)
+    }
+
+    /// Drop the cached table listing after a write or publish.
+    pub fn invalidate_hubdb(&self) {
+        *self.hubdb_tables.lock().unwrap() = None;
     }
 
     /// Stat one table by its virtual file name (`pricing.csv`), or `None`.
@@ -814,50 +893,181 @@ impl HubSpotSession {
             .find(|t| t.name == name)
     }
 
-    /// Read one HubDB table as CSV bytes (see [`hubdb_to_csv`]). Uses the
-    /// DRAFT endpoints (`…/draft`, `…/rows/draft`): the draft is the latest
-    /// state of the table, including unpublished edits — consistent with
-    /// Faro's draft-first labeling and the right basis for a future
-    /// write-back. The published variants (`GET /tables/{id}/rows`) are what
-    /// the live site renders; exposing them is a future option.
-    pub async fn hubdb_read_csv(&self, file_name: &str) -> Result<Vec<u8>> {
-        let name = file_name
-            .strip_suffix(".csv")
-            .filter(|n| !n.is_empty() && !n.contains('/'))
-            .ok_or_else(|| {
-                anyhow!("hubspot /hubdb/{file_name}: not a table (flat .csv list)")
-            })?;
+    /// Table metadata with columns: the draft, or the published version.
+    async fn hubdb_detail(&self, name: &str, published: bool) -> Result<HubDbTable> {
+        let suffix = if published { "" } else { "/draft" };
         let detail = self
-            .get_json(&format!("/cms/v3/hubdb/tables/{}/draft", urlenc_path(name)))
-            .await
-            .with_context(|| format!("hubspot /hubdb/{file_name}: table metadata"))?;
-        let table = hubdb_table_from_json(&detail)
-            .ok_or_else(|| anyhow!("hubspot /hubdb/{file_name}: malformed table metadata"))?;
-        let mut rows = Vec::new();
-        let mut after: Option<String> = None;
-        loop {
-            let mut api_path = format!(
-                "/cms/v3/hubdb/tables/{}/rows/draft?limit=100",
+            .get_json(&format!(
+                "/cms/v3/hubdb/tables/{}{suffix}",
                 urlenc_path(name)
-            );
-            if let Some(a) = &after {
-                api_path += &format!("&after={}", urlenc_path(a));
-            }
-            let v = self.get_json(&api_path).await?;
-            if let Some(results) = v.get("results").and_then(|r| r.as_array()) {
-                rows.extend(results.iter().filter_map(hubdb_row_from_json));
-            }
-            match v
-                .get("paging")
-                .and_then(|p| p.get("next"))
-                .and_then(|n| n.get("after"))
-                .and_then(|a| a.as_str())
-            {
-                Some(a) => after = Some(a.to_string()),
-                None => break,
+            ))
+            .await
+            .with_context(|| format!("hubspot hubdb table {name}: metadata"))?;
+        hubdb_table_from_json(&detail)
+            .ok_or_else(|| anyhow!("hubspot hubdb table {name}: malformed table metadata"))
+    }
+
+    /// Every row of a table: the draft, or the published version.
+    async fn hubdb_rows(&self, name: &str, published: bool) -> Result<Vec<HubDbRow>> {
+        let suffix = if published { "" } else { "/draft" };
+        Ok(self
+            .get_paged(&format!(
+                "/cms/v3/hubdb/tables/{}/rows{suffix}?limit=100",
+                urlenc_path(name)
+            ))
+            .await?
+            .iter()
+            .filter_map(hubdb_row_from_json)
+            .collect())
+    }
+
+    /// Read one HubDB table as CSV bytes (see [`hubdb_to_csv`]). The draft is
+    /// the latest state of the table, including unpublished edits; the
+    /// published version is what the live site renders.
+    pub async fn hubdb_read_csv(&self, file_name: &str, published: bool) -> Result<Vec<u8>> {
+        let name = hubdb_table_name(file_name)?;
+        let table = self.hubdb_detail(name, published).await?;
+        let rows = self.hubdb_rows(name, published).await?;
+        Ok(hubdb_to_csv(&table.columns, &rows))
+    }
+
+    /// Write a CSV back to a table's draft: rows are matched by the `id`
+    /// column, only changed cells are sent, rows with an empty id are added
+    /// and rows missing from the file are deleted (see [`hubdb_plan_write`],
+    /// which validates the whole file before any request goes out). With
+    /// `publish`, the draft is then published — which also publishes any
+    /// other pending draft change on that table.
+    pub async fn hubdb_write_csv(&self, file_name: &str, data: &[u8], publish: bool) -> Result<()> {
+        let name = hubdb_table_name(file_name)?;
+        if self.hubdb_stat(file_name).await.is_none() {
+            return Err(anyhow!(
+                "no HubDB table named `{name}` — tables and their columns are created in HubSpot; \
+                 Faro edits the rows of existing tables"
+            ));
+        }
+        let table = self.hubdb_detail(name, false).await?;
+        let current = self.hubdb_rows(name, false).await?;
+        let plan = hubdb_plan_write(&table, &current, data)
+            .with_context(|| format!("hubdb table `{name}` was not changed"))?;
+        let base = format!("/cms/v3/hubdb/tables/{}", urlenc_path(name));
+
+        for chunk in plan.updates.chunks(HUBDB_BATCH) {
+            let inputs: Vec<Value> = chunk
+                .iter()
+                .map(|(id, values)| serde_json::json!({ "id": id, "values": values }))
+                .collect();
+            self.send_json(
+                Method::POST,
+                &format!("{base}/rows/draft/batch/update"),
+                Some(&serde_json::json!({ "inputs": inputs })),
+            )
+            .await?;
+        }
+        for chunk in plan.creates.chunks(HUBDB_BATCH) {
+            let inputs: Vec<Value> = chunk
+                .iter()
+                .map(|values| serde_json::json!({ "values": values }))
+                .collect();
+            self.send_json(
+                Method::POST,
+                &format!("{base}/rows/draft/batch/create"),
+                Some(&serde_json::json!({ "inputs": inputs })),
+            )
+            .await?;
+        }
+        for chunk in plan.deletes.chunks(HUBDB_BATCH) {
+            self.send_json(
+                Method::POST,
+                &format!("{base}/rows/draft/batch/purge"),
+                Some(&serde_json::json!({ "inputs": chunk })),
+            )
+            .await?;
+        }
+        if publish {
+            self.send_json(Method::POST, &format!("{base}/draft/publish"), None)
+                .await?;
+        }
+        self.invalidate_hubdb();
+        Ok(())
+    }
+
+    // ---- CMS Pages API v3 (the `pages (draft)` + `pages (published)` roots) ----
+
+    /// List a page collection (`site-pages` or `landing-pages`), cached
+    /// briefly.
+    pub async fn pages_list(&self, collection: &str) -> Result<Vec<PageEntry>> {
+        {
+            if let Some((fetched, pages)) = self.pages_listings.lock().unwrap().get(collection) {
+                if fetched.elapsed() < METADATA_TTL {
+                    return Ok(pages.as_ref().clone());
+                }
             }
         }
-        Ok(hubdb_to_csv(&table.columns, &rows))
+        let out: Vec<PageEntry> = self
+            .get_paged(&format!("/cms/v3/pages/{collection}?limit=100"))
+            .await?
+            .iter()
+            .filter_map(page_entry_from_json)
+            .collect();
+        self.pages_listings
+            .lock()
+            .unwrap()
+            .insert(collection.to_string(), (Instant::now(), Arc::new(out.clone())));
+        Ok(out)
+    }
+
+    /// Drop cached page listings after a write or publish.
+    pub fn invalidate_pages(&self) {
+        self.pages_listings.lock().unwrap().clear();
+    }
+
+    /// One page's full JSON: its draft, or the live version.
+    async fn page_json(&self, collection: &str, id: &str, published: bool) -> Result<Value> {
+        let suffix = if published { "" } else { "/draft" };
+        self.get_json(&format!("/cms/v3/pages/{collection}/{id}{suffix}"))
+            .await
+    }
+
+    /// Read one page as pretty-printed JSON bytes — every module on the page
+    /// and its field values sit under `layoutSections` / `widgets` /
+    /// `widgetContainers`.
+    pub async fn page_read(&self, collection: &str, id: &str, published: bool) -> Result<Vec<u8>> {
+        let v = self.page_json(collection, id, published).await?;
+        let mut out = serde_json::to_vec_pretty(&v).context("serialize page JSON")?;
+        out.push(b'\n');
+        Ok(out)
+    }
+
+    /// Write an edited page JSON back to the page's draft. Only top-level
+    /// properties whose value differs from the current draft are sent, each
+    /// as its complete value (HubSpot replaces nested objects such as
+    /// `layoutSections` wholesale, so a partial one would drop modules).
+    /// Properties left out of the file are untouched. With `publish`, the
+    /// draft is then pushed live — HubSpot only allows that for a page that
+    /// is already published.
+    pub async fn page_write(
+        &self,
+        collection: &str,
+        id: &str,
+        data: &[u8],
+        publish: bool,
+    ) -> Result<()> {
+        let edited: Value = serde_json::from_slice(data)
+            .map_err(|e| anyhow!("page {id} was not changed: the file isn't valid JSON ({e})"))?;
+        let current = self.page_json(collection, id, false).await?;
+        let patch = page_patch(&current, &edited)
+            .with_context(|| format!("page {id} was not changed"))?;
+        let base = format!("/cms/v3/pages/{collection}/{id}/draft");
+        if !patch.is_empty() {
+            self.send_json(Method::PATCH, &base, Some(&Value::Object(patch)))
+                .await?;
+        }
+        if publish {
+            self.send_json(Method::POST, &format!("{base}/push-live"), None)
+                .await?;
+        }
+        self.invalidate_pages();
+        Ok(())
     }
 }
 
@@ -904,6 +1114,7 @@ pub(crate) async fn connect_with_secret(
         metadata: StdMutex::new(HashMap::new()),
         files_listings: StdMutex::new(HashMap::new()),
         hubdb_tables: StdMutex::new(None),
+        pages_listings: StdMutex::new(HashMap::new()),
     };
 
     // Token validity + label in one call.
@@ -932,12 +1143,14 @@ pub(crate) async fn connect_with_secret(
         design: probe_surface(&session, "/cms/v3/source-code/draft/metadata/%252F").await?,
         files: probe_surface(&session, "/files/v3/files/search?limit=1").await?,
         hubdb: probe_surface(&session, "/cms/v3/hubdb/tables?limit=1").await?,
+        pages: probe_surface(&session, "/cms/v3/pages/site-pages?limit=1").await?,
     };
-    if !session.surfaces.design && !session.surfaces.files && !session.surfaces.hubdb {
+    let s = session.surfaces;
+    if !s.design && !s.files && !s.hubdb && !s.pages {
         return Err(anyhow!(
             "The token is valid, but the private app has none of the scopes Faro uses. Enable \
-             at least one in the app's settings — `content` (Design Manager files), `files` \
-             (File Manager), or `hubdb` (HubDB tables) — then reconnect."
+             at least one in the app's settings — `content` (Design Manager files and pages), \
+             `files` (File Manager), or `hubdb` (HubDB tables) — then reconnect."
         ));
     }
     Ok(session)
@@ -1040,21 +1253,39 @@ pub fn hubdb_table_from_json(v: &Value) -> Option<HubDbTable> {
         .get("id")
         .and_then(|x| x.as_str().map(str::to_string).or_else(|| x.as_i64().map(|n| n.to_string())))?;
     let name = v.get("name").and_then(|n| n.as_str())?.to_string();
-    let columns = v
-        .get("columns")
-        .and_then(|c| c.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|c| c.get("name").and_then(|n| n.as_str()).map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut columns = Vec::new();
+    let mut column_types = Vec::new();
+    for c in v.get("columns").and_then(|c| c.as_array()).into_iter().flatten() {
+        if let Some(n) = c.get("name").and_then(|n| n.as_str()) {
+            columns.push(n.to_string());
+            column_types.push(
+                c.get("type")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_ascii_uppercase(),
+            );
+        }
+    }
+    let published = match v.get("published").and_then(|p| p.as_bool()) {
+        Some(p) => p,
+        None => v.get("publishedAt").is_some_and(|p| !p.is_null()),
+    };
     Some(HubDbTable {
         id,
         name,
         updated_at: v.get("updatedAt").and_then(parse_timestamp),
         columns,
+        column_types,
+        published,
     })
+}
+
+/// The table name behind a virtual `{name}.csv` file (the roots are flat).
+fn hubdb_table_name(file_name: &str) -> Result<&str> {
+    file_name
+        .strip_suffix(".csv")
+        .filter(|n| !n.is_empty() && !n.contains('/'))
+        .ok_or_else(|| anyhow!("hubspot hubdb {file_name}: not a table (flat .csv list)"))
 }
 
 /// Parse one HubDB row (`{id, values}`), tolerating numeric ids.
@@ -1087,15 +1318,278 @@ pub fn hubdb_to_csv(columns: &[String], rows: &[HubDbRow]) -> Vec<u8> {
         let mut cells: Vec<String> = Vec::with_capacity(columns.len() + 1);
         cells.push(row.id.clone());
         for col in columns {
-            cells.push(match row.values.get(col) {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(s)) => s.clone(),
-                Some(v) => v.to_string(), // numbers/bools plain; structured → JSON
-            });
+            cells.push(hubdb_cell_text(row.values.get(col)));
         }
         csv_row(&mut out, &cells);
     }
     out.into_bytes()
+}
+
+/// One value as CSV cell text: `null`/missing empty, strings as-is, numbers
+/// and booleans plain, structured values as compact JSON.
+fn hubdb_cell_text(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => v.to_string(),
+    }
+}
+
+/// CSV cell text back to a HubDB value. Empty clears the cell. Text columns
+/// stay strings (so "007" is not turned into a number); every other type
+/// takes the cell as JSON when it parses — numbers, booleans, and the
+/// objects/arrays that select, image and foreign-id columns use.
+pub fn hubdb_cell_to_value(cell: &str, column_type: &str) -> Value {
+    if cell.is_empty() {
+        return Value::Null;
+    }
+    if matches!(column_type, "TEXT" | "RICHTEXT" | "URL" | "") {
+        return Value::String(cell.to_string());
+    }
+    match serde_json::from_str::<Value>(cell.trim()) {
+        Ok(v) if !v.is_string() && !v.is_null() => v,
+        _ => Value::String(cell.to_string()),
+    }
+}
+
+/// Parse RFC-4180 CSV text into records: quoted cells may hold commas,
+/// doubled quotes and line breaks; `\r\n` and `\n` both end a record; a
+/// leading BOM and blank lines are skipped.
+pub fn parse_csv(text: &str) -> Result<Vec<Vec<String>>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut records = Vec::new();
+    let mut rec: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut in_quotes = false;
+    let mut any = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c != '"' {
+                cell.push(c);
+            } else if chars.peek() == Some(&'"') {
+                chars.next();
+                cell.push('"');
+            } else {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match c {
+            '"' if cell.is_empty() => {
+                in_quotes = true;
+                any = true;
+            }
+            ',' => {
+                rec.push(std::mem::take(&mut cell));
+                any = true;
+            }
+            '\r' | '\n' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if any {
+                    rec.push(std::mem::take(&mut cell));
+                    records.push(std::mem::take(&mut rec));
+                }
+                any = false;
+            }
+            _ => {
+                cell.push(c);
+                any = true;
+            }
+        }
+    }
+    if in_quotes {
+        return Err(anyhow!("the CSV ends inside a quoted cell"));
+    }
+    if any {
+        rec.push(cell);
+        records.push(rec);
+    }
+    Ok(records)
+}
+
+/// What a CSV write does to a table's draft rows.
+#[derive(Debug, Default, PartialEq)]
+pub struct HubDbPlan {
+    /// Row id → only the cells that changed.
+    pub updates: Vec<(String, serde_json::Map<String, Value>)>,
+    /// New rows (CSV rows with an empty `id`).
+    pub creates: Vec<serde_json::Map<String, Value>>,
+    /// Ids of rows that are in the table but not in the file.
+    pub deletes: Vec<String>,
+}
+
+/// Diff an edited CSV against a table's current draft rows. The file is
+/// validated as a whole before anything is returned, so a bad file changes
+/// nothing: the first column must be `id`, every other header must be an
+/// existing column (columns absent from the file are left alone), an id must
+/// exist in the table and appear once. A file with no rows at all is refused
+/// instead of emptying the table.
+pub fn hubdb_plan_write(table: &HubDbTable, current: &[HubDbRow], csv: &[u8]) -> Result<HubDbPlan> {
+    let text = std::str::from_utf8(csv).map_err(|_| anyhow!("the CSV isn't valid UTF-8"))?;
+    let mut records = parse_csv(text)?;
+    if records.is_empty() {
+        return Err(anyhow!(
+            "the CSV is empty — it needs a header row: `id`, then column names"
+        ));
+    }
+    let header = records.remove(0);
+    if !header
+        .first()
+        .is_some_and(|h| h.trim().eq_ignore_ascii_case("id"))
+    {
+        return Err(anyhow!(
+            "the first CSV column must be `id` (leave the cell empty to add a row)"
+        ));
+    }
+    // (CSV cell index, column name, column type)
+    let mut cols: Vec<(usize, &str, &str)> = Vec::new();
+    for (i, h) in header.iter().enumerate().skip(1) {
+        let h = h.trim();
+        let Some(pos) = table.columns.iter().position(|c| c == h) else {
+            return Err(anyhow!(
+                "column `{h}` isn't in the table (it has: {}) — columns are added in HubSpot",
+                table.columns.join(", ")
+            ));
+        };
+        if cols.iter().any(|c| c.1 == h) {
+            return Err(anyhow!("column `{h}` appears twice in the CSV header"));
+        }
+        let ty = table.column_types.get(pos).map(String::as_str).unwrap_or("");
+        cols.push((i, h, ty));
+    }
+
+    let by_id: HashMap<&str, &HubDbRow> = current.iter().map(|r| (r.id.as_str(), r)).collect();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut plan = HubDbPlan::default();
+    for (n, rec) in records.iter().enumerate() {
+        let row_no = n + 1;
+        if rec.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        if rec.len() > header.len() {
+            return Err(anyhow!(
+                "row {row_no} has {} cells but the header has {}",
+                rec.len(),
+                header.len()
+            ));
+        }
+        let cell = |i: usize| rec.get(i).map(String::as_str).unwrap_or("");
+        let id = cell(0).trim();
+        if id.is_empty() {
+            plan.creates.push(
+                cols.iter()
+                    .filter(|(i, _, _)| !cell(*i).is_empty())
+                    .map(|(i, name, ty)| (name.to_string(), hubdb_cell_to_value(cell(*i), ty)))
+                    .collect(),
+            );
+            continue;
+        }
+        let Some(row) = by_id.get(id) else {
+            return Err(anyhow!(
+                "row {row_no}: id {id} isn't in the table — clear the id cell to add it as a new row"
+            ));
+        };
+        if !seen.insert(id) {
+            return Err(anyhow!("row {row_no}: id {id} appears twice in the CSV"));
+        }
+        let mut changed = serde_json::Map::new();
+        for (i, name, ty) in &cols {
+            let now = hubdb_cell_text(row.values.get(*name)).replace("\r\n", "\n");
+            if now != cell(*i).replace("\r\n", "\n") {
+                changed.insert(name.to_string(), hubdb_cell_to_value(cell(*i), ty));
+            }
+        }
+        if !changed.is_empty() {
+            plan.updates.push((id.to_string(), changed));
+        }
+    }
+    plan.deletes = current
+        .iter()
+        .filter(|r| !seen.contains(r.id.as_str()))
+        .map(|r| r.id.clone())
+        .collect();
+    if !plan.deletes.is_empty() && seen.is_empty() && plan.creates.is_empty() {
+        return Err(anyhow!(
+            "the CSV has no rows, which would delete all {} rows of the table — refusing. \
+             Empty a table from HubSpot instead",
+            plan.deletes.len()
+        ));
+    }
+    Ok(plan)
+}
+
+/// Parse one page from a pages listing (numeric ids tolerated).
+pub fn page_entry_from_json(v: &Value) -> Option<PageEntry> {
+    let id = v
+        .get("id")
+        .and_then(|x| x.as_str().map(str::to_string).or_else(|| x.as_i64().map(|n| n.to_string())))?;
+    let state = |key: &str| {
+        v.get(key)
+            .and_then(|s| s.as_str())
+            .is_some_and(|s| s.starts_with("PUBLISHED"))
+    };
+    let published = match v.get("currentlyPublished").and_then(|p| p.as_bool()) {
+        Some(p) => p,
+        None => state("currentState") || state("state"),
+    };
+    Some(PageEntry {
+        id,
+        slug: v
+            .get("slug")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        published,
+        updated_at: v.get("updatedAt").and_then(parse_timestamp),
+    })
+}
+
+/// The virtual file name of a page: `{slug}.{id}.json`, the slug flattened
+/// (`/` → `--`, characters Windows forbids → `_`, empty → `home`). Only the
+/// id is load-bearing — see [`page_id_from_name`].
+pub fn page_file_name(page: &PageEntry) -> String {
+    let mut stem: String = page
+        .slug
+        .trim_matches('/')
+        .replace('/', "--")
+        .chars()
+        .map(|c| {
+            if c.is_control() || "\\:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if stem.is_empty() {
+        stem = "home".to_string();
+    }
+    format!("{stem}.{}.json", page.id)
+}
+
+/// The page id in a virtual file name: the digits before `.json`
+/// (`pricing.123.json` and plain `123.json` both give `123`).
+pub fn page_id_from_name(name: &str) -> Option<&str> {
+    let id = name.strip_suffix(".json")?.rsplit('.').next()?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+/// The top-level properties of an edited page that differ from the current
+/// draft, minus the ones HubSpot owns ([`PAGE_READ_ONLY`]). Each is the
+/// complete edited value.
+pub fn page_patch(current: &Value, edited: &Value) -> Result<serde_json::Map<String, Value>> {
+    let edited = edited
+        .as_object()
+        .ok_or_else(|| anyhow!("the file must be one JSON object (the page)"))?;
+    Ok(edited
+        .iter()
+        .filter(|(k, _)| !PAGE_READ_ONLY.contains(&k.as_str()))
+        .filter(|(k, v)| current.get(k.as_str()) != Some(*v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect())
 }
 
 /// One CSV record: cells joined with commas, RFC-4180 quoted, `\r\n` end.

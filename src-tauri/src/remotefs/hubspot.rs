@@ -1,21 +1,28 @@
 use super::{Capabilities, ChangeSignal, DirEntry, FileKind, RemoteFs};
 use crate::session::gdrive::normalize;
-use crate::session::hubspot::{FileEntry, HubDbTable, HubSpotSession, NodeMeta};
+use crate::session::hubspot::{
+    page_file_name, page_id_from_name, FileEntry, HubDbTable, HubSpotSession, NodeMeta, PageEntry,
+};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use std::sync::Arc;
 
-/// RemoteFs over three HubSpot surfaces sharing one session. The portal root
+/// RemoteFs over four HubSpot surfaces sharing one session. The portal root
 /// lists the virtual directories the private app's scopes unlock (probed at
 /// connect): `design (draft)` and `design (published)` — labeled so the live
 /// one is unmistakable — mapping to the CMS Source Code API v3's two
 /// environments (`content` scope), plus `files` for the File Manager (Files
-/// API v3, `files` scope) and `hubdb` for HubDB tables as read-only virtual
-/// CSV files (`hubdb` scope). Inside the design roots, folders come from the
+/// API v3, `files` scope), `hubdb` / `hubdb (published)` for HubDB tables as
+/// virtual CSV files (`hubdb` scope), and `pages (draft)` / `pages
+/// (published)` for website and landing pages as virtual JSON files
+/// (`content` scope). Inside the design roots, folders come from the
 /// metadata tree (`children` arrays); inside `files`, from the paged
-/// folder/file listings (real folders). `/hubdb/` is a flat list of
-/// `{table}.csv` files (no subfolders, no writes — HubDB write-back ships in
-/// a later phase). No chmod/symlinks; design rename is GET + PUT + DELETE
+/// folder/file listings (real folders). The HubDB roots are flat lists of
+/// `{table}.csv` files; the pages roots hold `site/` and `landing/`, each a
+/// flat list of `{slug}.{id}.json`. Both follow the design roots' rule: a
+/// write to the draft root stays a draft, a write to the published root goes
+/// live. Tables and pages themselves are created, renamed and deleted in
+/// HubSpot. No chmod/symlinks; design rename is GET + PUT + DELETE
 /// (the API has no atomic rename), File Manager rename is a PATCH (folders go
 /// through the async update task). Everything carries size + updated
 /// timestamps, so the change signal is `MtimeSize` (no etag exists).
@@ -109,17 +116,41 @@ pub const PUBLISHED_DIR: &str = "design (published)";
 /// extension whitelist, uploads default to `PUBLIC_NOT_INDEXABLE`.
 pub const FILES_DIR: &str = "files";
 
-/// The virtual root for HubDB (HubDB API v3): a flat list of
-/// `{table-name}.csv` virtual files. READ-ONLY — write-back (CSV draft
-/// import + publish, or sparse row PATCH) ships in a later phase, once
-/// row-id round-tripping is safe against the import's row-deletion
-/// semantics.
+/// The virtual root for HubDB drafts (HubDB API v3): a flat list of
+/// `{table-name}.csv` virtual files. Saving one writes the table's draft:
+/// rows are matched on the `id` column, only changed cells are sent, rows
+/// with an empty id are added and rows missing from the file are deleted.
 pub const HUBDB_DIR: &str = "hubdb";
 
-/// The read-only error every mutation under `/hubdb/` returns, phrased like
-/// the HTTP backend's (`HTTP source is read-only (…)`).
-fn hubdb_read_only(op: &str) -> anyhow::Error {
-    anyhow!("/hubdb/ is read-only ({op} not supported) — HubDB write-back lands in a later phase")
+/// The published side of HubDB: reads return what the live site renders;
+/// a write applies the CSV to the draft and then publishes the table.
+pub const HUBDB_PUBLISHED_DIR: &str = "hubdb (published)";
+
+/// The virtual roots for CMS pages (Pages API v3). Each holds one folder per
+/// [`PAGE_KINDS`] entry with a flat list of `{slug}.{id}.json` files — the
+/// page's full JSON, modules and their field values included. Saving under
+/// the draft root updates the page's draft; saving under the published root
+/// updates the draft and pushes it live.
+pub const PAGES_DRAFT_DIR: &str = "pages (draft)";
+pub const PAGES_PUBLISHED_DIR: &str = "pages (published)";
+
+/// Folder name under a pages root → Pages API collection.
+pub const PAGE_KINDS: [(&str, &str); 2] = [("site", "site-pages"), ("landing", "landing-pages")];
+
+/// What a structural operation under the HubDB roots returns.
+fn hubdb_structure(op: &str) -> anyhow::Error {
+    anyhow!(
+        "HubDB tables are created, renamed and deleted in HubSpot — Faro edits their rows \
+         ({op} not supported)"
+    )
+}
+
+/// What a structural operation under the pages roots returns.
+fn pages_structure(op: &str) -> anyhow::Error {
+    anyhow!(
+        "pages are created, renamed and deleted in HubSpot — Faro edits their content \
+         ({op} not supported)"
+    )
 }
 
 /// Entering a root the private app's scopes don't cover. Connect hides these
@@ -131,16 +162,59 @@ fn missing_scope(root: &str, scope: &str) -> anyhow::Error {
     )
 }
 
+/// The inner path under a virtual root ("" for the root itself), or `None`
+/// when the path belongs to another root (`/hubdb2/x` is not under `hubdb`).
+fn root_inner(norm_path: &str, root: &str) -> Option<String> {
+    let t = norm_path.trim_start_matches('/');
+    if t == root {
+        return Some(String::new());
+    }
+    t.strip_prefix(root)?
+        .strip_prefix('/')
+        .map(|rest| rest.trim_matches('/').to_string())
+}
+
 /// The inner path under `/hubdb/` ("" for the hubdb root itself), or `None`
 /// for other roots. The root is flat — a `/` in the inner path never
 /// resolves to a table.
 pub fn hubdb_inner(norm_path: &str) -> Option<String> {
-    let t = norm_path.trim_start_matches('/');
-    if t == HUBDB_DIR {
-        return Some(String::new());
-    }
-    t.strip_prefix(&format!("{HUBDB_DIR}/"))
-        .map(|rest| rest.trim_matches('/').to_string())
+    root_inner(norm_path, HUBDB_DIR)
+}
+
+/// A path under either HubDB root → (published?, inner path).
+pub fn hubdb_target(norm_path: &str) -> Option<(bool, String)> {
+    root_inner(norm_path, HUBDB_DIR)
+        .map(|i| (false, i))
+        .or_else(|| root_inner(norm_path, HUBDB_PUBLISHED_DIR).map(|i| (true, i)))
+}
+
+/// A path under either pages root → (published?, inner path).
+pub fn pages_target(norm_path: &str) -> Option<(bool, String)> {
+    root_inner(norm_path, PAGES_DRAFT_DIR)
+        .map(|i| (false, i))
+        .or_else(|| root_inner(norm_path, PAGES_PUBLISHED_DIR).map(|i| (true, i)))
+}
+
+/// The Pages API collection for a kind folder (`site` → `site-pages`).
+fn page_collection(kind: &str) -> Option<&'static str> {
+    PAGE_KINDS.iter().find(|(k, _)| *k == kind).map(|(_, c)| *c)
+}
+
+/// `site/pricing.123.json` → (`site-pages`, `123`). Errors name what the
+/// path should look like, since a missing id is the common mistake.
+fn page_ref(inner: &str) -> Result<(&'static str, &str)> {
+    let (kind, file) = inner
+        .split_once('/')
+        .ok_or_else(|| anyhow!("{inner} is a directory, not a page"))?;
+    let collection = page_collection(kind)
+        .ok_or_else(|| anyhow!("unknown pages folder `{kind}` — expected `site` or `landing`"))?;
+    let id = page_id_from_name(file).ok_or_else(|| {
+        anyhow!(
+            "`{file}` doesn't name an existing page — page files end in `.<page id>.json`, \
+             and new pages are created in HubSpot"
+        )
+    })?;
+    Ok((collection, id))
 }
 
 /// The inner path under `/files/` ("" for the files root itself), or `None`
@@ -148,12 +222,7 @@ pub fn hubdb_inner(norm_path: &str) -> Option<String> {
 /// split point: design-env paths go to the Source Code API, `/files/` paths
 /// to the Files API.
 pub fn files_inner(norm_path: &str) -> Option<String> {
-    let t = norm_path.trim_start_matches('/');
-    if t == FILES_DIR {
-        return Some(String::new());
-    }
-    t.strip_prefix(&format!("{FILES_DIR}/"))
-        .map(|rest| rest.trim_matches('/').to_string())
+    root_inner(norm_path, FILES_DIR)
 }
 
 /// Split a Faro path into (Source Code environment, path within it).
@@ -172,7 +241,9 @@ pub fn split_path(faro_path: &str) -> Result<(&'static str, String)> {
         PUBLISHED_DIR => "published",
         _ => {
             return Err(anyhow!(
-                "{faro_path}: unknown HubSpot root — expected /{DRAFT_DIR}, /{PUBLISHED_DIR}, /{FILES_DIR} or /{HUBDB_DIR}"
+                "{faro_path}: unknown HubSpot root — expected /{DRAFT_DIR}, /{PUBLISHED_DIR}, \
+                 /{FILES_DIR}, /{HUBDB_DIR}, /{HUBDB_PUBLISHED_DIR}, /{PAGES_DRAFT_DIR} or \
+                 /{PAGES_PUBLISHED_DIR}"
             ))
         }
     };
@@ -181,13 +252,18 @@ pub fn split_path(faro_path: &str) -> Result<(&'static str, String)> {
 
 /// Read one file's bytes, for the transfer + editor + preview arms.
 pub async fn read_file(session: &HubSpotSession, faro_path: &str) -> Result<Vec<u8>> {
-    if let Some(inner) = hubdb_inner(&normalize(faro_path)) {
+    let norm = normalize(faro_path);
+    if let Some((published, inner)) = hubdb_target(&norm) {
         if inner.is_empty() {
             return Err(anyhow!("{faro_path} is a directory, not a file"));
         }
-        return session.hubdb_read_csv(&inner).await;
+        return session.hubdb_read_csv(&inner, published).await;
     }
-    if let Some(inner) = files_inner(&normalize(faro_path)) {
+    if let Some((published, inner)) = pages_target(&norm) {
+        let (collection, id) = page_ref(&inner)?;
+        return session.page_read(collection, id, published).await;
+    }
+    if let Some(inner) = files_inner(&norm) {
         if inner.is_empty() {
             return Err(anyhow!("{faro_path} is a directory, not a file"));
         }
@@ -202,13 +278,21 @@ pub async fn read_file(session: &HubSpotSession, faro_path: &str) -> Result<Vec<
 
 /// Write one file's bytes, for the transfer + editor arms. `/files/` uploads
 /// skip the Design Manager extension whitelist (the Files API accepts
-/// arbitrary types) and default to `PUBLIC_NOT_INDEXABLE`. `/hubdb/` is
-/// read-only.
+/// arbitrary types) and default to `PUBLIC_NOT_INDEXABLE`. HubDB and page
+/// writes go to the draft; under a `(published)` root they also go live.
 pub async fn write_file(session: &HubSpotSession, faro_path: &str, data: &[u8]) -> Result<()> {
-    if hubdb_inner(&normalize(faro_path)).is_some() {
-        return Err(hubdb_read_only("write"));
+    let norm = normalize(faro_path);
+    if let Some((publish, inner)) = hubdb_target(&norm) {
+        if inner.is_empty() {
+            return Err(anyhow!("cannot write {faro_path}: it is a directory"));
+        }
+        return session.hubdb_write_csv(&inner, data, publish).await;
     }
-    if let Some(inner) = files_inner(&normalize(faro_path)) {
+    if let Some((publish, inner)) = pages_target(&norm) {
+        let (collection, id) = page_ref(&inner)?;
+        return session.page_write(collection, id, data, publish).await;
+    }
+    if let Some(inner) = files_inner(&norm) {
         if inner.is_empty() {
             return Err(anyhow!("cannot write {faro_path}: it is a directory"));
         }
@@ -225,12 +309,13 @@ pub async fn write_file(session: &HubSpotSession, faro_path: &str, data: &[u8]) 
 
 /// Metadata size for transfer planning (0 when unknown).
 pub async fn file_size(session: &HubSpotSession, faro_path: &str) -> u64 {
-    if hubdb_inner(&normalize(faro_path)).is_some() {
-        // The CSV byte size is unknown without fetching every row — the
-        // honest answer is 0, like any other unknown size.
+    let norm = normalize(faro_path);
+    if hubdb_target(&norm).is_some() || pages_target(&norm).is_some() {
+        // The CSV / JSON byte size is unknown without fetching the content —
+        // the honest answer is 0, like any other unknown size.
         return 0;
     }
-    if let Some(inner) = files_inner(&normalize(faro_path)) {
+    if let Some(inner) = files_inner(&norm) {
         if inner.is_empty() {
             return 0;
         }
@@ -252,10 +337,27 @@ pub async fn file_size(session: &HubSpotSession, faro_path: &str) -> u64 {
 
 /// Whether a path exists — as a file, or as a folder.
 pub async fn file_exists(session: &HubSpotSession, faro_path: &str) -> bool {
-    if let Some(inner) = hubdb_inner(&normalize(faro_path)) {
-        return inner.is_empty() || session.hubdb_stat(&inner).await.is_some();
+    let norm = normalize(faro_path);
+    if let Some((published, inner)) = hubdb_target(&norm) {
+        return inner.is_empty()
+            || session
+                .hubdb_stat(&inner)
+                .await
+                .is_some_and(|t| t.published || !published);
     }
-    if let Some(inner) = files_inner(&normalize(faro_path)) {
+    if let Some((published, inner)) = pages_target(&norm) {
+        if inner.is_empty() || page_collection(&inner).is_some() {
+            return true;
+        }
+        let Ok((collection, id)) = page_ref(&inner) else {
+            return false;
+        };
+        return session
+            .pages_list(collection)
+            .await
+            .is_ok_and(|pages| pages.iter().any(|p| p.id == id && (p.published || !published)));
+    }
+    if let Some(inner) = files_inner(&norm) {
         return inner.is_empty() || session.files_stat(&inner).await.is_some();
     }
     match split_path(faro_path) {
@@ -302,6 +404,11 @@ impl RemoteFs for HubSpotFs {
             }
             if s.hubdb {
                 dirs.push(HUBDB_DIR);
+                dirs.push(HUBDB_PUBLISHED_DIR);
+            }
+            if s.pages {
+                dirs.push(PAGES_DRAFT_DIR);
+                dirs.push(PAGES_PUBLISHED_DIR);
             }
             return Ok(dirs
                 .into_iter()
@@ -317,16 +424,44 @@ impl RemoteFs for HubSpotFs {
                 })
                 .collect());
         }
-        if let Some(inner) = hubdb_inner(&norm) {
+        if let Some((published, inner)) = hubdb_target(&norm) {
             if !self.session.surfaces.hubdb {
-                return Err(missing_scope("/hubdb/", "hubdb"));
+                return Err(missing_scope("the HubDB roots", "hubdb"));
             }
             if !inner.is_empty() {
                 // Flat root: anything deeper is a .csv file, not a directory.
                 return Err(anyhow!("{path} is a file, not a directory"));
             }
-            let tables = self.session.hubdb_list().await?;
+            let mut tables = self.session.hubdb_list().await?;
+            tables.retain(|t| t.published || !published);
             return Ok(hubdb_entries(norm.trim_end_matches('/'), &tables));
+        }
+        if let Some((published, inner)) = pages_target(&norm) {
+            if !self.session.surfaces.pages {
+                return Err(missing_scope("the pages roots", "content"));
+            }
+            let base = norm.trim_end_matches('/');
+            if inner.is_empty() {
+                return Ok(PAGE_KINDS
+                    .iter()
+                    .map(|(kind, _)| DirEntry {
+                        link_dir: false,
+                        name: kind.to_string(),
+                        path: format!("{base}/{kind}"),
+                        kind: FileKind::Directory,
+                        size: 0,
+                        modified: None,
+                        mode: None,
+                        etag: None,
+                    })
+                    .collect());
+            }
+            let Some(collection) = page_collection(&inner) else {
+                return Err(anyhow!("{path} is not a pages folder"));
+            };
+            let mut pages = self.session.pages_list(collection).await?;
+            pages.retain(|p| p.published || !published);
+            return Ok(page_entries(base, &pages));
         }
         if let Some(inner) = files_inner(&norm) {
             if !self.session.surfaces.files {
@@ -347,8 +482,12 @@ impl RemoteFs for HubSpotFs {
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
-        if hubdb_inner(&normalize(from)).is_some() || hubdb_inner(&normalize(to)).is_some() {
-            return Err(hubdb_read_only("rename"));
+        let (from_norm, to_norm) = (normalize(from), normalize(to));
+        if hubdb_target(&from_norm).is_some() || hubdb_target(&to_norm).is_some() {
+            return Err(hubdb_structure("rename"));
+        }
+        if pages_target(&from_norm).is_some() || pages_target(&to_norm).is_some() {
+            return Err(pages_structure("rename"));
         }
         let from_files = files_inner(&normalize(from));
         let to_files = files_inner(&normalize(to));
@@ -400,8 +539,11 @@ impl RemoteFs for HubSpotFs {
     }
 
     async fn delete(&self, path: &str, recursive: bool) -> Result<()> {
-        if hubdb_inner(&normalize(path)).is_some() {
-            return Err(hubdb_read_only("delete"));
+        if hubdb_target(&normalize(path)).is_some() {
+            return Err(hubdb_structure("delete"));
+        }
+        if pages_target(&normalize(path)).is_some() {
+            return Err(pages_structure("delete"));
         }
         if let Some(inner) = files_inner(&normalize(path)) {
             return self.files_delete(&inner, recursive).await;
@@ -426,8 +568,11 @@ impl RemoteFs for HubSpotFs {
     }
 
     async fn create_dir(&self, path: &str) -> Result<()> {
-        if hubdb_inner(&normalize(path)).is_some() {
-            return Err(hubdb_read_only("create dir"));
+        if hubdb_target(&normalize(path)).is_some() {
+            return Err(hubdb_structure("create dir"));
+        }
+        if pages_target(&normalize(path)).is_some() {
+            return Err(pages_structure("create dir"));
         }
         if let Some(inner) = files_inner(&normalize(path)) {
             // Real folders — no `.faro-keep` placeholder needed under /files/.
@@ -528,6 +673,28 @@ fn hubdb_entries(base: &str, tables: &[HubDbTable]) -> Vec<DirEntry> {
         .collect()
 }
 
+/// A page listing as DirEntries: one virtual `{slug}.{id}.json` per page.
+/// Size is 0 (unknown until the page is fetched); `modified` carries the
+/// page's `updatedAt` for the `MtimeSize` signal.
+fn page_entries(base: &str, pages: &[PageEntry]) -> Vec<DirEntry> {
+    pages
+        .iter()
+        .map(|p| {
+            let name = page_file_name(p);
+            DirEntry {
+                link_dir: false,
+                path: format!("{base}/{name}"),
+                name,
+                kind: FileKind::File,
+                size: 0,
+                modified: p.updated_at,
+                mode: None,
+                etag: None,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,6 +748,148 @@ mod tests {
         assert_eq!(hubdb_inner("/design (draft)/x"), None);
         assert_eq!(hubdb_inner("/hubdb2/x"), None); // prefix boundary
         assert_eq!(hubdb_inner("/"), None);
+    }
+
+    #[test]
+    fn published_and_pages_roots_split() {
+        assert_eq!(hubdb_target("/hubdb/pricing.csv"), Some((false, "pricing.csv".into())));
+        assert_eq!(
+            hubdb_target("/hubdb (published)/pricing.csv"),
+            Some((true, "pricing.csv".into()))
+        );
+        assert_eq!(hubdb_target("/hubdb (published)"), Some((true, String::new())));
+        assert_eq!(hubdb_target("/hubdb (published)2/x"), None);
+        assert_eq!(pages_target("/pages (draft)"), Some((false, String::new())));
+        assert_eq!(
+            pages_target("/pages (published)/site/home.5001.json"),
+            Some((true, "site/home.5001.json".into()))
+        );
+        assert_eq!(pages_target("/hubdb/x.csv"), None);
+
+        assert_eq!(page_ref("site/pricing.123.json").expect("site"), ("site-pages", "123"));
+        assert_eq!(page_ref("landing/77.json").expect("bare id"), ("landing-pages", "77"));
+        assert!(page_ref("site").is_err()); // a folder
+        assert!(page_ref("blog/x.1.json").is_err()); // unknown kind
+        let err = page_ref("site/new-page.json").unwrap_err().to_string();
+        assert!(err.contains("created in HubSpot"), "{err}");
+    }
+
+    #[test]
+    fn page_names_round_trip_the_id() {
+        use crate::session::hubspot::{page_entry_from_json, page_patch};
+        let page = |slug: &str| {
+            page_entry_from_json(&serde_json::json!({
+                "id": 5002, "slug": slug, "currentState": "PUBLISHED",
+                "updatedAt": "2024-07-15T09:30:00Z"
+            }))
+            .expect("page")
+        };
+        assert_eq!(page_file_name(&page("products/widget")), "products--widget.5002.json");
+        assert_eq!(page_file_name(&page("")), "home.5002.json");
+        assert_eq!(page_file_name(&page("a:b?c")), "a_b_c.5002.json");
+        assert!(page("x").published);
+        assert_eq!(page_id_from_name("products--widget.5002.json"), Some("5002"));
+        assert_eq!(page_id_from_name("v1.2.5002.json"), Some("5002"));
+        assert_eq!(page_id_from_name("5002.json"), Some("5002"));
+        assert_eq!(page_id_from_name("widget.json"), None);
+        assert_eq!(page_id_from_name("widget.5002.txt"), None);
+        let draft = page_entry_from_json(&serde_json::json!({"id": "1", "state": "DRAFT"}))
+            .expect("draft");
+        assert!(!draft.published);
+
+        // Only changed top-level properties are sent, whole; HubSpot-owned
+        // ones never are; properties absent from the file are left alone.
+        let current = serde_json::json!({
+            "id": "1", "name": "Old", "slug": "s", "url": "https://x/s",
+            "layoutSections": {"dnd_area": {"rows": [{"0": {"name": "m1"}}]}}
+        });
+        let edited = serde_json::json!({
+            "id": "999", "name": "New", "url": "https://other",
+            "layoutSections": {"dnd_area": {"rows": [{"0": {"name": "m1"}}, {"0": {"name": "m2"}}]}}
+        });
+        let patch = page_patch(&current, &edited).expect("patch");
+        assert_eq!(patch.keys().collect::<Vec<_>>(), vec!["layoutSections", "name"]);
+        assert_eq!(patch["layoutSections"], edited["layoutSections"]);
+        assert!(page_patch(&current, &current).expect("same").is_empty());
+        assert!(page_patch(&current, &serde_json::json!([1])).is_err());
+    }
+
+    #[test]
+    fn hubdb_csv_write_plan() {
+        use crate::session::hubspot::{
+            hubdb_plan_write, hubdb_row_from_json, hubdb_table_from_json, parse_csv,
+        };
+        let records = parse_csv("\u{feff}id,a\r\n1,\"x, \"\"y\"\"\nz\"\n\n2,\n").expect("csv");
+        assert_eq!(
+            records,
+            vec![
+                vec!["id".to_string(), "a".to_string()],
+                vec!["1".to_string(), "x, \"y\"\nz".to_string()],
+                vec!["2".to_string(), String::new()],
+            ]
+        );
+        assert!(parse_csv("id\n\"open").is_err());
+
+        let table = hubdb_table_from_json(&serde_json::json!({
+            "id": "7", "name": "t", "published": true,
+            "columns": [
+                {"name": "plan", "type": "TEXT"},
+                {"name": "price", "type": "NUMBER"},
+                {"name": "tags", "type": "MULTISELECT"}
+            ]
+        }))
+        .expect("table");
+        assert!(table.published);
+        let rows: Vec<_> = [
+            serde_json::json!({"id": "1", "values": {"plan": "A", "price": 1}}),
+            serde_json::json!({"id": "2", "values": {"plan": "007", "price": 2.5,
+                "tags": [{"name": "x", "type": "option"}]}}),
+            serde_json::json!({"id": "3", "values": {"plan": "C"}}),
+        ]
+        .iter()
+        .filter_map(hubdb_row_from_json)
+        .collect();
+
+        // Row 1: price changes (a number, not a string). Row 2: untouched —
+        // its text "007" and JSON cell compare equal as rendered. Row 3 is
+        // gone from the file. The id-less row is new; its empty cell is
+        // not sent. `tags` is absent from the header, so it is left alone.
+        let csv = b"id,plan,price\r\n1,A,10\r\n2,007,2.5\r\n,D,\r\n";
+        let plan = hubdb_plan_write(&table, &rows, csv).expect("plan");
+        assert_eq!(plan.updates.len(), 1);
+        assert_eq!(plan.updates[0].0, "1");
+        assert_eq!(serde_json::Value::Object(plan.updates[0].1.clone()), serde_json::json!({"price": 10}));
+        assert_eq!(plan.creates.len(), 1);
+        assert_eq!(serde_json::Value::Object(plan.creates[0].clone()), serde_json::json!({"plan": "D"}));
+        assert_eq!(plan.deletes, vec!["3"]);
+
+        // Clearing a cell sends null; text columns stay text; structured
+        // cells parse as JSON.
+        let csv = b"id,plan,price,tags\n1,42,,\"[{\"\"name\"\":\"\"y\"\"}]\"\n2,007,2.5,\"[{\"\"name\"\":\"\"x\"\",\"\"type\"\":\"\"option\"\"}]\"\n3,C,,\n";
+        let plan = hubdb_plan_write(&table, &rows, csv).expect("plan");
+        assert_eq!(plan.updates.len(), 1);
+        assert_eq!(
+            serde_json::Value::Object(plan.updates[0].1.clone()),
+            serde_json::json!({"plan": "42", "price": null, "tags": [{"name": "y"}]})
+        );
+        assert!(plan.creates.is_empty() && plan.deletes.is_empty());
+
+        // Whole-file validation: nothing is planned from a bad file.
+        for (csv, needle) in [
+            (&b"plan,price\nA,1\n"[..], "must be `id`"),
+            (&b"id,nope\n1,x\n"[..], "isn't in the table"),
+            (&b"id,plan,plan\n1,x,y\n"[..], "twice"),
+            (&b"id,plan\n99,x\n"[..], "id 99 isn't in the table"),
+            (&b"id,plan\n1,x\n1,y\n"[..], "appears twice"),
+            (&b"id,plan\n1,x,extra\n"[..], "cells"),
+            (&b"id,plan,price\n"[..], "refusing"),
+            (&b""[..], "empty"),
+        ] {
+            let err = hubdb_plan_write(&table, &rows, csv).unwrap_err().to_string();
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+        // A header-only file is fine for a table that is already empty.
+        assert_eq!(hubdb_plan_write(&table, &[], b"id,plan\n").expect("empty"), Default::default());
     }
 
     #[test]
@@ -804,9 +1113,11 @@ mod tests {
     /// delete, and the extension whitelist — plus the `/files/` root: paged
     /// listing, mkdir, upload (no whitelist), public CDN read, private
     /// signed-url read, file PATCH rename, async folder rename, and
-    /// recursive delete — plus the `/hubdb/` root: paged table listing, CSV
-    /// reads (header order, escaping, nulls, empty tables), and the
-    /// read-only errors on every mutation.
+    /// recursive delete — plus the HubDB roots: paged table listing, CSV
+    /// reads (header order, escaping, nulls, empty tables), sparse CSV
+    /// write-back to the draft, publish through the published root, and the
+    /// refusals — plus the pages roots: listing, JSON read, a sparse draft
+    /// write that adds a module, and push-live through the published root.
     #[tokio::test]
     #[ignore = "requires the HubSpot mock (FARO_HUBSPOT_MOCK_URL)"]
     async fn live_hubspot_roundtrip() {
@@ -818,6 +1129,12 @@ mod tests {
             return;
         };
         std::env::set_var("FARO_HUBSPOT_API_BASE", &mock);
+        // Restore the mock's HubDB + pages state so the run can repeat.
+        reqwest::Client::new()
+            .post(format!("{mock}/__reset"))
+            .send()
+            .await
+            .expect("reset mock");
 
         let profile = ConnectionProfile {
             icon: None,
@@ -872,11 +1189,18 @@ mod tests {
 
         let fs = HubSpotFs::new(session.clone());
         let roots = fs.list_dir("/").await.expect("roots");
-        assert_eq!(roots.len(), 4);
-        assert!(roots.iter().any(|e| e.name == DRAFT_DIR));
-        assert!(roots.iter().any(|e| e.name == PUBLISHED_DIR));
-        assert!(roots.iter().any(|e| e.name == FILES_DIR));
-        assert!(roots.iter().any(|e| e.name == HUBDB_DIR));
+        assert_eq!(
+            roots.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec![
+                DRAFT_DIR,
+                PUBLISHED_DIR,
+                FILES_DIR,
+                HUBDB_DIR,
+                HUBDB_PUBLISHED_DIR,
+                PAGES_DRAFT_DIR,
+                PAGES_PUBLISHED_DIR
+            ]
+        );
 
         // Walk the draft tree.
         let env_root = fs.list_dir("/design (draft)").await.expect("draft root");
@@ -1046,18 +1370,195 @@ mod tests {
         assert_eq!(String::from_utf8(csv).expect("utf-8"), "id,archived\r\n");
         assert!(read_file(&session, "/hubdb/nope.csv").await.is_err());
 
-        // Every mutation is refused client-side with the read-only error.
+        // The published root lists only published tables and reads what
+        // is live (`pricing` is published one edit behind its draft).
+        let live_root = fs.list_dir("/hubdb (published)").await.expect("published root");
+        assert_eq!(live_root.len(), 2);
+        assert!(!live_root.iter().any(|e| e.name == "archive.csv"));
+        assert!(file_exists(&session, "/hubdb (published)/pricing.csv").await);
+        assert!(!file_exists(&session, "/hubdb (published)/archive.csv").await);
+        let live_before = "id,plan,price,notes\r\n101,Starter,0,\r\n";
+        let read_text = |path: &'static str| {
+            let session = session.clone();
+            async move {
+                String::from_utf8(read_file(&session, path).await.expect(path)).expect("utf-8")
+            }
+        };
+        assert_eq!(read_text("/hubdb (published)/pricing.csv").await, live_before);
+
+        // Write-back to the draft: 101's price changes, 102 is untouched,
+        // 103 is gone from the file (deleted), the id-less row is added.
+        let edited = "id,plan,price,notes\r\n\
+             101,Starter,5,\r\n\
+             102,\"Pro, annual\",49.5,\"said \"\"hi\"\"\nthen left\"\r\n\
+             ,Team,99,new\r\n";
+        write_file(&session, "/hubdb/pricing.csv", edited.as_bytes())
+            .await
+            .expect("hubdb write");
+        let draft_after = "id,plan,price,notes\r\n\
+             101,Starter,5,\r\n\
+             102,\"Pro, annual\",49.5,\"said \"\"hi\"\"\nthen left\"\r\n\
+             900,Team,99,new\r\n";
+        assert_eq!(read_text("/hubdb/pricing.csv").await, draft_after);
+        // Nothing went live.
+        assert_eq!(read_text("/hubdb (published)/pricing.csv").await, live_before);
+
+        // The requests were sparse: one changed cell, one new row, one purge.
+        let calls = |key: &'static str| {
+            let url = format!("{mock}/__calls");
+            async move {
+                let v: serde_json::Value = reqwest::get(url).await.expect("calls").json().await.expect("json");
+                v[key].clone()
+            }
+        };
+        assert_eq!(
+            calls("hubdb").await,
+            serde_json::json!([
+                {"table": "pricing", "op": "update",
+                 "inputs": [{"id": "101", "values": {"price": 5}}]},
+                {"table": "pricing", "op": "create",
+                 "inputs": [{"values": {"plan": "Team", "price": 99, "notes": "new"}}]},
+                {"table": "pricing", "op": "purge", "inputs": ["103"]}
+            ])
+        );
+
+        // Saving the same rows under the published root changes no rows and
+        // publishes the draft.
+        write_file(&session, "/hubdb (published)/pricing.csv", draft_after.as_bytes())
+            .await
+            .expect("hubdb publish");
+        assert_eq!(read_text("/hubdb (published)/pricing.csv").await, draft_after);
+        assert_eq!(calls("hubdb").await.as_array().expect("calls").len(), 3);
+        // Publishing a never-published table makes it appear as published.
+        write_file(&session, "/hubdb (published)/archive.csv", b"id,archived\r\n,true\r\n")
+            .await
+            .expect("first publish");
+        assert_eq!(fs.list_dir("/hubdb (published)").await.expect("relist").len(), 3);
+        assert_eq!(
+            read_text("/hubdb (published)/archive.csv").await,
+            "id,archived\r\n901,true\r\n"
+        );
+
+        // A bad file changes nothing; tables themselves are HubSpot's.
+        for (path, body, needle) in [
+            ("/hubdb/pricing.csv", "id,nope\n101,x\n", "isn't in the table"),
+            ("/hubdb/pricing.csv", "id,plan\n555,x\n", "id 555"),
+            ("/hubdb/pricing.csv", "id,plan\n", "refusing"),
+            ("/hubdb/brand-new.csv", "id,plan\n,x\n", "created in HubSpot"),
+        ] {
+            let err = write_file(&session, path, body.as_bytes()).await.unwrap_err();
+            assert!(format!("{err:#}").contains(needle), "{needle}: {err:#}");
+        }
+        assert_eq!(read_text("/hubdb/pricing.csv").await, draft_after);
         for err in [
-            write_file(&session, "/hubdb/pricing.csv", b"id,plan\n")
-                .await
-                .unwrap_err(),
             fs.rename("/hubdb/pricing.csv", "/hubdb/x.csv")
                 .await
                 .unwrap_err(),
-            fs.delete("/hubdb/pricing.csv", false).await.unwrap_err(),
+            fs.delete("/hubdb (published)/pricing.csv", false).await.unwrap_err(),
             fs.create_dir("/hubdb/sub").await.unwrap_err(),
         ] {
-            assert!(err.to_string().contains("read-only"), "{err}");
+            assert!(err.to_string().contains("in HubSpot"), "{err}");
+        }
+
+        // ---- pages roots (CMS Pages API v3, virtual JSON files) ----
+
+        let kinds = fs.list_dir("/pages (draft)").await.expect("pages root");
+        assert_eq!(
+            kinds.iter().map(|e| (e.name.as_str(), e.kind)).collect::<Vec<_>>(),
+            vec![("site", FileKind::Directory), ("landing", FileKind::Directory)]
+        );
+        // Paged at 2 by the mock; the homepage's empty slug becomes `home`.
+        let site = fs.list_dir("/pages (draft)/site").await.expect("site pages");
+        assert_eq!(
+            site.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["home.5001.json", "products--widget.5002.json", "coming-soon.5003.json"]
+        );
+        assert_eq!(site[1].path, "/pages (draft)/site/products--widget.5002.json");
+        assert_eq!(site[1].modified, Some(1_721_035_800));
+        // The published root leaves out the page that was never published.
+        assert_eq!(fs.list_dir("/pages (published)/site").await.expect("live").len(), 2);
+        assert_eq!(fs.list_dir("/pages (draft)/landing").await.expect("landing").len(), 1);
+        assert!(fs.list_dir("/pages (draft)/blog").await.is_err());
+        let widget = "/pages (draft)/site/products--widget.5002.json";
+        let widget_live = "/pages (published)/site/products--widget.5002.json";
+        assert!(file_exists(&session, widget).await);
+        assert!(file_exists(&session, "/pages (draft)/site").await);
+        assert!(file_exists(&session, "/pages (draft)/site/coming-soon.5003.json").await);
+        assert!(!file_exists(&session, "/pages (published)/site/coming-soon.5003.json").await);
+        assert!(!file_exists(&session, "/pages (draft)/site/gone.4040.json").await);
+
+        // Read the page, add a second module with its field values, and
+        // touch properties HubSpot owns (which must not be sent).
+        let read_page = |path: &'static str| {
+            let session = session.clone();
+            async move {
+                let bytes = read_file(&session, path).await.expect(path);
+                serde_json::from_slice::<serde_json::Value>(&bytes).expect("page json")
+            }
+        };
+        let mut page = read_page(widget).await;
+        assert_eq!(page["name"], "Widget");
+        let rows = page["layoutSections"]["dnd_area"]["rows"]
+            .as_array_mut()
+            .expect("rows");
+        assert_eq!(rows.len(), 1);
+        rows.push(serde_json::json!({"0": {
+            "name": "dnd_area-module-2", "type": "custom_widget", "w": 12, "x": 0,
+            "params": {"path": "../modules/cta", "button_text": "Book a demo"}
+        }}));
+        page["id"] = serde_json::json!("999");
+        page["url"] = serde_json::json!("https://elsewhere.example");
+        let edited_page = serde_json::to_vec_pretty(&page).expect("serialize");
+        write_file(&session, widget, &edited_page).await.expect("page write");
+
+        let draft = read_page(widget).await;
+        assert_eq!(draft["id"], "5002");
+        assert_eq!(draft["layoutSections"]["dnd_area"]["rows"].as_array().expect("rows").len(), 2);
+        assert_eq!(
+            draft["layoutSections"]["dnd_area"]["rows"][1]["0"]["params"]["button_text"],
+            "Book a demo"
+        );
+        // One PATCH, carrying only the property that changed.
+        let patches = calls("pages").await;
+        assert_eq!(patches.as_array().expect("patches").len(), 1);
+        assert_eq!(
+            patches[0].as_object().expect("patch").keys().collect::<Vec<_>>(),
+            vec!["layoutSections"]
+        );
+        // The live page still has one module until the draft is pushed.
+        let live = read_page(widget_live).await;
+        assert_eq!(live["layoutSections"]["dnd_area"]["rows"].as_array().expect("rows").len(), 1);
+
+        // Saving under the published root pushes the draft live (no second
+        // PATCH — the content already matches the draft).
+        write_file(&session, widget_live, &edited_page).await.expect("push live");
+        let live = read_page(widget_live).await;
+        assert_eq!(live["layoutSections"]["dnd_area"]["rows"].as_array().expect("rows").len(), 2);
+        assert_eq!(calls("pages").await.as_array().expect("patches").len(), 1);
+        // A bare `{id}.json` name reaches the same page.
+        assert_eq!(read_page("/pages (draft)/site/5002.json").await["id"], "5002");
+
+        // Refusals: a page that was never published can't be pushed live,
+        // bad JSON changes nothing, and pages are created in HubSpot.
+        assert!(write_file(
+            &session,
+            "/pages (published)/site/coming-soon.5003.json",
+            b"{}"
+        )
+        .await
+        .is_err());
+        let err = write_file(&session, widget, b"{not json").await.unwrap_err();
+        assert!(err.to_string().contains("valid JSON"), "{err}");
+        let err = write_file(&session, "/pages (draft)/site/new-page.json", b"{}")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("created in HubSpot"), "{err}");
+        for err in [
+            fs.rename(widget, "/pages (draft)/site/x.5002.json").await.unwrap_err(),
+            fs.delete(widget, false).await.unwrap_err(),
+            fs.create_dir("/pages (draft)/site/sub").await.unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("in HubSpot"), "{err}");
         }
 
         // The design roots are untouched by all of the above.
@@ -1139,10 +1640,14 @@ mod tests {
         assert!(!session.surfaces.design);
         assert!(session.surfaces.files);
         assert!(session.surfaces.hubdb);
+        // Pages ride the same `content` scope as the design roots.
+        assert!(!session.surfaces.pages);
 
         let fs = HubSpotFs::new(session);
         let roots = fs.list_dir("/").await.expect("roots");
-        assert_eq!(roots.len(), 2);
+        assert_eq!(roots.len(), 3);
+        assert!(roots.iter().any(|e| e.name == HUBDB_PUBLISHED_DIR));
+        assert!(!roots.iter().any(|e| e.name == PAGES_DRAFT_DIR));
         assert!(!roots.iter().any(|e| e.name == DRAFT_DIR));
         assert!(!roots.iter().any(|e| e.name == PUBLISHED_DIR));
         assert!(roots.iter().any(|e| e.name == FILES_DIR));
@@ -1152,6 +1657,11 @@ mod tests {
             .list_dir("/design (draft)")
             .await
             .expect_err("design root without content scope");
+        assert!(err.to_string().contains("`content`"), "{err}");
+        let err = fs
+            .list_dir("/pages (draft)")
+            .await
+            .expect_err("pages root without content scope");
         assert!(err.to_string().contains("`content`"), "{err}");
 
         // The remaining surfaces are unaffected.

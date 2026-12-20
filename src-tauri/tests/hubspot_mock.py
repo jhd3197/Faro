@@ -15,7 +15,9 @@ renames, signed URLs for PRIVATE files, async folder updates (task token +
 status poll), and folder delete. The HubDB side serves three tables (paged
 listings at 2, to force cursor loops): table metadata with columns, and
 draft rows exercising text, numbers, nulls, missing keys, unicode, and
-values with commas/quotes/newlines (to prove the client's CSV escaping).
+values with commas/quotes/newlines (to prove the client's CSV escaping),
+plus the draft row batch writes and publish. The Pages side serves site and
+landing pages with a draft and a live version each.
 
 Run:  python src-tauri/tests/hubspot_mock.py <port>
 Endpoints (Source Code API):
@@ -38,10 +40,25 @@ Endpoints (Files API v3):
   DELETE /files/v3/folders/{id}                         (400 when non-empty)
   GET    /cdn{path}          public file bytes (PRIVATE files 404 here)
   GET    /cdn-signed/{id}?token=...                     signed-url target
-Endpoints (HubDB API v3, read-only):
+Endpoints (HubDB API v3):
   GET    /cms/v3/hubdb/tables?limit=&after=             paged table listing
   GET    /cms/v3/hubdb/tables/{idOrName}/draft          table metadata+columns
+  GET    /cms/v3/hubdb/tables/{idOrName}                published (404 if never)
   GET    /cms/v3/hubdb/tables/{idOrName}/rows/draft?limit=&after=  paged rows
+  GET    /cms/v3/hubdb/tables/{idOrName}/rows           published rows
+  POST   /cms/v3/hubdb/tables/{idOrName}/rows/draft/batch/update  sparse values
+  POST   /cms/v3/hubdb/tables/{idOrName}/rows/draft/batch/create
+  POST   /cms/v3/hubdb/tables/{idOrName}/rows/draft/batch/purge   row ids
+  POST   /cms/v3/hubdb/tables/{idOrName}/draft/publish  draft -> published
+Endpoints (CMS Pages API v3; {c} = site-pages | landing-pages):
+  GET    /cms/v3/pages/{c}?limit=&after=                paged listing
+  GET    /cms/v3/pages/{c}/{id}                         live version
+  GET    /cms/v3/pages/{c}/{id}/draft                   draft version
+  PATCH  /cms/v3/pages/{c}/{id}/draft                   top-level replace; 400
+                                                        on a read-only property
+  POST   /cms/v3/pages/{c}/{id}/draft/push-live         400 unless published
+Test hooks (no auth): GET /__calls returns the HubDB batch bodies and page
+PATCH bodies received; POST /__reset restores the HubDB and pages state.
 Auth: API calls need `Authorization: Bearer pat-test`, else 401. The /cdn
 paths are unauthenticated (they are the CDN, not the API).
 400 hook: PUT with a non-whitelisted extension fails with 400.
@@ -158,6 +175,67 @@ HUBDB_TABLES = {
     },
 }
 
+# Published snapshots: table name -> rows (absent = never published).
+# `pricing` is published one edit behind its draft; `archive` never was.
+HUBDB_PUBLISHED = {
+    "pricing": [
+        {"id": "101", "values": {"plan": "Starter", "price": 0, "notes": None}},
+    ],
+    "team": [
+        {"id": "201", "values": {"full_name": "Ada", "active": True}},
+    ],
+}
+HUBDB_NEXT_ROW = [900]
+# Every batch body received, so a test can prove writes are sparse.
+HUBDB_CALLS = []
+
+# --- CMS Pages API v3 state ----------------------------------------------------
+PAGE_READ_ONLY = ("id", "createdAt", "updatedAt", "currentState", "url")
+
+
+def _page(pid, slug, name, published, html):
+    layout = {"dnd_area": {"rows": [{"0": {
+        "name": "dnd_area-module-1", "type": "custom_widget", "w": 12, "x": 0,
+        "params": {"path": "@hubspot/rich_text", "html": html}}}]}}
+    draft = {"id": pid, "slug": slug, "name": name, "htmlTitle": name,
+             "state": "PUBLISHED" if published else "DRAFT",
+             "currentState": "PUBLISHED" if published else "DRAFT",
+             "createdAt": ISO, "updatedAt": ISO,
+             "url": f"https://mock.example/{slug}",
+             "layoutSections": layout, "widgets": {}, "widgetContainers": {}}
+    return {"draft": draft, "live": json.loads(json.dumps(draft)) if published else None}
+
+
+# collection -> {page id -> {"draft": {...}, "live": {...} | None}}
+PAGES = {
+    "site-pages": {
+        "5001": _page("5001", "", "Home", True, "<p>home</p>"),
+        "5002": _page("5002", "products/widget", "Widget", True, "<p>widget</p>"),
+        "5003": _page("5003", "coming-soon", "Coming soon", False, "<p>soon</p>"),
+    },
+    "landing-pages": {
+        "6001": _page("6001", "offer", "Offer", True, "<p>offer</p>"),
+    },
+}
+# Every draft PATCH body received, so a test can prove writes are sparse.
+PAGE_PATCHES = []
+
+# Pristine copies, restored by `POST /__reset` so a test run can repeat
+# against a long-lived mock.
+_INITIAL = json.dumps({"tables": HUBDB_TABLES, "published": HUBDB_PUBLISHED,
+                       "pages": PAGES})
+
+
+def reset_state():
+    initial = json.loads(_INITIAL)
+    for store, key in ((HUBDB_TABLES, "tables"), (HUBDB_PUBLISHED, "published"),
+                       (PAGES, "pages")):
+        store.clear()
+        store.update(initial[key])
+    HUBDB_NEXT_ROW[0] = 900
+    del HUBDB_CALLS[:]
+    del PAGE_PATCHES[:]
+
 
 def fm_file_json(f):
     """The wire shape of one file (no `data`; signed urls for PRIVATE)."""
@@ -270,7 +348,10 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code, obj=None, headers=None, raw=None):
-        body = raw if raw is not None else json.dumps(obj).encode()
+        if raw is None and obj is None:
+            body = b""
+        else:
+            body = raw if raw is not None else json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type",
                          "application/octet-stream" if raw is not None
@@ -366,8 +447,60 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return (m.group(1) or "").strip("/")
 
+    def _pages_route(self):
+        """`/cms/v3/pages/{collection}(/{rest})` -> (collection, rest), else
+        None."""
+        u = urlparse(self.path)
+        m = re.match(r"^/cms/v3/pages/(site-pages|landing-pages)(?:/(.*))?$", u.path)
+        if not m:
+            return None
+        return m.group(1), (m.group(2) or "").strip("/")
+
     def _query(self):
         return parse_qs(urlparse(self.path).query)
+
+    # ---- CMS Pages API v3 handlers ----
+
+    def _pages_get(self, collection, rest):
+        pages = PAGES[collection]
+        if not rest:
+            return self._send(200, fm_paged([p["draft"] for p in pages.values()],
+                                            self._query(), page_cap=FM_PAGE_LIMIT))
+        pid, _, tail = rest.partition("/")
+        page = pages.get(pid)
+        if page is None or tail not in ("", "draft"):
+            return self._send(404, {"status": "error", "message": "Not Found"})
+        body = page["draft"] if tail == "draft" else page["live"]
+        if body is None:
+            return self._send(404, {"status": "error", "message": "not published"})
+        self._send(200, body)
+
+    def _pages_patch(self, collection, rest):
+        pid, _, tail = rest.partition("/")
+        page = PAGES[collection].get(pid)
+        if page is None or tail != "draft":
+            return self._send(404, {"status": "error", "message": "Not Found"})
+        body = self._json_body()
+        PAGE_PATCHES.append(body)
+        bad = [k for k in body if k in PAGE_READ_ONLY]
+        if bad:
+            return self._send(400, {"status": "error",
+                                    "message": f"read-only property: {bad[0]}"})
+        # Top-level replace, no deep merge: a partial layoutSections would
+        # drop every module it leaves out.
+        page["draft"].update(body)
+        self._send(200, page["draft"])
+
+    def _pages_post(self, collection, rest):
+        parts = rest.split("/")
+        page = PAGES[collection].get(parts[0])
+        if page is None or parts[1:] != ["draft", "push-live"]:
+            return self._send(404, {"status": "error", "message": "Not Found"})
+        if page["live"] is None:
+            return self._send(400, {"status": "error",
+                                    "message": "page is not published"})
+        page["live"] = json.loads(json.dumps(page["draft"]))
+        self._send(204)
 
     # ---- Files API v3 handlers ----
 
@@ -535,7 +668,7 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return {}
 
-    # ---- HubDB API v3 handlers (read-only) ----
+    # ---- HubDB API v3 handlers ----
 
     def _hubdb_table(self, id_or_name):
         key = unquote(id_or_name)
@@ -549,7 +682,8 @@ class Handler(BaseHTTPRequestHandler):
         if not rest:
             # Table listing: summaries only (no columns/rows), paged at 2.
             summaries = [{"id": t["id"], "name": t["name"], "label": t["label"],
-                          "updatedAt": t["updatedAt"]}
+                          "updatedAt": t["updatedAt"],
+                          "published": t["name"] in HUBDB_PUBLISHED}
                          for t in HUBDB_TABLES.values()]
             return self._send(200, fm_paged(summaries, q, page_cap=FM_PAGE_LIMIT))
         if rest.endswith("/rows/draft"):
@@ -563,8 +697,65 @@ class Handler(BaseHTTPRequestHandler):
             if t is None:
                 return self._send(404, {"status": "error", "message": "Not Found"})
             detail = {k: v for k, v in t.items() if k != "rows"}
+            detail["published"] = t["name"] in HUBDB_PUBLISHED
             return self._send(200, detail)
-        self._send(404, {"status": "error", "message": "Not Found"})
+        # Published variants: 404 for a table that was never published.
+        rows_only = rest.endswith("/rows")
+        t = self._hubdb_table(rest[:-len("/rows")] if rows_only else rest)
+        if t is None or t["name"] not in HUBDB_PUBLISHED:
+            return self._send(404, {"status": "error", "message": "Not Found"})
+        if rows_only:
+            return self._send(200, fm_paged(list(HUBDB_PUBLISHED[t["name"]]), q,
+                                            page_cap=FM_PAGE_LIMIT))
+        detail = {k: v for k, v in t.items() if k != "rows"}
+        detail["published"] = True
+        self._send(200, detail)
+
+    def _hubdb_post(self, rest):
+        for suffix in ("/rows/draft/batch/update", "/rows/draft/batch/create",
+                       "/rows/draft/batch/purge", "/draft/publish"):
+            if rest.endswith(suffix):
+                t = self._hubdb_table(rest[:-len(suffix)])
+                break
+        else:
+            return self._send(404, {"status": "error", "message": "Not Found"})
+        if t is None:
+            return self._send(404, {"status": "error", "message": "Not Found"})
+        if suffix == "/draft/publish":
+            HUBDB_PUBLISHED[t["name"]] = json.loads(json.dumps(t["rows"]))
+            return self._send(200, {"id": t["id"], "name": t["name"],
+                                    "published": True})
+        inputs = self._json_body().get("inputs", [])
+        op = suffix.rsplit("/", 1)[-1]
+        HUBDB_CALLS.append({"table": t["name"], "op": op, "inputs": inputs})
+        if len(inputs) > 100:
+            return self._send(400, {"status": "error",
+                                    "message": "at most 100 inputs"})
+        cols = {c["name"] for c in t["columns"]}
+        if op == "purge":
+            ids = {str(i) for i in inputs}
+            t["rows"] = [r for r in t["rows"] if r["id"] not in ids]
+            return self._send(204)
+        out = []
+        for item in inputs:
+            values = item.get("values", {})
+            if any(k not in cols for k in values):
+                return self._send(400, {"status": "error",
+                                        "message": "unknown column"})
+            if op == "create":
+                row = {"id": str(HUBDB_NEXT_ROW[0]), "values": dict(values)}
+                HUBDB_NEXT_ROW[0] += 1
+                t["rows"].append(row)
+            else:
+                row = next((r for r in t["rows"] if r["id"] == str(item.get("id"))),
+                           None)
+                if row is None:
+                    return self._send(404, {"status": "error",
+                                            "message": "row not found"})
+                row["values"].update(values)  # sparse: other cells untouched
+            out.append(row)
+        self._send(200 if op == "update" else 201, {"status": "COMPLETE",
+                                                    "results": out})
 
     def _fm_cdn(self, signed):
         """Unauthenticated CDN leg: /cdn{path} serves PUBLIC files (PRIVATE
@@ -594,6 +785,14 @@ class Handler(BaseHTTPRequestHandler):
                                     "portalDomain": "mock.hubspot.com"})
         if self.path.startswith("/cdn"):
             return self._fm_cdn(signed=self.path.startswith("/cdn-signed"))
+        if self.path == "/__calls":
+            # Test-only introspection: the write bodies the mock received.
+            return self._send(200, {"hubdb": HUBDB_CALLS, "pages": PAGE_PATCHES})
+        proute = self._pages_route()
+        if proute is not None:
+            if not self._authed() or self._scope_blocked():
+                return
+            return self._pages_get(*proute)
         hrest = self._hubdb_route()
         if hrest is not None:
             if not self._authed():
@@ -633,6 +832,19 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, raw=data)
 
     def do_POST(self):
+        if self.path == "/__reset":
+            reset_state()
+            return self._send(204)
+        proute = self._pages_route()
+        if proute is not None:
+            if not self._authed() or self._scope_blocked():
+                return
+            return self._pages_post(*proute)
+        hrest = self._hubdb_route()
+        if hrest is not None:
+            if not self._authed():
+                return
+            return self._hubdb_post(hrest)
         froute = self._files_route()
         if froute is None:
             return self._send(404, {"status": "error", "message": "Not Found"})
@@ -646,6 +858,11 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"status": "error", "message": "Not Found"})
 
     def do_PATCH(self):
+        proute = self._pages_route()
+        if proute is not None:
+            if not self._authed() or self._scope_blocked():
+                return
+            return self._pages_patch(*proute)
         froute = self._files_route()
         if froute is None:
             return self._send(404, {"status": "error", "message": "Not Found"})
