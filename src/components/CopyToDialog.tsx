@@ -105,7 +105,8 @@ export function CopyToDialog() {
             value={destProfileId}
             searchable
             placeholder="Choose a connection…"
-            options={profiles.map((p) => ({ value: p.id, label: p.name, hint: p.protocol }))}
+            // A plain web server can't receive files.
+            options={profiles.filter((p) => p.protocol !== "http").map((p) => ({ value: p.id, label: p.name, hint: p.protocol }))}
             onChange={(id) => {
               setDestProfileId(id);
               const p = profiles.find((x) => x.id === id);

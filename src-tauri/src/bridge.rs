@@ -15,7 +15,7 @@
 //!   * bound to 127.0.0.1 only,
 //!   * guarded by a bearer token that persists until the user regenerates it
 //!     (so a saved MCP config keeps working across launches),
-//!   * every session must be explicitly opted in ("Allow agent access"),
+//!   * every server must be given access in the matrix (Off / Ask / Auto),
 //!   * each side-effecting request is approved interactively in the Faro UI
 //!     (emit event → await oneshot → resolve), UNLESS the user has relaxed the
 //!     approval policy (allow-all, auto-approve read-only ops, or auto-approve

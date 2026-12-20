@@ -73,7 +73,10 @@ try {
   // 2. Still no connections: the remote pane offers the same two ways in.
   await load();
   assert.equal(await page.$('[role="dialog"]'), null, 'the welcome shows once');
-  await page.waitForFunction(() => document.querySelector('[data-no-connections]')?.textContent.includes('Import 11 found'));
+  await page.waitForFunction(() => document.querySelector('[data-no-connections]')?.textContent.includes('Import 8 from'));
+  // Each button names its source and the count that source really opens with.
+  assert.deepEqual(await page.$$eval('[data-import-source]', (b) => b.map((x) => [x.dataset.importSource, x.textContent.match(/\d+/)[0]])),
+    [['openssh', '8'], ['filezilla', '3']]);
   await shot(page, 'no-connections');
   assert.doesNotMatch(await page.evaluate(() => document.body.textContent), /Pick a server in the left rail/, 'no contradictory pane message');
   // Browsing local files keeps the listing, with a strip above it.

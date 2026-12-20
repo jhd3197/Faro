@@ -492,6 +492,7 @@ export function Settings({ onClose }: Props) {
               <CheckRow
                 label="Ask before overwriting"
                 help="Prompt with overwrite / keep both / skip. Off applies the choice above silently."
+                focus={SETTINGS_FOCUS.existingFiles}
                 checked={s.promptOnOverwrite}
                 onChange={s.setPromptOnOverwrite}
               />

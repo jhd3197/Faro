@@ -72,6 +72,8 @@ import type {
   AuthNoticeEvent,
   AccessStatus,
   CloudflaredStatus,
+  ImportedConnection,
+  ImportNeed,
   ImporterPaths,
   FaroImport,
   CfAccountStatus,
@@ -693,7 +695,10 @@ export const ipc = {
   importPutty: () => invoke<ProfilePreview[]>("import_putty"),
 
   saveImportedProfiles: (previews: ProfilePreview[]) =>
-    invoke<number>("save_imported_profiles", { previews }),
+    invoke<ImportedConnection[]>("save_imported_profiles", { previews }),
+  /** What each saved connection still lacks before it can connect. */
+  connectionNeeds: (ids: string[]) =>
+    invoke<Record<string, ImportNeed[]>>("connection_needs", { ids }),
 
   // ---- Cloudflare account (issue #57) ----
   cfAccountStatus: () => invoke<CfAccountStatus>("cf_account_status"),
@@ -786,6 +791,9 @@ export const ipc = {
     invoke<string[]>("sync_execute", { sessionId, plan }),
 
   folderSyncConflicts: (pairId: string) => invoke<import("./types").TwoWayConflict[]>("folder_sync_conflicts", { pairId }),
+  /** Both versions of a conflicting text file; null for a deleted side. */
+  folderSyncCompare: (pairId: string, relative: string) =>
+    invoke<{ local: string | null; remote: string | null }>("folder_sync_compare", { pairId, relative }),
   folderSyncResolve: (pairId: string, conflict: import("./types").TwoWayConflict, local: boolean) => invoke<void>("folder_sync_resolve", { pairId, conflict, local }),
   syncRecoveryPurge: (sessionId: SessionId, root: string, local: boolean, staging: boolean, days: number, entries: SyncRecoveryEntry[]) => invoke<number>("sync_recovery_purge", { sessionId, root, local, staging, days, entries }),
   syncRecoveryList: (sessionId: SessionId, root: string, local: boolean, staging = false) =>

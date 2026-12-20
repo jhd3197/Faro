@@ -162,6 +162,7 @@ impl RemoteFs for SftpFs {
             has_directories: true,
             has_shell: true,
             has_commands: false,
+            read_only: false,
             change_signal: ChangeSignal::MtimeSize,
         }
     }

@@ -293,6 +293,51 @@ pub struct Transfer {
     /// tar stream, absent for an ordinary one-file transfer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<u32>,
+    /// The connection this row runs on, so the panel can name it and reopen it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    /// The strongest check a finished upload passed on the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified: Option<UploadCheck>,
+    /// What gets a failed or canceled row moving again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery>,
+    /// Existing files a folder stream left alone (they are not in `files`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept: Option<u32>,
+    /// The server kept existing files without saying how many, so `files` is
+    /// what was offered and not what arrived.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub uncounted: bool,
+    /// The per-file rows that took over from a folder stream that failed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub replaced_by: Vec<String>,
+}
+
+/// How a finished upload was checked. Only what the engine completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UploadCheck {
+    /// Every byte was sent; the service reports no size that can be compared.
+    Sent,
+    /// The server lists the file at the size that was sent.
+    Size,
+    /// The server's checksum of the file matches the local one.
+    Checksum,
+}
+
+/// What gets a failed or canceled row moving again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Recovery {
+    /// Run the same job again.
+    Retry,
+    /// A sync replacement: the sync has to check for conflicts again.
+    Replan,
+    /// It never got as far as a job, so it has to be started again.
+    StartAgain,
+    /// A folder stream that failed: its files are being sent one by one.
+    PerFile,
 }
 
 impl Transfer {
@@ -353,6 +398,20 @@ enum RetryInfo {
     /// Unit tests drive the runner with a fake copy loop.
     #[cfg(test)]
     Test(TestCopy),
+}
+
+impl RetryInfo {
+    /// Run on `open` instead of the connection the job first started on.
+    fn use_session(&mut self, open: Arc<Session>) {
+        match self {
+            RetryInfo::Download { session, .. }
+            | RetryInfo::Upload { session, .. }
+            | RetryInfo::SyncReplacement { session, .. }
+            | RetryInfo::TarFolder { session, .. } => *session = open,
+            #[cfg(test)]
+            RetryInfo::Test(_) => {}
+        }
+    }
 }
 
 /// The fake copy loop unit tests hand the runner.
@@ -741,6 +800,10 @@ impl TransferManager {
             notice: Some(format!("{files} files as one stream")),
             restored: false,
             files: Some(files as u32),
+            profile_id: Some(session.profile().id.clone()),
+            verified: None,
+            recovery: None,
+            kept: None, uncounted: false, replaced_by: Vec::new(),
         };
         self.insert(transfer.clone()).await;
         self.emit("transfer://added", &transfer);
@@ -854,8 +917,24 @@ impl TransferManager {
             )
             .await
         };
-        if let Err(e) = result {
-            tracing::warn!("per-file fallback for {id} could not start: {e:#}");
+        match result {
+            Ok(ids) => {
+                self.update(id, |t| t.replaced_by = ids).await;
+                if let Some(t) = self.get(id).await {
+                    self.emit("transfer://updated", &t);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("per-file fallback for {id} could not start: {e:#}");
+                self.update(id, |t| {
+                    t.recovery = Some(Recovery::Retry);
+                    t.notice = None;
+                })
+                .await;
+                if let Some(t) = self.get(id).await {
+                    self.emit("transfer://error", &t);
+                }
+            }
         }
     }
 
@@ -913,6 +992,10 @@ impl TransferManager {
                 stalled: false,
                 notice: None,
                 restored: true, files: None,
+                profile_id: Some(row.connection_id.clone()),
+                verified: None,
+                recovery: None,
+                kept: None, uncounted: false, replaced_by: Vec::new(),
             };
             let state = ResumeState {
                 ranges,
@@ -1205,22 +1288,34 @@ impl TransferManager {
 
     /// Checksum a finished upload against the server (Phase 6). Object-store
     /// uploads check their ETag inside [`Self::run_object_upload`]; delta
-    /// uploads are hash-checked by the daemon already.
+    /// uploads are hash-checked by the daemon already. `false` means no
+    /// checksum was compared, not that one failed.
     async fn verify_upload(
         &self,
         id: &str,
         session: &Arc<Session>,
         local: &Path,
         remote_path: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        match &**session {
+            // The daemon hash-checks every delta upload, whatever the setting.
+            Session::Agent(_) if self.get(id).await.is_some_and(|t| t.delta.is_some()) => {
+                return Ok(true);
+            }
+            // Set by `run_object_upload` when the ETag matched.
+            Session::Object(_) => {
+                return Ok(self.get(id).await.is_some_and(|t| t.verified == Some(UploadCheck::Checksum)));
+            }
+            _ => {}
+        }
         if !self.verify_enabled() {
-            return Ok(());
+            return Ok(false);
         }
         match &**session {
             Session::Ssh(ssh) => {
                 let Some(remote) = verify::remote_sha256(ssh, remote_path).await else {
                     tracing::info!("{remote_path}: no remote sha256; checked size only");
-                    return Ok(());
+                    return Ok(false);
                 };
                 let local = verify::local_sha256(local).await?;
                 if local != remote {
@@ -1228,18 +1323,15 @@ impl TransferManager {
                 }
             }
             Session::Agent(agent) => {
-                if self.get(id).await.is_some_and(|t| t.delta.is_some()) {
-                    return Ok(());
-                }
                 let remote = verify::agent_hash(agent, remote_path).await?;
                 let local = verify::local_agent_hash(local).await?;
                 if local != remote {
                     return Err(verify::mismatch("BLAKE3", &local, &remote));
                 }
             }
-            _ => {}
+            _ => return Ok(false),
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The live counters for `id`, created on first use.
@@ -1336,21 +1428,35 @@ impl TransferManager {
         }
     }
 
-    /// Drop finished rows (Done / Skipped / Canceled) from `ids`, so "Clear
-    /// finished" frees them here too instead of only hiding them in the UI.
+    /// Drop rows that have ended (Done / Skipped / Canceled / Error) from `ids`,
+    /// so clearing or dismissing them frees them here too instead of only
+    /// hiding them in the UI. Which of them to drop is the caller's choice:
+    /// "Clear finished" leaves failures out until they are dismissed.
     pub async fn forget_finished(&self, ids: &[String]) {
-        let mut transfers = self.transfers.lock().await;
-        let mut retry = self.retry.lock().await;
-        let mut pauses = self.pauses.lock().await;
-        for id in ids {
-            let finished = transfers.get(id).is_some_and(|t| {
-                matches!(t.status, TransferStatus::Done | TransferStatus::Skipped | TransferStatus::Canceled)
-            });
-            if finished {
-                transfers.remove(id);
-                retry.remove(id);
-                pauses.remove(id);
+        let mut failed = Vec::new();
+        {
+            let mut transfers = self.transfers.lock().await;
+            let mut retry = self.retry.lock().await;
+            let mut pauses = self.pauses.lock().await;
+            for id in ids {
+                let Some(status) = transfers.get(id).map(|t| t.status) else { continue };
+                if matches!(
+                    status,
+                    TransferStatus::Done | TransferStatus::Skipped | TransferStatus::Canceled | TransferStatus::Error
+                ) {
+                    transfers.remove(id);
+                    retry.remove(id);
+                    pauses.remove(id);
+                    if status == TransferStatus::Error {
+                        failed.push(id.clone());
+                    }
+                }
             }
+        }
+        // A failure keeps its partial file for a retry. Dismissing it gives
+        // that up, or the row would be back after a restart.
+        for id in failed {
+            self.forget_resume(&id, true).await;
         }
     }
 
@@ -1681,23 +1787,35 @@ impl TransferManager {
         t.error = None;
         t.retry_attempt = None;
         t.notice = None;
+        t.recovery = None;
+        t.verified = None;
+        t.kept = None;
+        t.replaced_by.clear();
         Ok(())
     }
 
-    pub async fn retry(self: &Arc<Self>, id: &str, app: &AppHandle) -> Result<()> {
+    pub async fn retry(self: &Arc<Self>, id: &str, open: Option<Arc<Session>>, app: &AppHandle) -> Result<()> {
         anyhow::ensure!(!matches!(self.retry.lock().await.get(id), Some(RetryInfo::SyncReplacement { .. })),
             "Re-plan this sync before retrying a replacement so destination conflicts are checked again");
         match self.get(id).await.map(|t| t.status) {
             Some(TransferStatus::Error) | Some(TransferStatus::Canceled) => {}
             _ => anyhow::bail!("only failed or canceled transfers can be retried"),
         }
-        let info = self
-            .retry
-            .lock()
-            .await
-            .get(id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("transfer {id} cannot be retried"))?;
+        anyhow::ensure!(
+            self.get(id).await.is_some_and(|t| t.recovery != Some(Recovery::PerFile)),
+            "The files of this folder are already being sent one by one"
+        );
+        let info = {
+            let mut retry = self.retry.lock().await;
+            let info = retry
+                .get_mut(id)
+                .ok_or_else(|| anyhow::anyhow!("This transfer never started. Start it again from the file list."))?;
+            // The connection may have been closed and opened again since.
+            if let Some(open) = open {
+                info.use_session(open);
+            }
+            info.clone()
+        };
         // Claim the terminal row once under the map lock. Two simultaneous
         // retry requests must not admit two writers for the same destination.
         self.claim_retry(id).await?;
@@ -1772,6 +1890,12 @@ impl TransferManager {
         self.drop_live(id);
         // Cancel discards the partial download (pause and error keep it).
         self.forget_resume(id, true).await;
+        let recovery = match self.retry.lock().await.get(id) {
+            Some(RetryInfo::SyncReplacement { .. }) => Recovery::Replan,
+            Some(_) => Recovery::Retry,
+            // A row restored from an earlier session never got its job back.
+            None => Recovery::StartAgain,
+        };
         self.update(id, |t| {
             if matches!(
                 t.status,
@@ -1779,6 +1903,8 @@ impl TransferManager {
             ) {
                 t.status = TransferStatus::Canceled;
                 t.settle();
+                t.recovery = Some(recovery);
+                t.restored = false;
             }
         })
         .await;
@@ -1805,6 +1931,7 @@ impl TransferManager {
             status: TransferStatus::Queued, error: None, retry_attempt: None, delta: None,
             started_at: now_ts(), bytes_per_sec: None, eta_secs: None, segments: None,
             stalled: false, notice: Some("Staging replacement; original stays in place until verified".into()), restored: false, files: None,
+            profile_id: Some(session.profile().id.clone()), verified: None, recovery: None, kept: None, uncounted: false, replaced_by: Vec::new(),
         };
         self.insert(transfer.clone()).await;
         self.emit("transfer://added", &transfer);
@@ -1869,6 +1996,10 @@ impl TransferManager {
             stalled: false,
             notice: None,
             restored: false, files: None,
+            profile_id: Some(session.profile().id.clone()),
+            verified: None,
+            recovery: None,
+            kept: None, uncounted: false, replaced_by: Vec::new(),
         };
         self.insert(transfer.clone()).await;
         let _ = app.emit("transfer://added", &transfer);
@@ -1948,6 +2079,10 @@ impl TransferManager {
             stalled: false,
             notice: None,
             restored: false, files: None,
+            profile_id: Some(session.profile().id.clone()),
+            verified: None,
+            recovery: None,
+            kept: None, uncounted: false, replaced_by: Vec::new(),
         };
         self.insert(transfer.clone()).await;
         let _ = app.emit("transfer://added", &transfer);
@@ -2816,8 +2951,10 @@ impl TransferManager {
                 .await
                 .with_context(|| format!("s3 put {key}"))?;
             if let (Some(want), Some(etag)) = (want, put.e_tag.as_deref()) {
-                if verify::etag_matches(etag, &want) == Some(false) {
-                    return Err(verify::mismatch("ETag", &want, etag));
+                match verify::etag_matches(etag, &want) {
+                    Some(false) => return Err(verify::mismatch("ETag", &want, etag)),
+                    Some(true) => self.update(id, |t| t.verified = Some(UploadCheck::Checksum)).await,
+                    None => {}
                 }
             }
             self.progress(id, size);
@@ -2912,8 +3049,10 @@ impl TransferManager {
         if check_etag {
             if let Some(etag) = done.e_tag.as_deref() {
                 let want = verify::multipart_etag(&part_md5s);
-                if verify::etag_matches(etag, &want) == Some(false) {
-                    return Err(verify::mismatch("multipart ETag", &want, etag));
+                match verify::etag_matches(etag, &want) {
+                    Some(false) => return Err(verify::mismatch("multipart ETag", &want, etag)),
+                    Some(true) => self.update(id, |t| t.verified = Some(UploadCheck::Checksum)).await,
+                    None => {}
                 }
             }
         }
@@ -2996,7 +3135,7 @@ impl TransferManager {
                     );
                     let err = e.context(format!("read_dir {d}"));
                     ids.push(
-                        self.failed_row(TransferKind::Download, &d, &local.to_string_lossy(), &err, &app)
+                        self.failed_row(&session, TransferKind::Download, &d, &local.to_string_lossy(), &err, &app)
                             .await,
                     );
                     continue;
@@ -3013,7 +3152,7 @@ impl TransferManager {
                     let err = anyhow::anyhow!("unsafe file name from the server: {rel:?}");
                     let local = local_root.to_string_lossy().into_owned();
                     ids.push(
-                        self.failed_row(TransferKind::Download, &remote_child, &local, &err, &app)
+                        self.failed_row(&session, TransferKind::Download, &remote_child, &local, &err, &app)
                             .await,
                     );
                     continue;
@@ -3050,6 +3189,7 @@ impl TransferManager {
                 Ok(id) => ids.push(id),
                 Err(e) => ids.push(
                     self.failed_row(
+                        &session,
                         TransferKind::Download,
                         &remote_path,
                         &local_path.to_string_lossy(),
@@ -3068,6 +3208,7 @@ impl TransferManager {
     /// rest of the batch runs.
     async fn failed_row(
         &self,
+        session: &Session,
         kind: TransferKind,
         source: &str,
         destination: &str,
@@ -3094,6 +3235,10 @@ impl TransferManager {
             stalled: false,
             notice: None,
             restored: false, files: None,
+            profile_id: Some(session.profile().id.clone()),
+            verified: None,
+            recovery: Some(Recovery::StartAgain),
+            kept: None, uncounted: false, replaced_by: Vec::new(),
         };
         self.insert(t.clone()).await;
         self.emit("transfer://added", &t);
@@ -3196,6 +3341,7 @@ impl TransferManager {
                 Ok(id) => ids.push(id),
                 Err(e) => ids.push(
                     self.failed_row(
+                        &session,
                         TransferKind::Upload,
                         &local_path.to_string_lossy(),
                         &remote_path,
@@ -4311,6 +4457,11 @@ async fn run_tar_folder(
     };
     let skip = policy == OverwritePolicy::Skip;
     let written = if upload {
+        mgr.update(id, |t| {
+            t.verified = Some(UploadCheck::Sent);
+            t.uncounted = skip;
+        })
+        .await;
         tarstream::upload(mgr, id, ssh, local_root, remote_root, skip).await?
     } else {
         tarstream::download(mgr, id, ssh, remote_root, local_root, skip).await?
@@ -4361,6 +4512,7 @@ async fn dispatch_upload(
     final_remote: &str,
 ) -> Result<u64> {
     let expected = tokio::fs::metadata(local).await?.len();
+    mgr.update(id, |t| t.verified = None).await;
     let n = upload_by_backend(mgr, id, session, local, final_remote).await?;
     if n != expected {
         anyhow::bail!("Incomplete upload {final_remote}: sent {n}, expected {expected} bytes");
@@ -4381,7 +4533,7 @@ async fn dispatch_upload(
         Session::Ftp(_) | Session::Object(_) => remote_size(session, final_remote).await.ok(),
         Session::Webdav(_) | Session::Agent(_) => None,
         _ => {
-            mgr.verify_upload(id, session, local, final_remote).await?;
+            mgr.update(id, |t| t.verified = Some(UploadCheck::Sent)).await;
             return Ok(n);
         }
     };
@@ -4399,8 +4551,8 @@ async fn dispatch_upload(
     if actual_size != expected {
         anyhow::bail!("Remote size mismatch for {final_remote}: expected {expected}, got {actual_size}");
     }
-    mgr.update(id, |t| t.notice = Some("Remote size verified; size equality does not guarantee binary integrity.".into())).await;
-    mgr.verify_upload(id, session, local, final_remote).await?;
+    let checksum = mgr.verify_upload(id, session, local, final_remote).await?;
+    mgr.update(id, |t| t.verified = Some(if checksum { UploadCheck::Checksum } else { UploadCheck::Size })).await;
     Ok(n)
 }
 
@@ -4476,7 +4628,12 @@ async fn upload_by_backend(
 /// never "done". A size that was unknown at enqueue (0) takes the written
 /// count.
 async fn finalize(mgr: &Arc<TransferManager>, id: &str, result: Result<u64>) {
-    let sync_replacement = matches!(mgr.retry.lock().await.get(id), Some(RetryInfo::SyncReplacement { .. }));
+    let recovery = match mgr.retry.lock().await.get(id) {
+        Some(RetryInfo::SyncReplacement { .. }) => Recovery::Replan,
+        // `tar_fallback` takes over as soon as this row has settled.
+        Some(RetryInfo::TarFolder { .. }) if mgr.app.get().is_some() => Recovery::PerFile,
+        _ => Recovery::Retry,
+    };
     let result = match result {
         Ok(written) => {
             let expected = mgr.get(id).await.map(|t| t.size).unwrap_or(0);
@@ -4524,7 +4681,9 @@ async fn finalize(mgr: &Arc<TransferManager>, id: &str, result: Result<u64>) {
                 t.settle();
                 t.retry_attempt = None;
                 t.error = Some(e.to_string());
-                if sync_replacement {
+                t.recovery = Some(recovery);
+                t.verified = None;
+                if recovery == Recovery::Replan {
                     t.notice = Some("Sync replacement stopped. Re-plan sync before retrying.".into());
                 }
             })
@@ -4636,6 +4795,10 @@ mod tests {
             stalled: false,
             notice: None,
             restored: false, files: None,
+            profile_id: None,
+            verified: None,
+            recovery: None,
+            kept: None, uncounted: false, replaced_by: Vec::new(),
         })
         .await;
         mgr.pauses.lock().await.insert(id.into(), PauseGate::new());
@@ -4750,6 +4913,10 @@ mod tests {
                 stalled: false,
                 notice: None,
                 restored: false, files: None,
+                profile_id: None,
+                verified: None,
+                recovery: None,
+                kept: None, uncounted: false, replaced_by: Vec::new(),
             })
             .await;
         }
@@ -4954,6 +5121,10 @@ mod tests {
             stalled: false,
             notice: None,
             restored: false, files: None,
+            profile_id: None,
+            verified: None,
+            recovery: None,
+            kept: None, uncounted: false, replaced_by: Vec::new(),
         })
         .await;
         mgr
@@ -5292,6 +5463,10 @@ mod tests {
             stalled: false,
             notice: None,
             restored: false, files: None,
+            profile_id: None,
+            verified: None,
+            recovery: None,
+            kept: None, uncounted: false, replaced_by: Vec::new(),
         })
         .await;
         let job = RetryInfo::Download {
@@ -5380,6 +5555,7 @@ mod tests {
             let transfer = mgr.get("sync").await.unwrap();
             if wrong_size {
                 assert_eq!(transfer.status, TransferStatus::Error);
+                assert_eq!(transfer.recovery, Some(Recovery::Replan), "running it again could hide a conflict");
                 assert_eq!(std::fs::read(&target).unwrap(), b"original");
             } else {
                 assert_eq!(transfer.status, TransferStatus::Done, "{:?}", transfer.error);
@@ -5521,6 +5697,69 @@ mod tests {
         assert!(err.is::<verify::VerifyFailed>(), "{err:#}");
         assert_eq!(retry::classify(&err), retry::Verdict::Fatal);
         assert!(part.exists(), "kept for inspection");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The row claims only the check that ran: this store's ETag is no MD5, so
+    /// a matching size is all there is.
+    #[tokio::test]
+    async fn an_upload_reports_the_check_it_passed() {
+        let dir = test_dirs("upload-check");
+        let source = dir.join("local/up.bin");
+        let data = b"uploaded bytes";
+        std::fs::write(&source, data).unwrap();
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let session = memory_session(store.clone());
+        let mgr = Arc::new(TransferManager::new());
+        queue_download(&mgr, "up", &session, "up.bin", &source, data.len() as u64).await;
+        mgr.update("up", |t| {
+            t.kind = TransferKind::Upload;
+            t.source = source.to_string_lossy().into_owned();
+            t.destination = "/up.bin".into();
+        })
+        .await;
+        mgr.retry.lock().await.remove("up");
+        let checked = dispatch_upload(&mgr, "up", &session, &source, "/up.bin").await;
+        finalize(&mgr, "up", checked).await;
+        let row = mgr.get("up").await.unwrap();
+        assert_eq!(row.status, TransferStatus::Done, "{:?}", row.error);
+        assert_eq!(row.verified, Some(UploadCheck::Size));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failure keeps its partial file for a retry until it is dismissed.
+    #[tokio::test]
+    async fn dismissing_a_failure_gives_up_its_partial_download() {
+        let dir = test_dirs("dismiss");
+        let db = Arc::new(crate::db::Db::open_in_memory().unwrap());
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let data = det_bytes(0x55, 8 * 1024 * 1024);
+        put_object(&store, "d.bin", &data).await;
+        let session = memory_session(store);
+        let target = dir.join("local/d.bin");
+        let mgr = Arc::new(TransferManager::new());
+        mgr.set_db(Arc::clone(&db));
+        mgr.set_throttle_kbps(16);
+        let job = queue_download(&mgr, "d", &session, "d.bin", &target, data.len() as u64).await;
+        let task = tokio::spawn(run_job(Arc::clone(&mgr), "d".into(), job));
+        let part = partfile::part_path_for(&target);
+        while db.resume_list().unwrap().is_empty() || !part.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        mgr.forget_finished(&["d".into()]).await;
+        assert!(mgr.get("d").await.is_some(), "a running transfer is never dropped");
+        task.abort();
+        let _ = task.await;
+        finalize(&mgr, "d", Err(anyhow::anyhow!("connection lost"))).await;
+        let row = mgr.get("d").await.unwrap();
+        assert_eq!((row.status, row.recovery), (TransferStatus::Error, Some(Recovery::Retry)));
+        assert!(part.exists());
+        assert_eq!(db.resume_list().unwrap().len(), 1);
+
+        mgr.forget_finished(&["d".into()]).await;
+        assert!(mgr.get("d").await.is_none());
+        assert!(!part.exists());
+        assert!(db.resume_list().unwrap().is_empty(), "it must not come back after a restart");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

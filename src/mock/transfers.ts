@@ -118,6 +118,14 @@ export function handle(cmd: string, a: Record<string, any>): void {
   }
 }
 
+/** Deterministic size between ~2 and ~18 MB for a file the mock only knows by
+ *  name, so the inventory and the transfer of one upload agree. */
+export function sizeOf(path: string): number {
+  let h = 0;
+  for (const c of path.split(/[\\/]/).pop() || "file") h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return 2_000_000 + (h % 16_000_000);
+}
+
 let started = 0;
 
 /** start_download / start_upload: enqueue a fresh row and animate it to done
@@ -127,27 +135,29 @@ export function start(
   kind: "download" | "upload",
   source: string,
   destDir: string,
-  knownSize?: number
+  knownSize?: number,
+  profileId?: string,
+  /** Puts the finished file where it was sent. */
+  land?: (path: string, size: number) => void
 ): string {
   const id = `t-new-${++started}`;
-  const name = source.split(/[\/]/).pop() || "file";
+  const name = source.split(/[\\/]/).pop() || "file";
   const sep = destDir.includes("\\") ? "\\" : "/";
   const destination = destDir.replace(/[\/]+$/, "") + sep + name;
-  // The listing's size when the caller knows it, else a deterministic
-  // per-name size between ~2 and ~18 MB.
-  let h = 0;
-  for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  const size = knownSize || 2_000_000 + (h % 16_000_000);
-  let t: Transfer = { id, kind, source, destination, size, transferred: 0, status: "transferring", startedAt: Date.now() };
+  // The listing's size when the caller knows it.
+  const size = knownSize || sizeOf(name);
+  let t: Transfer = { id, kind, source, destination, size, transferred: 0, status: "transferring", startedAt: Date.now(), profileId };
   update(t);
   const steps = 24;
-  const tickMs = 350;
+  // window.__transferTick (ms) makes test transfers finish sooner.
+  const tickMs = Number((window as unknown as { __transferTick?: number }).__transferTick) || 350;
   let i = 0;
   const timer = setInterval(() => {
     i++;
     const done = i >= steps;
     const transferred = done ? size : Math.round((size * i) / steps);
     if (done) {
+      land?.(destination, size);
       t = { ...t, transferred, status: "done", bytesPerSec: undefined, etaSecs: undefined };
       byId.set(t.id, t);
       emit("transfer://done", t);

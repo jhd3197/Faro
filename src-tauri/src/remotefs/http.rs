@@ -129,6 +129,7 @@ impl RemoteFs for HttpFs {
             has_directories: true,
             has_shell: false,
             has_commands: false,
+            read_only: true,
             change_signal: ChangeSignal::Etag,
         }
     }

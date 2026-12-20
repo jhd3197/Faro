@@ -124,6 +124,7 @@ impl RemoteFs for DropboxFs {
             has_directories: true,
             has_shell: false,
             has_commands: false,
+            read_only: false,
             // Dropbox's per-file `rev` changes on every edit — a reliable token.
             change_signal: ChangeSignal::Etag,
         }

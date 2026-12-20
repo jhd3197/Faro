@@ -120,6 +120,7 @@ impl RemoteFs for WebdavFs {
             has_directories: true,
             has_shell: false,
             has_commands: false,
+            read_only: false,
             // ETag is the reliable change token; entries also carry mtime+size
             // for servers that omit getetag.
             change_signal: ChangeSignal::Etag,

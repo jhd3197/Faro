@@ -84,6 +84,7 @@ import {
   applySort,
   copyName,
   nextSort,
+  lastFailure,
   profileProblem,
   rangeBetween,
   sortItemLabel,
@@ -479,7 +480,7 @@ export function ServerRail() {
     const cf = isSftp && p.proxyCommand?.kind === "cloudflare";
     const items: MenuItem[] = [];
 
-    // A profile that can't work as saved gets only what fixes it.
+    // A profile with a field missing gets only what fixes it.
     if (!connected && problemOf(p)) {
       return [
         { label: "Edit…", icon: <Pencil size={14} />, onClick: () => setEditing(p) },
@@ -497,7 +498,8 @@ export function ServerRail() {
     // Global shortcuts act on the active server, so their hint shows only here.
     const active = !!sid && sid === activeSessionId;
     if (!connected) {
-      items.push({ label: "Connect", icon: <Plug size={14} />, ...keyOf("rail.connect"), onClick: () => doConnect(p.id) });
+      const retry = !!lastFailure(connectFailures[p.id]);
+      items.push({ label: retry ? "Retry connection" : "Connect", icon: <Plug size={14} />, ...keyOf("rail.connect"), onClick: () => doConnect(p.id) });
     }
     if (isSftp) {
       items.push({
@@ -672,7 +674,9 @@ export function ServerRail() {
     return items;
   };
 
-  const problemOf = (p: ConnectionProfile) => profileProblem(p, connectFailures[p.id]);
+  const problemOf = (p: ConnectionProfile) => profileProblem(p);
+  /** What the rail shows under the name: a missing field, or the last failure. */
+  const noticeOf = (p: ConnectionProfile) => problemOf(p) ?? lastFailure(connectFailures[p.id]);
 
   // One cycling item; its label names the state it switches to.
   const sortItem = (): MenuItem => ({
@@ -904,7 +908,8 @@ export function ServerRail() {
   // otherwise open the bubble menu (Connect is the first item).
   const onBubbleClick = (e: React.MouseEvent, p: ConnectionProfile) => {
     if (selectClick(e, p)) return;
-    if (sidFor(p.id) || (p.autoConnect && !problemOf(p))) {
+    // After a rejected sign-in, ask first instead of trying again on a click.
+    if (sidFor(p.id) || (p.autoConnect && !noticeOf(p))) {
       doConnect(p.id);
       return;
     }
@@ -1073,7 +1078,7 @@ export function ServerRail() {
       expanded={expanded}
       dragging={dragId === p.id}
       selected={selected.has(p.id)}
-      problem={connectedIds.has(p.id) ? null : problemOf(p)}
+      problem={connectedIds.has(p.id) ? null : noticeOf(p)}
       onClick={(e) => onBubbleClick(e, p)}
       onContextMenu={(e) => onBubbleContextMenu(e, p)}
       onPointerDown={(e) => onPointerDown(e, p.id)}

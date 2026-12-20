@@ -322,6 +322,7 @@ impl RemoteFs for ObjectFs {
             has_directories: crate::session::object::namespace::Namespace::supported(&self.session.profile.protocol),
             has_shell: false,
             has_commands: false,
+            read_only: false,
             // Object stores expose an ETag per object — an opaque change token
             // (not necessarily an MD5 for multipart uploads). See ChangeSignal.
             change_signal: ChangeSignal::Etag,

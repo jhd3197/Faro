@@ -98,6 +98,10 @@ pub struct Capabilities {
     /// WordPress; SSH keeps `has_shell`.
     #[serde(default)]
     pub has_commands: bool,
+    /// Nothing here can be written, renamed or deleted (a plain web server).
+    /// The UI then offers downloads only.
+    #[serde(default)]
+    pub read_only: bool,
     /// How this backend reports change — drives the sync index's staleness check.
     pub change_signal: ChangeSignal,
 }

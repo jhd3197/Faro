@@ -21,13 +21,14 @@ import { ipc } from "@/lib/ipc";
 import { useConnections } from "@/stores/connectionsStore";
 import { useLayout } from "@/stores/layoutStore";
 import { useClis } from "@/stores/cliStore";
-import { toast } from "@/stores/toastStore";
 import { useDialog } from "@/hooks/useDialog";
 import { SelectAll } from "@/components/ui/SelectAll";
 import { ShowMore } from "@/components/ui/ShowMore";
 import { matchesQuery } from "@/components/ui/Menu";
+import { ImportResults } from "./ImportResults";
 import type {
   ImportNeed,
+  ImportedConnection,
   ImportResolution,
   ImporterKind,
   ImporterPaths,
@@ -145,7 +146,11 @@ function ImporterTab({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [savedCount, setSavedCount] = useState<number | null>(null);
+  const [imported, setImported] = useState<ImportedConnection[] | null>(null);
+  // Ready all the same: their password is asked for on connect.
+  const [askPassword, setAskPassword] = useState<ReadonlySet<string>>(new Set());
+  // Something is left to do, so the result stays until it is closed.
+  const unfinished = !!imported && (askPassword.size > 0 || imported.some((c) => c.needs.length > 0));
   const [autoScanned, setAutoScanned] = useState(false);
   // Faro tab: an encrypted file waiting for (or holding) its passphrase.
   const [locked, setLocked] = useState(false);
@@ -173,7 +178,7 @@ function ImporterTab({
     setSelected(new Set());
     setResolutions({});
     setWithSecrets(false);
-    setSavedCount(null);
+    setImported(null);
     setError(null);
   }, []);
   const changePath = (next: string, openNow = false) => {
@@ -325,14 +330,13 @@ function ImporterTab({
   );
 
   const importSelected = async () => {
-    if (loading || saving || savedCount !== null || toImport.length === 0) return;
+    if (loading || saving || imported || toImport.length === 0) return;
     setSaving(true);
     setError(null);
     try {
-      const n = await ipc.saveImportedProfiles(
+      const saved = await ipc.saveImportedProfiles(
         toImport.map((p) => ({ ...p, resolution: p.conflict ? resolutions[p.previewId] : undefined }))
       );
-      setSavedCount(n);
       if (kind === "cli") {
         const allow = new Set(
           toImport
@@ -346,13 +350,9 @@ function ImporterTab({
         }
       }
       await loadProfiles();
-      const unfinished = toImport.filter((p) => p.needs?.length).length;
-      if (unfinished) {
-        toast.info(
-          `${unfinished} imported connection${unfinished === 1 ? " needs" : "s need"} a credential`,
-          "Open them from the rail to pick a key, enter a password or sign in."
-        );
-      }
+      // Saved in the order they were sent.
+      setAskPassword(new Set(saved.filter((c, i) => !c.needs.length && toImport[i]?.needs?.includes("password")).map((c) => c.id)));
+      setImported(saved);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -362,13 +362,21 @@ function ImporterTab({
 
   // A previous success must not close a new source or a different dialog.
   useEffect(() => {
-    if (!active || saving || error || savedCount === null) return;
+    if (!active || saving || error || !imported || unfinished) return;
     const timer = setTimeout(onDone, 900);
     return () => clearTimeout(timer);
-  }, [active, saving, error, savedCount, onDone]);
+  }, [active, saving, error, imported, unfinished, onDone]);
 
   const isRegistry = kind === "putty" && path.startsWith("HKCU\\");
   const conflicts = (previews ?? []).filter((p) => p.conflict).length;
+
+  if (imported && unfinished) {
+    return (
+      <div role="tabpanel" className={cn("flex flex-1 flex-col overflow-hidden px-4 py-3", !active && "hidden")}>
+        <ImportResults items={imported} askPassword={askPassword} onDone={onDone} />
+      </div>
+    );
+  }
 
   return (
     <div
@@ -520,10 +528,10 @@ function ImporterTab({
         </div>
       )}
 
-      {savedCount !== null && (
+      {imported && (
         <div role="status" className="mb-2 flex items-center gap-2 rounded-md border border-accent/30 bg-accent-soft px-2.5 py-2 text-[11.5px]">
           <CheckCircle2 size={12} className="text-accent" />
-          Imported {savedCount} connection{savedCount === 1 ? "" : "s"}.
+          Imported {imported.length} connection{imported.length === 1 ? "" : "s"}.
         </div>
       )}
 
@@ -632,7 +640,7 @@ function ImporterTab({
         </button>
         <button
           onClick={importSelected}
-          disabled={loading || saving || savedCount !== null || toImport.length === 0}
+          disabled={loading || saving || !!imported || toImport.length === 0}
           className="btn-accent flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
         >
           {saving ? (

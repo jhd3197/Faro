@@ -38,6 +38,8 @@ interface ConnectionsState {
   /** How the last connect attempt failed, per profile, for this run only.
    *  Cleared when that profile connects. Drives the rail's broken marker. */
   connectFailures: Record<string, ConnectFailure>;
+  /** Forget a failed connect: the profile was edited, or a check passed. */
+  clearConnectFailure: (profileId: string) => void;
 
   loadProfiles: () => Promise<void>;
   saveProfile: (p: ConnectionProfile) => Promise<void>;
@@ -80,13 +82,16 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
   saveProfile: async (p) => {
     await ipc.saveProfile(p);
     // An edited profile gets a fresh start: its last failure may be fixed.
-    if (get().connectFailures[p.id]) {
-      set(s => {
-        const { [p.id]: _cleared, ...connectFailures } = s.connectFailures;
-        return { connectFailures };
-      });
-    }
+    get().clearConnectFailure(p.id);
     await get().loadProfiles();
+  },
+
+  clearConnectFailure: (profileId) => {
+    if (!get().connectFailures[profileId]) return;
+    set(s => {
+      const { [profileId]: _cleared, ...connectFailures } = s.connectFailures;
+      return { connectFailures };
+    });
   },
 
   saveProfiles: async (ps) => {

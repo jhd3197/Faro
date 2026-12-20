@@ -70,7 +70,12 @@ export function ConnectionNotices() {
 export function Toaster() {
   const editing = useOpenEditors((count) => count > 0);
   const active = useToasts((s) => s.toasts);
-  const toasts = editing ? [] : active;
+  const history = useToasts((s) => s.history);
+  const centerOpen = useToasts((s) => s.center !== null);
+  const openCenter = useToasts((s) => s.openCenter);
+  // The notification centre opens in the same corner and lists these already;
+  // only cards that never go in it stay on screen.
+  const toasts = editing ? [] : centerOpen ? active.filter((t) => !history.some((h) => h.id === t.id)) : active;
   const dismiss = useToasts((s) => s.dismiss);
   const older = toasts.slice(0, Math.max(0, toasts.length - MAX_VISIBLE));
   const shown = toasts.slice(older.length);
@@ -98,8 +103,8 @@ export function Toaster() {
         {older.length > 0 && (
           <button
             type="button"
-            onClick={() => older.forEach((t) => dismiss(t.id))}
-            title="Dismiss the older notifications"
+            onClick={() => openCenter("all")}
+            title="Show every notification"
             className="pointer-events-auto sticky top-0 z-10 shrink-0 self-end rounded-full border border-border bg-bg-panel px-2.5 py-0.5 text-[11px] text-text-muted shadow-elev-3 hover:text-text"
           >
             +{older.length} more
@@ -158,7 +163,7 @@ function ToastCard({
             onClick={() => {
               followToastAction(toast.action!);
               // Connect is a one-shot: leave nothing to press twice.
-              if (toast.action!.connect || toast.action!.fileUndo !== undefined) onDismiss();
+              if (toast.action!.connect || toast.action!.chooseServer || toast.action!.fileUndo !== undefined) onDismiss();
             }}
             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-accent hover:bg-bg-hover"
           >

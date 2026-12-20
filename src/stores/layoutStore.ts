@@ -120,6 +120,9 @@ interface LayoutState {
   paletteOpen: boolean;
   setPaletteOpen: (v: boolean) => void;
   togglePalette: () => void;
+  /** The palette is listing saved servers to connect, not commands. */
+  palettePicksServer: boolean;
+  openServerPicker: () => void;
 
   shortcutsOpen: boolean;
   setShortcutsOpen: (v: boolean) => void;
@@ -209,8 +212,10 @@ export const useLayout = create<LayoutState>((set) => ({
   clearReveal: () => set({ revealTarget: null }),
 
   paletteOpen: false,
-  setPaletteOpen: (v) => set({ paletteOpen: v }),
-  togglePalette: () => set((s) => ({ paletteOpen: !s.paletteOpen })),
+  palettePicksServer: false,
+  setPaletteOpen: (v) => set({ paletteOpen: v, palettePicksServer: false }),
+  togglePalette: () => set((s) => ({ paletteOpen: !s.paletteOpen, palettePicksServer: false })),
+  openServerPicker: () => set({ paletteOpen: true, palettePicksServer: true }),
 
   shortcutsOpen: false,
   setShortcutsOpen: (v) => set({ shortcutsOpen: v }),

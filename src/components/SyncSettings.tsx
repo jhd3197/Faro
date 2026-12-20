@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, ArrowLeft, ArrowLeftRight, Trash2, Plus } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { ipc } from "@/lib/ipc";
@@ -7,15 +7,17 @@ import { useLayout } from "@/stores/layoutStore";
 import { useTransfers } from "@/stores/transfersStore";
 import { useConnections } from "@/stores/connectionsStore";
 import { relTime } from "@/lib/format";
+import { messageOf } from "@/lib/errors";
 import { cn } from "@/lib/cn";
 import { Dropdown } from "./ui/Dropdown";
+import { Dialog } from "./ui/Dialog";
+import { SyncConflicts } from "./SyncConflicts";
 import { MountsSettings } from "./MountsSettings";
 import {
   Advanced,
   Btn,
   Empty,
   Group,
-  InfoTip,
   List,
   ListRow,
   Note,
@@ -119,6 +121,7 @@ function PairRow({ pair }: { pair: PairView }) {
     }
   }
   const [freeing, setFreeing] = useState(false);
+  const [removing, setRemoving] = useState(false);
 
   const profile = profiles.find((p) => p.id === pair.profileId);
   const Arrow = pair.twoWay ? ArrowLeftRight : pair.direction === "localToRemote" ? ArrowRight : ArrowLeft;
@@ -189,12 +192,21 @@ function PairRow({ pair }: { pair: PairView }) {
           <Btn
             variant="ghost"
             size="sm"
-            onClick={() => remove(pair.id)}
-            title="Remove this sync pair"
+            onClick={() => setRemoving(true)}
+            title="Remove this sync pair…"
             aria-label="Remove this sync pair"
             className="w-6 px-0 hover:text-danger"
             icon={<Trash2 size={12} />}
           />
+          {removing && (
+            <RemovePairDialog
+              pair={pair}
+              server={profile?.name ?? "the server"}
+              onClose={() => setRemoving(false)}
+              onPause={() => setEnabled(pair.id, false)}
+              onRemove={() => remove(pair.id)}
+            />
+          )}
         </>
       }
     >
@@ -221,36 +233,56 @@ function PairRow({ pair }: { pair: PairView }) {
           )}
           {conflictError && <Note tone="danger">{conflictError}</Note>}
           {showConflicts && (
-            <div data-sync-conflicts="" className="space-y-1">
-              <div className="flex items-center gap-1.5 text-xs text-warning">
-                {conflicts.length} conflict{conflicts.length === 1 ? "" : "s"}
-                <InfoTip text="Choose a version for each file. The other version goes to recovery. Choices are rechecked before applying." />
-              </div>
-              {conflicts.map((conflict) => (
-                <div key={conflict.relative} className="flex min-h-7 items-center gap-2">
-                  <span className="min-w-0 flex-1 truncate font-mono text-xs text-text-muted" title={conflict.relative}>
-                    {conflict.relative}
-                  </span>
-                  {([true, false] as const).map((local) => {
-                    const file = local ? conflict.state.local : conflict.state.remote;
-                    return (
-                      <Btn
-                        key={String(local)}
-                        size="sm"
-                        disabled={resolving || !pair.enabled}
-                        onClick={() => void resolveConflict(conflict, local)}
-                      >
-                        Use {local ? "local" : "remote"} {file ? `(${file.size} bytes)` : "deletion"}
-                      </Btn>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
+            <SyncConflicts
+              pair={pair}
+              server={profile?.name ?? "the server"}
+              conflicts={conflicts}
+              disabled={resolving || !pair.enabled}
+              onUse={(conflict, local) => void resolveConflict(conflict, local)}
+            />
           )}
         </div>
       ) : undefined}
     </ListRow>
+  );
+}
+
+/** Removing a pair forgets what it learned, so say what that is, and offer
+ *  the pause that keeps it. */
+function RemovePairDialog({ pair, server, onClose, onPause, onRemove }: {
+  pair: PairView; server: string; onClose: () => void;
+  onPause: () => Promise<void>; onRemove: () => Promise<void>;
+}) {
+  return (
+    <Dialog
+      title={`Remove “${pair.name}”?`}
+      danger
+      confirmLabel="Remove pair"
+      onConfirm={onRemove}
+      onClose={onClose}
+      data-testid="remove-sync-pair"
+      footerLeft={
+        pair.enabled && (
+          <Btn size="sm" onClick={() => { void onPause(); onClose(); }}>
+            Pause instead
+          </Btn>
+        )
+      }
+    >
+      <p>Faro stops syncing these folders and forgets this pair’s settings.</p>
+      {pair.twoWay && (
+        <p className="mt-2">
+          Its comparison history and conflict choices are cleared too. If you add these folders
+          again, you choose a version for every file that is on both sides.
+        </p>
+      )}
+      <p className="mt-2">
+        No files are deleted on this computer or on {server}, and replaced versions stay in
+        recovery.
+        {pair.mode === "onDemand" && ` Files you haven’t opened yet are only on ${server}.`}
+      </p>
+      {pair.enabled && <p className="mt-2">To stop for a while and keep everything, pause it.</p>}
+    </Dialog>
   );
 }
 
@@ -278,6 +310,10 @@ function PairForm({ onDone }: { onDone: () => void }) {
   const [excludeText, setExcludeText] = useState("");
   const [mirrorDeleteCap, setMirrorDeleteCap] = useState(100);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // One id per form: a save that is tried again replaces the first attempt
+  // instead of adding the pair twice.
+  const id = useRef(crypto.randomUUID());
 
   // On-demand placeholders are Windows-only (and gated behind the `virtualfs`
   // build); only offer the mode where it actually works.
@@ -310,10 +346,11 @@ function PairForm({ onDone }: { onDone: () => void }) {
     remoteRoot.trim() !== "";
 
   const submit = async () => {
-    if (!canSubmit) return;
+    if (!canSubmit || busy) return;
     setBusy(true);
+    setError(null);
     const pair: SyncPair = {
-      id: "",
+      id: id.current,
       name: name.trim(),
       localRoot: localRoot.trim(),
       profileId,
@@ -330,6 +367,8 @@ function PairForm({ onDone }: { onDone: () => void }) {
     try {
       await upsert(pair);
       onDone();
+    } catch (e) {
+      setError(messageOf(e));
     } finally {
       setBusy(false);
     }
@@ -498,9 +537,17 @@ function PairForm({ onDone }: { onDone: () => void }) {
         </>
       )}
 
+      {error && (
+        <div role="alert" data-sync-form-error="" className="my-1.5 space-y-0.5">
+          <Note tone="danger">
+            <span className="break-words">Faro couldn’t save this folder pair. {error}</span>
+          </Note>
+          <Note>Nothing is syncing yet and your entries are still here. Try again when the problem is fixed.</Note>
+        </div>
+      )}
       <Row label="">
         <Btn variant="primary" onClick={submit} busy={busy} disabled={!canSubmit}>
-          Start syncing
+          {error ? "Try again" : "Start syncing"}
         </Btn>
       </Row>
     </Group>

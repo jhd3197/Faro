@@ -4,7 +4,7 @@
 // sends) fires exactly when it should: unfocused → yes, focused → no,
 // toggled off → no; plus editor-save-failure and folder-sync-error events.
 // Exit code 0 = all checks passed.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -51,7 +51,8 @@ async function waitForServer(url, ms = 60_000) {
 }
 function killTree(child) {
   if (!child || child.killed) return;
-  if (isWin) spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+  // Wait for it: the script exits next, and the server would be left behind.
+  if (isWin) spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
   else try { process.kill(-child.pid, "SIGKILL"); } catch {}
 }
 
@@ -110,8 +111,8 @@ async function main() {
             error: error ?? null,
           });
           for (const id of [...d, ...e]) window.__demo.emit("transfer://added", mk(id, "transferring", null));
-          for (const id of d) window.__demo.emit("transfer://done", mk(id, "completed", null));
-          for (const id of e) window.__demo.emit("transfer://error", mk(id, "failed", "network error"));
+          for (const id of d) window.__demo.emit("transfer://done", mk(id, "done", null));
+          for (const id of e) window.__demo.emit("transfer://error", mk(id, "error", "network error"));
         },
         doneIds,
         errIds
@@ -130,7 +131,7 @@ async function main() {
     );
     check(
       "toast summarises done/failed counts",
-      n[0] && /finished with errors/i.test(n[0].title) && /1 done/.test(n[0].body) && /1 failed/.test(n[0].body),
+      n[0] && /finished with errors/i.test(n[0].title) && /1 file transferred/.test(n[0].body) && /1 failed/.test(n[0].body),
       JSON.stringify(n[0] || null)
     );
 

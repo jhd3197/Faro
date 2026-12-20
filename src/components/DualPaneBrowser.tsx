@@ -18,6 +18,11 @@ import { ArrowRightLeft } from "lucide-react";
 import { useSiteBrowser } from "@/hooks/useSiteBrowser";
 import { useRememberedLocalPath } from "@/hooks/useRememberedLocalPath";
 import { useSyncedPanes } from "@/hooks/useSyncedPanes";
+import { useReadOnly } from "@/hooks/useReadOnly";
+import { useTransferReload } from "@/hooks/useTransferReload";
+import { explainNoServer } from "@/lib/needServer";
+import { httpFileLink } from "@/lib/httpLink";
+import { useSites } from "@/stores/sitesStore";
 import { toast } from "@/stores/toastStore";
 
 type Side = "local" | "remote";
@@ -115,8 +120,35 @@ export function DualPaneBrowser() {
     }
   }, [revealTarget, activeSessionId, clearReveal, sync.onLocalNavigate, sync.onRemoteNavigate]);
 
+  const readOnly = useReadOnly(activeSessionId);
+  const serverName = profile?.name ?? "This server";
+  const uploadBlocked = readOnly ? `${serverName} is read-only. You can download from it, not upload to it.` : null;
+  // A finished transfer lists its destination again; the side it came from
+  // is left alone.
+  const localReload = useTransferReload(localPath, null);
+  const remoteReload = useTransferReload(remotePath, activeSessionId ? profile?.id : undefined);
+
+  // Connecting with files already selected here is how "Not connected" gets
+  // resolved, so this pane stays on their folder instead of jumping to the
+  // one the server had last time.
+  const localSelection = useRef(0);
+  const shownLocalPath = useRef(localPath);
+  shownLocalPath.current = localPath;
+  useEffect(() => useConnections.subscribe((now, before) => {
+    if (before.activeSessionId || !now.activeSessionId || !now.activeProfileId || !localSelection.current) return;
+    const sites = useSites.getState();
+    sites.navigateLocal(now.activeProfileId, sites.activeByProfile[now.activeProfileId], shownLocalPath.current);
+  }), []);
+
   const uploadAll = (entries: DirEntry[]) => {
-    if (!activeSessionId) return;
+    if (!activeSessionId) {
+      explainNoServer(entries.length);
+      return;
+    }
+    if (uploadBlocked) {
+      toast.info("Read-only connection", uploadBlocked, undefined, { log: false });
+      return;
+    }
     enqueueUploads(activeSessionId, entries.map(toTransferItem), remotePath).catch(
       () => {}
     );
@@ -157,6 +189,9 @@ export function DualPaneBrowser() {
           onTransfer={uploadAll}
           onDrop={downloadAll}
           transferLabel="Upload"
+          transferBlocked={uploadBlocked}
+          reloadToken={localReload}
+          onSelectionChange={(selected) => { localSelection.current = selected.length; }}
           onCopyTo={(entries) => useCopyJobs.getState().openCopyTo(LOCAL_SESSION, entries)}
           toolbarActions={sync.toolbar}
         />
@@ -224,6 +259,13 @@ export function DualPaneBrowser() {
           onTransfer={downloadAll}
           onDrop={uploadAll}
           transferLabel="Download"
+          reloadToken={remoteReload}
+          onCopyLink={activeSessionId && profile?.protocol === "http" ? ([file]) => {
+            const link = httpFileLink(profile, file.path);
+            if (!link) return;
+            void navigator.clipboard.writeText(link);
+            toast.info("Link copied", link, undefined, { log: false });
+          } : undefined}
           onSaveSite={activeSessionId ? siteBrowser.saveSite : undefined}
           onCopyTo={activeSessionId ? (entries) => useCopyJobs.getState().openCopyTo(activeSessionId, entries) : undefined}
           onIndexFolder={activeSessionId ? (p) => void useIndex.getState().indexFolder(activeSessionId, p) : undefined}
