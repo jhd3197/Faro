@@ -116,6 +116,9 @@ export function openSession(profileId: string): string {
 export function closeSession(sid: string) {
   sessions.delete(sid);
 }
+export function profileOf(sessionId: string): string | undefined {
+  return sessions.get(sessionId);
+}
 function protocolOf(sessionId: string): string {
   const pid = sessions.get(sessionId);
   return profiles.find((p) => p.id === pid)?.protocol ?? "sftp";

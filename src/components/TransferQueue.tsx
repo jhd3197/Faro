@@ -13,7 +13,9 @@ import {
   Settings2,
 } from "lucide-react";
 import { useTransfers } from "@/stores/transfersStore";
-import { useSync } from "@/stores/syncStore";
+import { syncOf, useSync } from "@/stores/syncStore";
+import { useConnections } from "@/stores/connectionsStore";
+import { describeTally, handedOver, tallyTransfers } from "@/lib/transferSummary";
 import { useLayout } from "@/stores/layoutStore";
 import { useSettings } from "@/stores/settingsStore";
 import { SETTINGS_ENTRY_POINTS } from "@/lib/settingsNav";
@@ -44,6 +46,8 @@ export function TransferQueue({ containerRef }: { containerRef: RefObject<HTMLEl
     resume,
     retry,
     move,
+    dismiss,
+    actionErrors,
   } = useTransfers();
   const concurrency = useSettings((s) => s.transferConcurrency);
   const runningPlans = useSync((s) => s.runningPlans);
@@ -65,13 +69,17 @@ export function TransferQueue({ containerRef }: { containerRef: RefObject<HTMLEl
     };
   }, [initListeners, loadInitial]);
 
-  const transfers = Object.values(byId).sort((a, b) => b.startedAt - a.startedAt);
   if (!panelOpen) return null;
+  const sections = sectionRows(Object.values(byId), queue);
+  const transfers = sections.flatMap((s) => s.rows);
 
-  const active = transfers.filter(
-    (t) => t.status === "transferring" || t.status === "paused"
-  ).length;
-  const queued = queue.length;
+  const count = (status: Transfer["status"]) => transfers.filter((t) => t.status === status).length;
+  const counts = [
+    [count("transferring"), "active"],
+    [count("queued"), "queued"],
+    [count("paused"), "paused"],
+  ].filter(([n, label]) => n || label === "active");
+  const finished = describeTally(tallyTransfers(transfers.filter((t) => !IN_FLIGHT.has(t.status))));
   const totalSpeed = transfers.reduce(
     (sum, t) => sum + (t.status === "transferring" ? t.bytesPerSec ?? 0 : 0),
     0
@@ -95,9 +103,14 @@ export function TransferQueue({ containerRef }: { containerRef: RefObject<HTMLEl
         <span className="text-xs font-semibold uppercase tracking-wider text-text-muted">
           Transfers
         </span>
-        {(active > 0 || queued > 0) && (
-          <span className="rounded bg-accent/20 px-1.5 py-0.5 text-[10px] font-medium text-accent">
-            {active} active · {queued} queued
+        {transfers.some((t) => IN_FLIGHT.has(t.status)) && (
+          <span data-transfer-counts="" className="shrink-0 rounded bg-accent/20 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+            {counts.map(([n, label]) => `${n} ${label}`).join(" · ")}
+          </span>
+        )}
+        {finished && (
+          <span data-transfer-summary="" className="min-w-0 truncate text-[11px] text-text-muted" title={finished}>
+            {finished}
           </span>
         )}
         {totalSpeed > 0 && (
@@ -126,7 +139,8 @@ export function TransferQueue({ containerRef }: { containerRef: RefObject<HTMLEl
         <button
           onClick={clearFinished}
           className="rounded p-1 text-text-muted hover:bg-bg-hover hover:text-text"
-          title="Clear finished"
+          title="Clear finished. Failures stay until you retry or dismiss them"
+          aria-label="Clear finished"
         >
           <Trash2 size={12} />
         </button>
@@ -156,22 +170,52 @@ export function TransferQueue({ containerRef }: { containerRef: RefObject<HTMLEl
             </div>
           </div>
         )}
-        {transfers.map((t) => (
-          <Row
-            key={t.id}
-            t={t}
-            queue={queue}
-            onCancel={() => cancel(t.id)}
-            onPause={() => pause(t.id)}
-            onResume={() => resume(t.id)}
-            onRetry={() => retry(t.id)}
-            onMove={(dir) => move(t.id, dir)}
-          />
+        {sections.map((section) => (
+          <section key={section.label} aria-label={`${section.label} transfers`}>
+            {sections.length > 1 && (
+              <h3 className="sticky top-0 z-sticky border-b border-border-subtle bg-bg-panel px-3 py-1 text-[10px] font-semibold text-text-dim">
+                {section.label}
+              </h3>
+            )}
+            {section.rows.map((t) => (
+              <Row
+                key={t.id}
+                t={t}
+                queue={queue}
+                refused={actionErrors[t.id]}
+                onCancel={() => cancel(t.id)}
+                onPause={() => pause(t.id)}
+                onResume={() => resume(t.id)}
+                onRetry={() => retry(t.id)}
+                onMove={(dir) => move(t.id, dir)}
+                onDismiss={() => dismiss(t.id)}
+              />
+            ))}
+          </section>
         ))}
       </div>
     </div>
     </ResizablePanel>
   );
+}
+
+const IN_FLIGHT = new Set<Transfer["status"]>(["transferring", "queued", "paused"]);
+
+/** Running first, then the line in the order it will run, then what is held
+ *  back outside it, then finished work with the newest on top. */
+function sectionRows(rows: Transfer[], queue: string[]): { label: string; rows: Transfer[] }[] {
+  const place = new Map(queue.map((id, i) => [id, i]));
+  const newest = (a: Transfer, b: Transfer) => b.startedAt - a.startedAt;
+  const waiting = (t: Transfer) => t.status === "queued" || (t.status === "paused" && place.has(t.id));
+  return [
+    { label: "Active", rows: rows.filter((t) => t.status === "transferring").sort(newest) },
+    {
+      label: "Waiting",
+      rows: rows.filter(waiting).sort((a, b) => (place.get(a.id) ?? Infinity) - (place.get(b.id) ?? Infinity) || a.startedAt - b.startedAt),
+    },
+    { label: "Paused", rows: rows.filter((t) => t.status === "paused" && !waiting(t)).sort(newest) },
+    { label: "Finished", rows: rows.filter((t) => !IN_FLIGHT.has(t.status)).sort(newest) },
+  ].filter((s) => s.rows.length);
 }
 
 /** Global bandwidth cap (KiB/s, 0 = unlimited). Commits on blur or Enter. */
@@ -213,23 +257,77 @@ function ThrottleInput({
   );
 }
 
+const CHECKED = {
+  checksum: "Checksum matched on the server.",
+  size: "Size confirmed on the server. A matching size doesn't prove the contents match.",
+  sent: "Sent. The server gave no size to compare.",
+} as const;
+
+const textButton = "rounded border border-border px-1.5 py-0.5 text-[11px] text-text hover:bg-bg-hover disabled:opacity-50";
+
 function Row({
   t,
   queue,
+  refused,
   onCancel,
   onPause,
   onResume,
   onRetry,
   onMove,
+  onDismiss,
 }: {
   t: Transfer;
   queue: string[];
+  /** Why the last action on this row didn't happen. */
+  refused?: string;
   onCancel: () => void;
   onPause: () => void;
   onResume: () => void;
   onRetry: () => void;
   onMove: (dir: "up" | "down") => void;
+  onDismiss: () => void;
 }) {
+  const profile = useConnections((s) => s.profiles.find((p) => p.id === t.profileId));
+  const open = useConnections((s) => s.sessions.some((x) => x.profileId === t.profileId));
+  const [connecting, setConnecting] = useState(false);
+  // Reopen the row's own connection in the background. connect() reports its
+  // own failure, so there is nothing to add here.
+  const connect = async () => {
+    if (!profile) return false;
+    setConnecting(true);
+    try {
+      await useConnections.getState().connect(profile.id, { focus: false });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      setConnecting(false);
+    }
+  };
+  const stopped = t.status === "error" || t.status === "canceled";
+  const streamed = handedOver(t);
+  const sync = stopped && t.recovery === "replan" ? syncOf(t) : null;
+  const replan = async () => {
+    if (!sync) return;
+    if ("pair" in sync) return void useSync.getState().syncNow(sync.pair.id);
+    try {
+      await useConnections.getState().connect(sync.manual.profileId);
+      useSync.getState().setReplanning(sync.manual);
+    } catch {
+      /* connect() said why */
+    }
+  };
+  // What happens next, in words, for rows a button alone doesn't explain.
+  const next = t.restored
+    ? !profile
+      ? "Unfinished from your last session. Its saved connection is gone, so it can't resume. Cancel it and start again."
+      : `Unfinished from your last session on ${profile.name}. ${open ? "Ready to resume." : "Connect to resume it."}${
+          t.size > 0 && t.transferred === 0 ? " It starts from the beginning." : ""}`
+    : stopped && t.recovery === "replan" && !sync
+      ? "Sync these folders again to check for conflicts first."
+      : stopped && t.recovery === "startAgain"
+        ? "This one can't be retried here. Start it again from the file list."
+        : null;
   const Icon = t.kind === "download" ? ArrowDownToLine : ArrowUpFromLine;
   const pct = t.size > 0 ? Math.min(100, (t.transferred / t.size) * 100) : 0;
   // Mid-auto-retry: the error text reads "retrying in Ns (attempt N/3)".
@@ -245,7 +343,7 @@ function Row({
       : t.status === "done"
         ? "done"
         : t.status === "error"
-          ? "error"
+          ? streamed ? "sent one by one" : "error"
           : t.status === "canceled"
             ? "canceled"
             : t.status === "paused"
@@ -264,18 +362,18 @@ function Row({
       />
       <div className="min-w-0 flex-1">
         <div className="truncate font-mono text-xs">{t.source}</div>
-        <div className="truncate text-[11px] text-text-dim">
-          → {t.destination}
+        <div className="flex gap-2 text-[11px] text-text-dim">
+          <span className="truncate">→ {t.destination}</span>
+          {profile && <span data-transfer-profile="" className="max-w-[12rem] shrink-0 truncate text-text-muted" title={profile.name}>{profile.name}</span>}
         </div>
         {t.delta && <DeltaBadge delta={t.delta} />}
         {t.notice && (
           <div className="mt-0.5 text-[11px] text-warning">{t.notice}</div>
         )}
-        {t.restored && (
-          <div className="mt-0.5 text-[11px] text-text-dim">
-            Unfinished from your last session. Open its connection, then resume.
-          </div>
+        {t.status === "done" && t.kind === "upload" && t.verified && (
+          <div className="mt-0.5 text-[11px] text-text-dim">{CHECKED[t.verified]}</div>
         )}
+        {next && <div data-transfer-next="" className="mt-0.5 text-[11px] text-text-muted">{next}</div>}
         {t.status === "transferring" && (
           <div className="mt-1 h-1 w-full overflow-hidden rounded bg-bg-subtle">
             <div
@@ -288,11 +386,14 @@ function Row({
           <div
             className={cn(
               "mt-1 text-[11px]",
-              retrying ? "text-warning" : "text-danger"
+              retrying || streamed ? "text-warning" : "text-danger"
             )}
           >
             {t.error}
           </div>
+        )}
+        {refused && (
+          <div role="alert" data-transfer-refused="" className="mt-1 text-[11px] text-danger">{refused}</div>
         )}
       </div>
       <div className="w-28 shrink-0 text-right text-[11px] tabular-nums text-text-muted">
@@ -351,7 +452,12 @@ function Row({
           <Pause size={12} />
         </button>
       )}
-      {t.status === "paused" && (
+      {t.status === "paused" && t.restored && profile && !open && (
+        <button onClick={() => void connect()} disabled={connecting} className={textButton}>
+          {connecting ? "Connecting…" : "Connect"}
+        </button>
+      )}
+      {t.status === "paused" && (!t.restored || open) && (
         <button
           onClick={onResume}
           className="rounded p-1 text-text-muted hover:bg-bg-hover hover:text-text"
@@ -360,13 +466,33 @@ function Row({
           <Play size={12} />
         </button>
       )}
-      {(t.status === "error" || t.status === "canceled") && (
+      {sync && <button onClick={() => void replan()} className={textButton}>Re-plan sync</button>}
+      {stopped && (t.recovery ?? "retry") === "retry" && (profile && !open ? (
+        <button
+          onClick={() => void connect().then((ok) => { if (ok) onRetry(); })}
+          disabled={connecting}
+          title={`Connect to ${profile.name}, then retry`}
+          className={textButton}
+        >
+          {connecting ? "Connecting…" : "Reconnect"}
+        </button>
+      ) : (
         <button
           onClick={onRetry}
           className="rounded p-1 text-text-muted hover:bg-bg-hover hover:text-text"
           title="Retry"
         >
           <RotateCcw size={12} />
+        </button>
+      ))}
+      {stopped && !streamed && (
+        <button
+          onClick={onDismiss}
+          className="rounded p-1 text-text-muted hover:bg-bg-hover hover:text-text"
+          title="Dismiss"
+          aria-label={`Dismiss ${t.source}`}
+        >
+          <X size={12} />
         </button>
       )}
       {(t.status === "transferring" ||

@@ -67,7 +67,7 @@ test("feedback: toasts, deferred loading, error boundary, onboarding", { timeout
     // --- 75: a repeating failure replaces its own toast and counts up. ---
     const baseline = await page.evaluate(() => {
       const t = window.__demo.useToasts.getState();
-      t.markAllRead();
+      t.markRead();
       return t.history.length;
     });
     await page.evaluate(() => {
@@ -81,7 +81,7 @@ test("feedback: toasts, deferred loading, error boundary, onboarding", { timeout
     assert.equal(await page.$eval("[data-toast-repeat]", (e) => e.textContent.trim()), "×3");
     const st = await page.evaluate(() => {
       const s = window.__demo.useToasts.getState();
-      return { history: s.history.length, unread: s.unreadCount };
+      return { history: s.history.length, unread: s.unreadIds.length };
     });
     assert.equal(st.history, baseline + 1, "one history entry for the repeats");
     assert.equal(st.unread, 1, "repeats bump unread once");
@@ -92,7 +92,7 @@ test("feedback: toasts, deferred loading, error boundary, onboarding", { timeout
     );
     const quiet = await page.evaluate(() => {
       const s = window.__demo.useToasts.getState();
-      return { onScreen: s.toasts.some((t) => t.title === "Copied 3 items"), logged: s.history.some((t) => t.title === "Copied 3 items"), unread: s.unreadCount };
+      return { onScreen: s.toasts.some((t) => t.title === "Copied 3 items"), logged: s.history.some((t) => t.title === "Copied 3 items"), unread: s.unreadIds.length };
     });
     assert.deepEqual(quiet, { onScreen: true, logged: false, unread: 1 });
 
@@ -108,7 +108,7 @@ test("feedback: toasts, deferred loading, error boundary, onboarding", { timeout
     await page.evaluate(() => {
       const s = window.__demo.useToasts.getState();
       s.toasts.forEach((t) => s.dismiss(t.id));
-      s.markAllRead();
+      s.markRead();
     });
 
     // --- 100: the file-list skeleton waits 200 ms. ---

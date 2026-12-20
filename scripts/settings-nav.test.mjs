@@ -47,6 +47,7 @@ test("named entry points open a real section, and a focus id when the control is
     keyboardCustomize: { section: "keyboard", focus: nav.SETTINGS_FOCUS.keyboardSearch },
     pairingRemoteControl: { section: "remoteControl", focus: nav.SETTINGS_FOCUS.showPairingCode },
     themeMenu: { section: "appearance", focus: nav.SETTINGS_FOCUS.themeMode },
+    existingFiles: { section: "transfers", focus: nav.SETTINGS_FOCUS.existingFiles },
     transferPanel: { section: "transfers", focus: nav.SETTINGS_FOCUS.transferConcurrency },
     vaultLocked: { section: "passwordManagers", focus: nav.SETTINGS_FOCUS.bitwardenPassword },
     opCliUpdate: { section: "passwordManagers", focus: nav.SETTINGS_FOCUS.opCli },
@@ -77,6 +78,7 @@ test("each entry point is wired in the UI, and generic settings still opens with
     pairingRemoteControl: "../src/components/ProfileEditor.tsx",
     keyboardCustomize: "../src/components/KeyboardShortcutsDialog.tsx",
     themeMenu: "../src/components/TitleBar.tsx",
+    existingFiles: "../src/stores/transfersStore.ts",
     transferPanel: "../src/components/TransferQueue.tsx",
     vaultLocked: "../src/components/ProfileEditor.tsx",
   };

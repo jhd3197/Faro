@@ -22,6 +22,9 @@ import { onTransferEvent, onTransferProgressBatch, onEditError } from "@/lib/ipc
 import { useLayout } from "@/stores/layoutStore";
 import { SETTINGS_ENTRY_POINTS } from "@/lib/settingsNav";
 import { useTransfers } from "@/stores/transfersStore";
+import { useToasts } from "@/stores/toastStore";
+import { describeTally, handedOver, tallyTitle, tallyTransfers } from "@/lib/transferSummary";
+import type { Transfer } from "@/lib/types";
 
 type Permission = "unknown" | "granted" | "denied";
 let permission: Permission = "unknown";
@@ -54,19 +57,32 @@ async function windowFocused(): Promise<boolean> {
   }
 }
 
-// The panel to open if the just-sent notification is clicked. Notifications are
-// rare and the user clicks the one they just saw, so tracking the latest route
-// is enough (and robust across the platforms' varied toast-click support).
-let lastRoute: (() => void) | null = null;
+// Where each alert leads, by the id it was sent with. An alert can sit in the
+// OS tray long after newer ones arrived, so a click has to name its own.
+const MAX_ROUTES = 50;
+const routes = new Map<number, () => void>();
+let nextId = 0;
+
+const openHistory = () => useToasts.getState().openCenter("all");
+
+/** The id of the clicked alert. Platforms pass it at the top level or on the
+ *  notification itself; some pass nothing. */
+function clickedId(event: unknown): number | undefined {
+  const e = event as { id?: unknown; notification?: { id?: unknown } } | null | undefined;
+  const id = Number(e?.notification?.id ?? e?.id ?? NaN);
+  return Number.isFinite(id) ? id : undefined;
+}
 
 async function notify(title: string, body: string, route?: () => void): Promise<boolean> {
   const s = useSettings.getState().notifications;
   if (!s.enabled) return false;
   if (s.unfocusedOnly && (await windowFocused())) return false;
   if (!(await ensurePermission())) return false;
-  lastRoute = route ?? null;
+  const id = ++nextId;
+  routes.set(id, route ?? openHistory);
+  if (routes.size > MAX_ROUTES) routes.delete(routes.keys().next().value!);
   try {
-    sendNotification({ title, body });
+    sendNotification({ id, title, body });
     return true;
   } catch {
     return false;
@@ -90,75 +106,50 @@ export function initNotifications(): () => void {
 
   // ---- Transfer batches: notify when the active queue drains ----
   // Track in-flight transfer ids; when the last one finishes, summarise the
-  // batch (done / failed counts) as a single toast — never one-per-file.
+  // rows that settled as a single toast — never one-per-file. The counts come
+  // from the same tally as the queue and Upload results.
   const active = new Set<string>();
-  let batchTotal = 0;
-  let batchDone = 0;
-  let batchFailed = 0;
+  const settled = new Map<string, Transfer>();
 
+  // A moment's grace: small files finish before the next one is queued, and
+  // each of those gaps is not the end of the batch.
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanups.push(() => clearTimeout(flushTimer));
   const flushBatch = () => {
-    if (batchTotal === 0) return;
-    const done = batchDone;
-    const failed = batchFailed;
-    batchTotal = batchDone = batchFailed = 0;
-    const route = () => {
-      try {
-        useTransfers.getState().setPanelOpen(true);
-      } catch {
-        /* ignore */
-      }
-    };
-    if (failed > 0) {
-      void notify(
-        "Transfers finished with errors",
-        `${done} done · ${failed} failed`,
-        route
-      );
-    } else {
-      void notify(
-        "Transfers complete",
-        `${done} file${done === 1 ? "" : "s"} transferred`,
-        route
-      );
-    }
+    clearTimeout(flushTimer);
+    if (active.size === 0 && settled.size > 0) flushTimer = setTimeout(sendBatch, 250);
+  };
+  const sendBatch = () => {
+    if (active.size > 0) return;
+    const tally = tallyTransfers(settled.values());
+    settled.clear();
+    const body = describeTally(tally);
+    if (!body) return;
+    void notify(tallyTitle(tally), body, () => useTransfers.getState().setPanelOpen(true));
   };
 
-  const enter = (id: string) => {
-    if (!active.has(id)) {
-      active.add(id);
-      batchTotal++;
-    }
-  };
   // Progress also catches a transfer whose `added` we missed (listener
   // attached mid-flight).
-  track(onTransferProgressBatch((ts) => ts.forEach((t) => enter(t.id))));
+  track(onTransferProgressBatch((ts) => ts.forEach((t) => active.add(t.id))));
   track(onTransferEvent((kind, t) => {
-    const id = t.id;
-    switch (kind) {
-      case "added":
-        enter(id);
-        break;
-      case "done":
-        if (active.delete(id)) {
-          batchDone++;
-          if (active.size === 0) flushBatch();
-        }
-        break;
-      case "error":
-        if (active.delete(id)) {
-          batchFailed++;
-          if (active.size === 0) flushBatch();
-        }
-        break;
-      case "updated":
-        // Canceled rows emit no terminal event — without this they'd wedge the
-        // batch forever. A paused row is still in flight, so it stays in
-        // `active` (it emits nothing until resumed).
-        if (t.status === "canceled" && active.delete(id)) {
-          if (active.size === 0) flushBatch();
-        }
-        break;
+    if (handedOver(t)) {
+      // Its files have rows of their own, already counted as active.
+      active.delete(t.id);
+      flushBatch();
+      return;
     }
+    // A failed folder stream is about to be replaced by per-file rows.
+    if (kind === "error" && t.recovery === "perFile") return;
+    // A row that could never be queued arrives as `added`, already failed.
+    // A canceled row has no terminal event of its own. A paused one is still
+    // in flight (it emits nothing until resumed).
+    const finished = kind === "done" || kind === "error" || t.status === "canceled" || t.status === "error";
+    if (!finished) {
+      if (kind === "added") active.add(t.id);
+      return;
+    }
+    if (active.delete(t.id) || kind === "added") settled.set(t.id, t);
+    flushBatch();
   }));
 
   // ---- Edit-in-place save failures ----
@@ -197,14 +188,17 @@ export function initNotifications(): () => void {
   cleanups.push(unsubSync);
 
   // ---- Click-to-focus (best-effort; toast-click support varies by OS) ----
-  void onAction(() => {
+  void onAction((event) => {
     try {
       void getCurrentWindow().setFocus();
     } catch {
       /* ignore */
     }
     try {
-      lastRoute?.();
+      // Not identified, or from an earlier run: the history has it; guessing
+      // could open another task.
+      const id = clickedId(event);
+      ((id !== undefined && routes.get(id)) || openHistory)();
     } catch {
       /* ignore */
     }

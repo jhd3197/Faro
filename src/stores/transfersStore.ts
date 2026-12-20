@@ -12,6 +12,10 @@ import { useSettings } from "./settingsStore";
 import { toast } from "./toastStore";
 import { useConflicts, type ConflictDecision } from "./conflictStore";
 import { baseName } from "@/lib/format";
+import { messageOf } from "@/lib/errors";
+import { SETTINGS_ENTRY_POINTS } from "@/lib/settingsNav";
+import { expandTransferIds, handedOver } from "@/lib/transferSummary";
+import { uploadOutcome } from "@/lib/uploadOutcome";
 import {
   LOCAL_SESSION,
   type SessionId,
@@ -70,6 +74,8 @@ interface TransfersState {
   setUploadReportsOpen: (open: boolean) => void;
   validateUploads: () => Promise<void>;
   byId: Record<string, Transfer>;
+  /** Why the last action on a row was refused, shown on that row. */
+  actionErrors: Record<string, string>;
   panelOpen: boolean;
   /** Waiting (queued) transfer ids in FIFO order — position = index + 1. */
   queue: string[];
@@ -135,7 +141,12 @@ interface TransfersState {
   resumeAll: () => Promise<void>;
   setConcurrency: (n: number) => Promise<void>;
   setThrottle: (kbps: number) => Promise<void>;
+  /** Drop finished work. Failures stay until retried or dismissed. */
   clearFinished: () => void;
+  /** Take a failed or canceled row off the list. */
+  dismiss: (id: string) => void;
+  /** Take an upload result off the list, with its failed rows. */
+  dismissReport: (id: string) => void;
 }
 
 /** Map a conflict action to the backend overwrite policy. "skip"/"cancel" are
@@ -223,6 +234,11 @@ async function runBatch(
           decision.action === "skip" ? "skip" : actionToPolicy(decision.action)
         );
         settings.setPromptOnOverwrite(false);
+        const what = { skip: "be skipped", rename: "keep both copies", overwrite: "be overwritten" }[decision.action];
+        toast.info("Faro won't ask about existing files again", `From now on they will ${what}.`, {
+          label: "Change in Settings",
+          settings: SETTINGS_ENTRY_POINTS.existingFiles,
+        }, { id: "transfer-overwrite-default", duration: 10_000 });
       }
       if (decision.action === "cancel" || (unchecked && decision.action === "rename")) {
         outcome.canceled = true;
@@ -244,6 +260,12 @@ function indexBy(transfers: Transfer[]): Record<string, Transfer> {
   }, {});
 }
 
+/** Finished files since the queue was last idle: one card that counts up, so a
+ *  big batch can't push an earlier error out of the notification history. */
+let batch = { key: 0, files: 0 };
+
+const isActive = (t: Transfer) => t.status === "transferring" || t.status === "queued";
+
 export const useTransfers = create<TransfersState>((set, get) => ({
   uploadReports: [],
   uploadReportsOpen: true,
@@ -251,7 +273,7 @@ export const useTransfers = create<TransfersState>((set, get) => ({
   validateUploads: async () => {
     for (const report of get().uploadReports) {
       if (report.preparing || report.validation !== "waiting" || report.errors.length || report.canceled || report.skipped) continue;
-      const rows = report.transferIds.map((id) => get().byId[id]);
+      const rows = expandTransferIds(report.transferIds, get().byId).map((id) => get().byId[id]);
       // A folder sent as one stream is a single row carrying many files.
       const carried = rows.reduce((n, t) => n + (t?.files ?? 1), 0);
       if (carried !== report.files || rows.some((t) => t?.status !== "done")) continue;
@@ -284,6 +306,7 @@ export const useTransfers = create<TransfersState>((set, get) => ({
     }
   },
   byId: {},
+  actionErrors: {},
   panelOpen: false,
   queue: [],
   pausedAll: false,
@@ -301,12 +324,12 @@ export const useTransfers = create<TransfersState>((set, get) => ({
       // "updated" is treated exactly like progress: replace the byId entry.
       // It never toasts (it also carries the mid-auto-retry "retrying in Ns"
       // state, which is not a terminal outcome).
-      set((s) => ({ byId: { ...s.byId, [t.id]: t } }));
-      if (kind === "added" && !get().panelOpen) {
-        if (useSettings.getState().autoOpenTransferPanel) {
-          set({ panelOpen: true });
-        }
-      }
+      if (kind === "added" && !Object.values(get().byId).some(isActive)) batch = { key: batch.key + 1, files: 0 };
+      set((s) => {
+        const { [t.id]: _settled, ...actionErrors } = s.actionErrors;
+        return { byId: { ...s.byId, [t.id]: t }, actionErrors };
+      });
+      if (kind === "added") get().autoOpenPanel();
       void get().validateUploads();
       // Surface terminal outcomes as toasts so background transfers aren't silent.
       if (kind === "done") {
@@ -314,10 +337,16 @@ export const useTransfers = create<TransfersState>((set, get) => ({
         if (t.status === "skipped") {
           toast.info("Transfer skipped", baseName(t.source));
         } else {
-          toast.success("File transfer complete", `${verb} ${baseName(t.source)}`);
+          batch.files += t.files ?? 1;
+          toast.success(
+            "File transfer complete",
+            batch.files === 1 ? `${verb} ${baseName(t.source)}` : `${batch.files} files, last ${baseName(t.source)}`,
+            undefined,
+            { id: `transfer-batch:${batch.key}`, repeat: false },
+          );
           useTips.getState().trigger("first-transfer");
         }
-      } else if (kind === "error") {
+      } else if (kind === "error" && t.recovery !== "perFile") {
         // Retries of the same transfer replace its card.
         toast.error(
           `Couldn't ${t.kind === "upload" ? "upload" : "download"} ${baseName(t.source)}`,
@@ -403,7 +432,10 @@ export const useTransfers = create<TransfersState>((set, get) => ({
       [...s.uploadReports.filter((r) => r.id !== report.id), { ...report,
         transferIds: [...report.transferIds], errors: [...report.errors] }] }));
     publish();
-    set({ panelOpen: true, uploadReportsOpen: true });
+    // Same rule as the queue: results open by themselves only when the setting
+    // allows it, and what the user already opened or hid stays that way.
+    if (useSettings.getState().autoOpenTransferPanel) set({ panelOpen: true, uploadReportsOpen: true });
+    else if (!get().panelOpen) set({ uploadReportsOpen: false });
     try {
       const inventory = await inspectUploadPaths(items.map((item) => item.path));
       if (staged) {
@@ -453,30 +485,11 @@ export const useTransfers = create<TransfersState>((set, get) => ({
     }
   },
 
-  cancel: async (id) => {
-    await ipc.cancelTransfer(id);
-  },
-
-  pause: async (id) => {
-    await ipc.transferPause(id);
-  },
-
-  resume: async (id) => {
-    try {
-      await ipc.transferResume(id);
-    } catch (e) {
-      // A row restored from the last session needs its connection open.
-      toast.error("Can't resume yet", String(e), undefined, { id: `transfer-resume:${id}`, detail: String(e) });
-    }
-  },
-
-  retry: async (id) => {
-    await ipc.transferRetry(id);
-  },
-
-  move: async (id, dir) => {
-    await ipc.transferMove(id, dir);
-  },
+  cancel: (id) => onRow(id, () => ipc.cancelTransfer(id)),
+  pause: (id) => onRow(id, () => ipc.transferPause(id)),
+  resume: (id) => onRow(id, () => ipc.transferResume(id)),
+  retry: (id) => onRow(id, () => ipc.transferRetry(id)),
+  move: (id, dir) => onRow(id, () => ipc.transferMove(id, dir)),
 
   pauseAll: async () => {
     await ipc.transferPauseAll();
@@ -496,23 +509,51 @@ export const useTransfers = create<TransfersState>((set, get) => ({
 
   clearFinished: () => {
     const s = get();
-    const next: Record<string, Transfer> = {};
-    const cleared: string[] = [];
-    for (const t of Object.values(s.byId)) {
-      // Paused rows are still in flight — keep them like active ones.
-      if (
-        t.status === "transferring" ||
-        t.status === "queued" ||
-        t.status === "paused" || t.status === "error" ||
-        s.uploadReports.some((r) => r.transferIds.includes(t.id))
-      ) {
-        next[t.id] = t;
-      } else {
-        cleared.push(t.id);
-      }
-    }
-    set({ byId: next });
-    // Free them in the backend too, so a reload doesn't bring them back.
-    if (cleared.length) void ipc.transferForgetFinished(cleared).catch(() => {});
+    // A result goes together with its rows, and only once nothing in it needs
+    // attention: a report missing some of its rows could never settle.
+    const uploadReports = s.uploadReports.filter((r) => {
+      const o = uploadOutcome(r, expandTransferIds(r.transferIds, s.byId).map((id) => s.byId[id]));
+      return o.pending || o.failed > 0 || r.errors.length > 0;
+    });
+    const needed = new Set(uploadReports.flatMap((r) => [...r.transferIds, ...expandTransferIds(r.transferIds, s.byId)]));
+    // Paused rows are still in flight, and a failure waits for a decision.
+    forgetRows((t) => !needed.has(t.id) &&
+      (["done", "skipped", "canceled"].includes(t.status) || handedOver(t)));
+    set({ uploadReports });
+  },
+
+  dismiss: (id) => forgetRows((t) => t.id === id && (t.status === "error" || t.status === "canceled")),
+
+  dismissReport: (id) => {
+    const s = get();
+    const report = s.uploadReports.find((r) => r.id === id);
+    if (!report) return;
+    const ids = new Set([...report.transferIds, ...expandTransferIds(report.transferIds, s.byId)]);
+    set({ uploadReports: s.uploadReports.filter((r) => r.id !== id) });
+    forgetRows((t) => ids.has(t.id) && !isActive(t) && t.status !== "paused");
   },
 }));
+
+/** Run an action on one row. A refusal is explained on that row, which keeps
+ *  everything else it was showing. */
+async function onRow(id: string, action: () => Promise<unknown>): Promise<void> {
+  const clear = () => useTransfers.setState((s) => {
+    const { [id]: _cleared, ...actionErrors } = s.actionErrors;
+    return { actionErrors };
+  });
+  clear();
+  try {
+    await action();
+  } catch (e) {
+    useTransfers.setState((s) => ({ actionErrors: { ...s.actionErrors, [id]: messageOf(e) } }));
+  }
+}
+
+function forgetRows(gone: (t: Transfer) => boolean) {
+  const rows = Object.values(useTransfers.getState().byId);
+  const cleared = rows.filter(gone).map((t) => t.id);
+  if (!cleared.length) return;
+  useTransfers.setState({ byId: indexBy(rows.filter((t) => !gone(t))) });
+  // Free them in the backend too, so a reload doesn't bring them back.
+  void ipc.transferForgetFinished(cleared).catch(() => {});
+}

@@ -7,10 +7,23 @@ import { create } from 'zustand';
 import ts from 'typescript';
 
 // Run the real store, substituting only the IPC boundary and UI preferences.
-const code = ts.transpileModule(readFileSync(new URL('../src/stores/transfersStore.ts', import.meta.url), 'utf8'),
+const compile = path => ts.transpileModule(readFileSync(new URL(path, import.meta.url), 'utf8'),
   { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+const pure = (path, deps = {}) => {
+  const exports = {};
+  vm.runInNewContext(compile(path), { exports, require: name => deps[name] });
+  return exports;
+};
+const code = compile('../src/stores/transfersStore.ts');
+const transferSummary = pure('../src/lib/transferSummary.ts');
+const uploadOutcome = pure('../src/lib/uploadOutcome.ts', { './transferSummary': transferSummary });
+const settingsNav = pure('../src/lib/settingsNav.ts');
 async function harness(options = {}) {
   const calls = [];
+  const toasts = [];
+  const settings = { overwritePolicy: 'overwrite', promptOnOverwrite: !!options.prompt,
+    autoOpenTransferPanel: options.autoOpen ?? true,
+    setOverwritePolicy: v => { settings.overwritePolicy = v; }, setPromptOnOverwrite: v => { settings.promptOnOverwrite = v; } };
   let event;
   let seq = 0;
   const single = { path: 'C:\\été\\index.html', kind: 'file', files: 1, directories: 0, size: 4, directoryPaths: [], fingerprint: 'file-fingerprint' };
@@ -33,6 +46,11 @@ async function harness(options = {}) {
       return options.existing ?? [];
     },
     renamePath: async (...args) => calls.push(['publish', ...args]),
+    transferForgetFinished: async ids => calls.push(['forget', ...ids]),
+    transferRetry: async id => {
+      calls.push(['retry', id]);
+      if (options.retryError) throw new Error('This transfer never started.');
+    },
   };
   const dependencies = {
     zustand: { create },
@@ -50,8 +68,13 @@ async function harness(options = {}) {
       onTransferProgressBatch: async () => () => {},
       onTransferQueue: async () => () => {},
     },
-    './settingsStore': { useSettings: { getState: () => ({ overwritePolicy: 'overwrite', promptOnOverwrite: !!options.prompt }) } },
-    './toastStore': { toast: { error() {}, info() {}, success() {} } },
+    './settingsStore': { useSettings: { getState: () => settings } },
+    './toastStore': { toast: Object.fromEntries(['error', 'info', 'success'].map(kind =>
+      [kind, (title, message, action, opts) => toasts.push({ kind, title, message, action, ...opts })])) },
+    '@/lib/errors': { messageOf: e => e.message },
+    '@/lib/settingsNav': settingsNav,
+    '@/lib/transferSummary': transferSummary,
+    '@/lib/uploadOutcome': uploadOutcome,
     './tipsStore': { useTips: { getState: () => ({ trigger() {} }) } },
     './conflictStore': { useConflicts: { getState: () => ({
       ask: async info => {
@@ -71,8 +94,86 @@ async function harness(options = {}) {
   const store = exports.useTransfers;
   await store.getState().initListeners();
   const settle = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
-  return { store, single, folder, calls, settle };
+  return { store, single, folder, calls, settle, toasts, settings, emit: (kind, t) => event(kind, t) };
 }
+const upload = (id, status, more) => ({ id, status, kind: 'upload', source: `C:/site/${id}`, destination: `/www/${id}`, transferred: 4, size: 4, ...more });
+
+test('the automatic panel setting governs uploads and downloads alike', async () => {
+  for (const autoOpen of [true, false]) {
+    const { store, single, emit } = await harness({ autoOpen });
+    const open = () => [store.getState().panelOpen, store.getState().panelOpen && store.getState().uploadReportsOpen];
+    emit('added', upload('d', 'queued', { kind: 'download' }));
+    assert.equal(store.getState().panelOpen, autoOpen, 'download');
+    store.getState().setPanelOpen(false);
+    await store.getState().enqueueUploads('server', [single], '/target');
+    assert.deepEqual(open(), [autoOpen, autoOpen], 'upload');
+    assert.equal(store.getState().uploadReportsOpen, autoOpen, 'results follow the same rule');
+    store.getState().setPanelOpen(true);
+    store.getState().autoOpenPanel();
+    await store.getState().enqueueUploads('server', [single], '/target');
+    assert.deepEqual(open(), [true, true], 'an open panel is never closed, and an explicit open always wins');
+  }
+});
+
+test('Clear finished retires completed uploads and keeps what needs attention', async () => {
+  const { store, single, calls, settle, emit } = await harness();
+  for (let i = 0; i < 4; i++) await store.getState().enqueueUploads('server', [single], `/target${i}`);
+  await settle();
+  const ids = store.getState().uploadReports.map(r => r.transferIds[0]);
+  emit('updated', upload(ids[2], 'transferring'));
+  emit('error', upload(ids[3], 'error', { error: 'network', recovery: 'retry' }));
+  emit('done', upload('loose', 'done'));
+  emit('error', upload('broken', 'error', { error: 'network' }));
+  store.getState().clearFinished();
+  assert.deepEqual(Array.from(store.getState().uploadReports, r => r.destination), ['/target2', '/target3']);
+  assert.deepEqual(Object.keys(store.getState().byId).sort(), [ids[2], ids[3], 'broken'].sort());
+  assert.deepEqual(calls.filter(c => c[0] === 'forget').flatMap(c => c.slice(1)).sort(), [ids[0], ids[1], 'loose'].sort());
+
+  store.getState().dismiss(ids[2]);
+  assert.ok(store.getState().byId[ids[2]], 'running work cannot be dismissed');
+  store.getState().dismiss('broken');
+  store.getState().dismissReport(store.getState().uploadReports[1].id);
+  assert.deepEqual(Object.keys(store.getState().byId), [ids[2]]);
+  assert.equal(store.getState().uploadReports.length, 1);
+});
+
+test('a refused retry is explained on its row and cleared when the row moves', async () => {
+  const { store, emit } = await harness({ retryError: true });
+  emit('error', upload('x', 'error', { error: 'network' }));
+  await store.getState().retry('x');
+  assert.equal(store.getState().actionErrors.x, 'This transfer never started.');
+  assert.equal(store.getState().byId.x.error, 'network', 'the original failure stays');
+  emit('updated', upload('x', 'queued'));
+  assert.equal(store.getState().actionErrors.x, undefined);
+});
+
+test('a remembered choice says what changes and how to change it back', async () => {
+  for (const remember of [true, false]) {
+    const { store, single, toasts, settings } = await harness({
+      prompt: true, existing: [{ name: 'index.html', size: 3 }], decision: { action: 'skip', applyToAll: true, remember },
+    });
+    await store.getState().enqueueUploads('server', [single], '/target');
+    assert.equal(settings.promptOnOverwrite, !remember);
+    assert.equal(settings.overwritePolicy, remember ? 'skip' : 'overwrite');
+    const notice = toasts.find(t => t.action);
+    assert.equal(!!notice, remember);
+    if (remember) {
+      assert.match(notice.message, /skipped/);
+      assert.equal(notice.action.settings.focus, settingsNav.SETTINGS_FOCUS.existingFiles);
+    }
+  }
+});
+
+test('a big batch counts up in one card', async () => {
+  const { emit, toasts } = await harness();
+  for (const id of ['a', 'b', 'c']) emit('added', upload(id, 'queued'));
+  for (const id of ['a', 'b', 'c']) emit('done', upload(id, 'done'));
+  emit('added', upload('later', 'queued'));
+  emit('done', upload('later', 'done'));
+  const cards = toasts.filter(t => t.kind === 'success');
+  assert.equal(new Set(cards.map(t => t.id)).size, 2, 'one card per batch');
+  assert.deepEqual(cards.map(t => t.message), ['Uploaded a', '2 files, last b', '3 files, last c', 'Uploaded later']);
+});
 
 for (const side of ['local', 'remote']) {
   for (const action of ['cancel', 'skip', 'overwrite']) {

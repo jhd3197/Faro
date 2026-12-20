@@ -462,16 +462,16 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
       const dir = a.remotePath.replace(/\/[^/]*$/, "") || "/";
       const name = a.remotePath.split("/").pop();
       const size = data.listDir(a.sessionId, dir).find((e) => e.name === name)?.size;
-      return transfers.start("download", a.remotePath, a.localDir, size);
+      return transfers.start("download", a.remotePath, a.localDir, size, data.profileOf(a.sessionId), (p, n) => vfs.land("local", p, n));
     }
     case "start_upload":
-      return transfers.start("upload", a.localPath, a.remoteDir);
+      return transfers.start("upload", a.localPath, a.remoteDir, undefined, data.profileOf(a.sessionId), (p, n) => vfs.land(a.sessionId, p, n));
     case "inspect_upload_paths":
       // What an upload would send: one entry per picked path (a name with an
       // extension is a file, anything else a folder).
       return (a.paths as string[]).map((p) => {
         const dir = !/\.[^\\/.]+$/.test(p);
-        return { path: p, kind: dir ? "directory" : "file", files: dir ? 0 : 1, directories: dir ? 1 : 0, directoryPaths: [], fingerprint: `mock:${p}`, size: dir ? 0 : 1204 };
+        return { path: p, kind: dir ? "directory" : "file", files: dir ? 0 : 1, directories: dir ? 1 : 0, directoryPaths: [], fingerprint: `mock:${p}`, size: dir ? 0 : transfers.sizeOf(p) };
       });
     case "start_archive":
       return "t-new";
