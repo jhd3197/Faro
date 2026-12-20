@@ -4,6 +4,7 @@ import { Check, Circle, Loader2, Pencil, RotateCw, Stethoscope, X } from "lucide
 import { useDialog } from "@/hooks/useDialog";
 import { ipc } from "@/lib/ipc";
 import { messageOf } from "@/lib/errors";
+import { useConnections } from "@/stores/connectionsStore";
 import { cn } from "@/lib/cn";
 import { CopyTextButton } from "./ui/CopyText";
 import { ConnectionHelp } from "@/components/ui/ConnectionHelp";
@@ -57,7 +58,12 @@ function CheckPanel({
     setError(null);
     ipc
       .diagnoseConnection(profile)
-      .then((r) => !cancelled && setReport(r))
+      .then((r) => {
+        // It works now, whatever the last connect said, even if the dialog
+        // was closed before the answer came.
+        if (r.ok) useConnections.getState().clearConnectFailure(profile.id);
+        if (!cancelled) setReport(r);
+      })
       .catch((e) => !cancelled && setError(messageOf(e)));
     return () => {
       cancelled = true;

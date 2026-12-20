@@ -689,6 +689,7 @@ pub fn run() {
             commands::import_filezilla,
             commands::import_putty,
             commands::save_imported_profiles,
+            commands::connection_needs,
             commands::sync_plan,
             commands::sync_execute,
             commands::sync_recovery_list,

@@ -21,7 +21,6 @@ export function NoConnections({ variant = "pane" }: { variant?: "pane" | "strip"
   const found = useMemo(() => all?.filter((f) => f.kind !== "cli") ?? null, [all]);
   useEffect(() => { void useDiscovery.getState().scanImports(); }, []);
   const total = found?.reduce((n, f) => n + f.count, 0) ?? 0;
-  const first = found?.[0];
   // The user's real keys, so a remapped or disabled shortcut never shows a
   // stale hint.
   const keyOf = useKeyOf();
@@ -36,10 +35,18 @@ export function NoConnections({ variant = "pane" }: { variant?: "pane" | "strip"
       <Plus size={13} /> New connection
       {newKey && <span data-key-hint="" className="ml-1 font-mono text-[10px] text-white/75">{newKey}</span>}
     </button>
-    <button onClick={() => useLayout.getState().openImport(undefined, first?.kind)} className={secondary}>
-      <Download size={13} />
-      {total > 0 ? `Import ${total} found on this computer` : "Import connections"}
-    </button>
+    {/* One button per source, so each count matches the list it opens. */}
+    {found?.length ? found.map((f) => (
+      <button key={f.kind} data-import-source={f.kind} onClick={() => useLayout.getState().openImport(undefined, f.kind)} className={secondary}>
+        <Download size={13} />
+        Import {f.count} from {f.label}
+      </button>
+    )) : (
+      <button onClick={() => useLayout.getState().openImport()} className={secondary}>
+        <Download size={13} />
+        Import connections
+      </button>
+    )}
   </>;
   if (variant === "strip") {
     return (
@@ -49,7 +56,7 @@ export function NoConnections({ variant = "pane" }: { variant?: "pane" | "strip"
           <span className="font-medium text-text">No connections yet.</span>{" "}
           {total > 0 ? `${found!.map((f) => f.label).join(" and ")} on this computer ${total === 1 ? "has one" : `have ${total}`} you can bring over.` : "Add a server or storage account to browse it here."}
         </p>
-        <div className="flex shrink-0 gap-2">{actions}</div>
+        <div className="flex flex-wrap gap-2">{actions}</div>
       </div>
     );
   }
@@ -60,8 +67,7 @@ export function NoConnections({ variant = "pane" }: { variant?: "pane" | "strip"
         <p className="text-sm font-medium text-text">No connections yet</p>
         <p className="mt-1 max-w-xs text-xs text-text-muted">Add a server or storage account, or bring over the connections you already use.</p>
       </div>
-      <div className="flex flex-wrap justify-center gap-2">{actions}</div>
-      {first && <p className="text-[11px] text-text-dim">From {found!.map((f) => f.label).join(", ")}</p>}
+      <div className="flex max-w-lg flex-wrap justify-center gap-2">{actions}</div>
       {paletteKey && (
         <p data-palette-hint="" className="text-[11px] text-text-dim">
           <kbd className={kbd}>{paletteKey}</kbd> opens every command

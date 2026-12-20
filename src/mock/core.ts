@@ -22,6 +22,13 @@ const echoed = new Set<string>();
 const editorFiles = new Map<string, { text: string; stamp: FileStamp }>();
 // Adjacent nanosecond timestamps would collide if converted to JS numbers.
 let editorClock = 1_796_593_535_701_656_399n;
+/** What a connection lacks: the backend's rules, without a keychain. A key
+ *  path under /missing stands for a file that isn't on this computer. */
+function mockNeeds(p: any): string[] {
+  if (p.auth?.kind === "key" && (!p.auth.path?.trim() || p.auth.path.startsWith("/missing"))) return ["key"];
+  if (["dropbox", "onedrive", "gdrive", "box"].includes(p.protocol) && !p.account) return ["sign-in"];
+  return [];
+}
 function editorFile(path: string) {
   let file = editorFiles.get(path);
   if (!file) {
@@ -519,19 +526,23 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
       // Previews that carry a whole connection (`.faro`, CLI discovery) are
       // stored, so the rail and the CLIs page show them; a Replace updates
       // the connection it points at. Others stay a no-op as before.
-      let n = 0;
+      const saved: { id: string; name: string; needs: string[] }[] = [];
       let next = [...data.profiles];
       for (const p of (a.previews ?? []) as any[]) {
         if (!p.profile) continue;
         if (p.conflict && p.resolution === "skip") continue;
         const replace = p.conflict && p.resolution === "replace";
-        const id = replace ? p.conflict.id : `p-imp-${Date.now()}-${n}`;
+        const id = replace ? p.conflict.id : `p-imp-${Date.now()}-${saved.length}`;
         const profile = { ...p.profile, id, name: p.name };
         next = replace ? next.map((x) => (x.id === id ? { ...x, host: profile.host, cliSource: profile.cliSource } : x)) : [...next, profile];
-        n++;
+        saved.push({ id, name: p.name, needs: mockNeeds(profile) });
       }
       data.setProfiles(next);
-      return n;
+      return saved;
+    }
+    case "connection_needs": {
+      const ids = (a.ids ?? []) as string[];
+      return Object.fromEntries(data.profiles.filter((p) => ids.includes(p.id)).map((p) => [p.id, mockNeeds(p)]));
     }
     case "cf_account_status":
       return { connected: false, choices: [], permissions: [] };

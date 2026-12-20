@@ -72,6 +72,8 @@ import type {
   AuthNoticeEvent,
   AccessStatus,
   CloudflaredStatus,
+  ImportedConnection,
+  ImportNeed,
   ImporterPaths,
   FaroImport,
   CfAccountStatus,
@@ -693,7 +695,10 @@ export const ipc = {
   importPutty: () => invoke<ProfilePreview[]>("import_putty"),
 
   saveImportedProfiles: (previews: ProfilePreview[]) =>
-    invoke<number>("save_imported_profiles", { previews }),
+    invoke<ImportedConnection[]>("save_imported_profiles", { previews }),
+  /** What each saved connection still lacks before it can connect. */
+  connectionNeeds: (ids: string[]) =>
+    invoke<Record<string, ImportNeed[]>>("connection_needs", { ids }),
 
   // ---- Cloudflare account (issue #57) ----
   cfAccountStatus: () => invoke<CfAccountStatus>("cf_account_status"),

@@ -81,7 +81,7 @@ test("Welcome, imports and foreground connections", { timeout: 120000 }, async t
             resolve([{ previewId: "same", protocol: "sftp", name: path, username: "demo",
               host: "mock.invalid", port: 22, conflict: { name: "existing" } }]) });
         });
-        ipc.saveImportedProfiles = async items => { window.saved.push(...items); return items.length; };
+        ipc.saveImportedProfiles = async items => { window.saved.push(...items); return items.map((x, i) => ({ id: `saved-${i}`, name: x.name, needs: [] })); };
       });
       const run = async path => {
         await setInput(input, path);

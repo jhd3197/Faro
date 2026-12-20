@@ -73,10 +73,13 @@ test("broken profiles use only what Faro already knows", () => {
   assert.equal(ops.profileProblem({ ...base, protocol: "faro-agent" }), "Not paired yet");
   assert.equal(ops.profileProblem({ ...base, protocol: "faro-agent", agentKey: "k" }), null);
   assert.equal(ops.profileProblem({ ...base, auth: { kind: "key", path: " " } }), "No key file chosen");
-  assert.equal(ops.profileProblem(base, { kind: "auth", message: "denied" }), "Sign-in failed last time");
-  assert.equal(ops.profileProblem(base, { kind: "not-found", message: "no such file" }), "Key file or path not found last time");
-  // A network blip is not a broken profile.
-  assert.equal(ops.profileProblem(base, { kind: "network", message: "refused" }), null);
+});
+
+test("a failed connect is a notice, not a broken profile", () => {
+  assert.equal(ops.lastFailure({ kind: "auth", message: "denied" }), "Sign-in failed last time");
+  assert.equal(ops.lastFailure({ kind: "not-found", message: "no such file" }), "Key file or path not found last time");
+  assert.equal(ops.lastFailure({ kind: "network", message: "refused" }), null);
+  assert.equal(ops.lastFailure(undefined), null);
 });
 
 // ---- the running UI --------------------------------------------------------
@@ -285,7 +288,7 @@ test("the rail in the app", { timeout: 300_000, skip: !CHROME && "no Chrome/Edge
       assert.ok(!(await demo(() => window.__demo.useConnections.getState().profiles.some((p) => /copy copy/.test(p.name)))));
     });
 
-    await t.test("a broken profile gets a marker and a reduced menu", async () => {
+    await t.test("a failed sign-in keeps the full menu and can be retried; a broken profile gets a reduced one", async () => {
       // "__auth_fail__" makes the mock reject the sign-in, like a real
       // server turning down the password.
       await demo(async () => {
@@ -300,14 +303,16 @@ test("the rail in the app", { timeout: 300_000, skip: !CHROME && "no Chrome/Edge
       await click("__auth_fail__", { button: "right" });
       await page.waitForSelector('[role="menu"]');
       const items = await menuItems();
-      assert.deepEqual(items.map((i) => i.text.replace(/Delete$/, "").replace(/Delete….*/, "Delete…")), ["Edit…", "Test connection…", "Delete…"]);
+      const labels = items.map((i) => i.text);
+      assert.match(labels[0], /^Retry connection/);
+      for (const label of ["Edit…", "Test connection…", "More"]) assert.ok(labels.includes(label), `${label} in ${labels}`);
       assert.ok(items.at(-1).danger);
       await shot("broken-profile-menu");
       await closeMenu();
       // A plain click opens the same menu instead of retrying the sign-in.
       await click("__auth_fail__");
       await page.waitForSelector('[role="menu"]');
-      assert.equal((await menuItems()).length, 3);
+      assert.match((await menuItems())[0].text, /^Retry connection/);
       await closeMenu();
       // An unpaired Faro Agent entry is broken from the start.
       await demo(async () => {
@@ -316,6 +321,16 @@ test("the rail in the app", { timeout: 300_000, skip: !CHROME && "no Chrome/Edge
         });
       });
       await page.waitForSelector(`${row("agent-unpaired")}[data-broken]`);
+      // Nothing to connect with yet: only what can fix it.
+      await click("agent-unpaired", { button: "right" });
+      await page.waitForSelector('[role="menu"]');
+      assert.deepEqual((await menuItems()).map((i) => i.text.replace(/Delete$/, "").replace(/Delete….*/, "Delete…")), ["Edit…", "Test connection…", "Delete…"]);
+      await closeMenu();
+      // A passing check proves the sign-in works again and clears the notice.
+      await demo(() => window.__demo.useConnections.getState().clearConnectFailure("__auth_fail__"));
+      await page.waitForSelector(`${row("__auth_fail__")}:not([data-broken])`);
+      await demo(() => window.__demo.useConnections.getState().connect("__auth_fail__").catch(() => {}));
+      await page.waitForSelector(`${row("__auth_fail__")}[data-broken]`);
       // Editing a profile clears its last failure.
       await demo(async () => {
         const c = window.__demo.useConnections.getState();

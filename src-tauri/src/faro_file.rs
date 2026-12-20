@@ -211,6 +211,33 @@ pub fn needs(p: &ConnectionProfile, has_key_material: bool) -> Vec<String> {
     out
 }
 
+/// What a *saved* connection still lacks before Connect can work. Like
+/// [`needs`], minus what is not missing here: a login read from a password
+/// manager or a CLI, a password an SSH login asks for as it connects, and
+/// whatever `stored` says is already in this machine's keychain.
+pub fn setup_needs(p: &ConnectionProfile, stored: bool) -> Vec<String> {
+    let elsewhere = p.credential_ref.is_some() || p.cli_auth.is_some();
+    let anonymous = match p.protocol.as_str() {
+        "http" => true,
+        "ftp" | "ftps" => p.username.is_empty() || p.username.eq_ignore_ascii_case("anonymous"),
+        _ => false,
+    };
+    // These keep their access token in the keychain, not in the profile.
+    let token_only = matches!(p.protocol.as_str(), "hubspot" | "shopify");
+    let mut out = needs(p, stored);
+    out.retain(|n| match n.as_str() {
+        "password" => !(elsewhere || anonymous || stored || matches!(p.protocol.as_str(), "sftp" | "ssh" | "")),
+        "sign-in" => !stored,
+        _ => true,
+    });
+    for n in &mut out {
+        if token_only && n == "password" {
+            *n = "token".into();
+        }
+    }
+    out
+}
+
 /// One preview per connection, with jump hosts linked inside the file and,
 /// for a bastion left out of the import, by name.
 pub fn previews(file: FaroFile) -> Vec<ProfilePreview> {
@@ -405,6 +432,40 @@ mod tests {
         p.username = "deploy".into();
         p.auth = auth;
         p
+    }
+
+    /// What the Import dialog lists as unfinished, and stops listing once the
+    /// missing part is there.
+    #[test]
+    fn setup_needs_name_only_what_stops_a_connect() {
+        let blank = || AuthMethod::Password { password: String::new() };
+        let key = |path: &str| AuthMethod::Key { path: path.into(), passphrase: None, cert_path: None };
+        let of = |protocol: &str, auth: AuthMethod| {
+            let mut p = profile("p", "P", auth);
+            p.protocol = protocol.into();
+            p
+        };
+
+        assert_eq!(setup_needs(&of("sftp", key("/no/such/key")), false), ["key"]);
+        let here = std::env::temp_dir().join(format!("faro-needs-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&here, b"key").unwrap();
+        assert!(setup_needs(&of("sftp", key(here.to_str().unwrap())), false).is_empty());
+        let _ = std::fs::remove_file(&here);
+        // SSH asks for the password as it connects.
+        assert!(setup_needs(&of("sftp", blank()), false).is_empty());
+        assert_eq!(setup_needs(&of("s3", blank()), false), ["password"]);
+        assert!(setup_needs(&of("http", blank()), false).is_empty());
+        assert_eq!(setup_needs(&of("hubspot", blank()), false), ["token"]);
+        assert!(setup_needs(&of("hubspot", blank()), true).is_empty());
+        assert_eq!(setup_needs(&of("dropbox", blank()), false), ["sign-in"]);
+        assert!(setup_needs(&of("dropbox", blank()), true).is_empty());
+        // A login read from a password manager isn't missing.
+        let mut vault = of("s3", blank());
+        vault.credential_ref = Some(crate::credential_refs::CredentialRef {
+            provider: "1password".into(),
+            item: "op://Dev/s3/password".into(),
+        });
+        assert!(setup_needs(&vault, false).is_empty());
     }
 
     fn sample() -> Vec<ConnectionProfile> {

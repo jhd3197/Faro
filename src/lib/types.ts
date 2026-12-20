@@ -607,6 +607,13 @@ export interface ProfilePreview {
   resolution?: ImportResolution;
 }
 
+/** A connection the Import dialog saved, and what it still lacks. */
+export interface ImportedConnection {
+  id: string;
+  name: string;
+  needs: ImportNeed[];
+}
+
 export type ImportNeed = "key" | "password" | "sign-in" | "token secret" | "token" | "offline";
 
 export interface ImportConflict {
