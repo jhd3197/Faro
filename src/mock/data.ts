@@ -230,6 +230,9 @@ export function capabilities(sessionId: string): Capabilities {
   if (proto === "s3" || proto === "azure" || proto === "gcs") {
     return { canChmod: false, canSymlink: false, canRename: true, hasDirectories: false, hasShell: false };
   }
+  if (proto === "http") {
+    return { canChmod: false, canSymlink: false, canRename: false, hasDirectories: true, hasShell: false, readOnly: true };
+  }
   if (proto === "ftp" || proto === "ftps") {
     return { canChmod: true, canSymlink: false, canRename: true, hasDirectories: true, hasShell: false };
   }

@@ -119,6 +119,7 @@ impl RemoteFs for AgentFs {
             has_directories: true,
             has_shell: false,
             has_commands: false,
+            read_only: false,
             // A Faro daemon fronts a POSIX-ish filesystem (Android's emulated
             // storage included) — mtime+size is the reliable change hint.
             change_signal: ChangeSignal::MtimeSize,

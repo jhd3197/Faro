@@ -125,6 +125,7 @@ impl RemoteFs for LocalFs {
             has_directories: true,
             has_shell: false,
             has_commands: false,
+            read_only: false,
             change_signal: ChangeSignal::MtimeSize,
         }
     }

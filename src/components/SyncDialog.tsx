@@ -28,6 +28,7 @@ import type {
   SyncStrategy,
 } from "@/lib/types";
 import { SyncRecovery } from "./SyncRecovery";
+import { useReadOnly } from "@/hooks/useReadOnly";
 import { cn } from "@/lib/cn";
 import { SelectAll } from "@/components/ui/SelectAll";
 import { ShowMore } from "@/components/ui/ShowMore";
@@ -61,8 +62,11 @@ export function SyncDialog({ localPath, remotePath, initial, onClose }: Props) {
   const running = useSync((s) => sessionId ? s.runningPlans[sessionId] : undefined);
   const executing = !!running;
 
-  const [direction, setDirection] = useState<SyncDirection>("localToRemote");
-  const [strategy, setStrategy] = useState<SyncStrategy>("additive");
+  const [direction, setDirection] = useState<SyncDirection>(initial?.direction ?? "localToRemote");
+  const [strategy, setStrategy] = useState<SyncStrategy>(initial?.strategy ?? "additive");
+  // A read-only connection can only be the source.
+  const readOnly = useReadOnly(sessionId);
+  useEffect(() => { if (readOnly) setDirection("remoteToLocal"); }, [readOnly]);
   const [plan, setPlan] = useState<SyncPlan | null>(null);
   const [planning, setPlanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -186,6 +190,8 @@ export function SyncDialog({ localPath, remotePath, initial, onClose }: Props) {
                 <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-bg-subtle p-1">
                   <DirectionButton
                     active={direction === "localToRemote"}
+                    disabled={readOnly}
+                    title={readOnly ? "This connection is read-only" : undefined}
                     onClick={() => setDirection("localToRemote")}
                     icon={<ArrowRight size={12} />}
                     label="Local → Remote"

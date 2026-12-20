@@ -12,6 +12,8 @@ export interface ToastAction {
   settings?: { section: string; focus?: string };
   /** Connect a saved server and open a folder or site on it (a deep link's target). */
   connect?: { profileId: string; siteId?: string; path?: string };
+  /** Pick a saved server to connect, or add the first one. */
+  chooseServer?: boolean;
   /** Open the CLIs page on a tool, or run its sign-in (Plan 35). */
   clis?: { tool: string; signIn?: boolean; account?: string };
   /** Undo this file operation by its window-local history id. Never persisted. */
@@ -248,6 +250,13 @@ export function followToastAction(action: ToastAction): void {
     // Loaded on demand: the connection stores import this one.
     const target = action.connect;
     void import("@/lib/linkTarget").then((m) => m.connectLinkTarget(target));
+    return;
+  }
+  if (action.chooseServer) {
+    void import("./connectionsStore").then((m) =>
+      m.useConnections.getState().profiles.length
+        ? useLayout.getState().openServerPicker()
+        : useLayout.getState().openNewConnection());
     return;
   }
   if (action.clis) {
