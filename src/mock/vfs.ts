@@ -118,6 +118,15 @@ export function trashCount(): number {
   return trashed.size;
 }
 
+/** A finished transfer: the file is there now, replacing one with its name. */
+export function land(sessionId: string, path: string, size: number) {
+  const list = folder(sessionId, parentOf(path));
+  const entry: DirEntry = { name: baseName(path), path, kind: "file", size, modified: Math.floor(Date.now() / 1000) };
+  const index = list.findIndex((e) => samePath(e.path, path));
+  if (index < 0) list.push(entry);
+  else list[index] = entry;
+}
+
 export function mkdir(sessionId: string, path: string) {
   if (exists(sessionId, path)) throw new Error(`${baseName(path)} already exists`);
   folder(sessionId, parentOf(path)).push({ name: baseName(path), path, kind: "directory", size: 0, modified: Math.floor(Date.now() / 1000) });

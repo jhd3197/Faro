@@ -105,6 +105,43 @@ pub fn folder_sync_conflicts(pair_id: String, state: State<'_, AppState>) -> Res
     read(&state.db, &twoway::key(&pair_id, "conflicts")).map_err(|e| e.to_string())
 }
 
+/// Both versions of a conflicting file, as text. A side whose file was deleted
+/// is `None`.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictText { local: Option<String>, remote: Option<String> }
+
+/// Read both sides of a listed conflict, so the choice can be made on content.
+/// Files that aren't UTF-8 text, or are too large for the editor, are refused
+/// with the reason.
+#[tauri::command]
+pub async fn folder_sync_compare(pair_id: String, relative: String, app: AppHandle, state: State<'_, AppState>) -> Result<ConflictText, crate::error::FaroError> {
+    let known: Vec<Conflict> = read(&state.db, &twoway::key(&pair_id, "conflicts"))?;
+    let conflict = known.into_iter().find(|c| c.relative == relative)
+        .context("This conflict is no longer listed; refresh the list")?;
+    let pair = state.foldersync.settings.lock().await.pairs.iter().find(|p| p.id == pair_id).cloned()
+        .context("This sync pair no longer exists")?;
+    let local = match conflict.state.local {
+        Some(_) => Some(crate::builtin_editor::read(None, &crate::sync::join(&pair.local_root, &relative)).await?.text),
+        None => None,
+    };
+    let remote = match conflict.state.remote {
+        Some(_) => {
+            // Use the pair's open session; only a paused pair needs its own.
+            let mut opened = None;
+            let session = match state.sessions.find_by_profile(&pair.profile_id).await {
+                Some(session) => session,
+                None => ensure_session(&app, &state, &pair, &mut opened).await?,
+            };
+            let file = crate::builtin_editor::read(Some(session), &crate::sync::join(&pair.remote_root, &relative)).await;
+            if let Some(id) = opened { let _ = state.sessions.disconnect(&id).await; }
+            Some(file?.text)
+        }
+        None => None,
+    };
+    Ok(ConflictText { local, remote })
+}
+
 #[tauri::command]
 pub fn folder_sync_resolve(pair_id: String, conflict: Conflict, local: bool, state: State<'_, AppState>) -> Result<(), String> {
     let known: Vec<Conflict> = read(&state.db, &twoway::key(&pair_id, "conflicts")).map_err(|e| e.to_string())?;

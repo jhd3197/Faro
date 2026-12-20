@@ -156,17 +156,20 @@ Os perfis S3 incluem AWS, Cloudflare R2, Backblaze B2, Wasabi, DigitalOcean Spac
   <img src="images/readme/pt/bridge.svg" width="100%" alt="Agente local de IA → MCP em localhost → Faro e sua política de aprovação → sessão autenticada do servidor" />
 </picture>
 
-1. Conecte um servidor. Abra **Bridge**, selecione **Start** e ative **Allow agent access** para a sessão.
-2. Copie o comando gerado pelo painel. Para o Claude Code, ele tem este formato:
+1. Conecte um servidor. Abra **Agent Bridge** e ligue a chave **Bridge**.
+2. Na aba **Access**, escolha **Off**, **Ask** ou **Auto** para cada servidor: **Read**, **Write**, **Commands** e **Sudo** são definidos separadamente. Com Ask você aprova cada solicitação; com Auto ela é executada sem perguntar.
+3. Selecione **Copy MCP command** e execute o comando uma vez. Para o Claude Code, ele tem este formato:
 
    ```bash
    claude mcp add --transport http faro http://127.0.0.1:<port>/mcp \
      --header "Authorization: Bearer <token>"
    ```
 
-3. Peça ao agente para inspecionar o servidor. O Faro oferece ferramentas para sessões, comandos, arquivos, pesquisas e fluxos de trabalho. As aprovações e a atividade aparecem no painel Bridge.
+4. Peça ao agente para inspecionar o servidor. O Faro oferece ferramentas para sessões, comandos, arquivos, pesquisas e fluxos de trabalho. As solicitações pendentes e a atividade recente aparecem na página Agent Bridge.
 
-A ponte escuta em `127.0.0.1`, exige um token bearer por execução e limita o acesso às sessões que você habilita. Os comandos exigem aprovação por padrão; você pode configurar as políticas de aprovação. O painel registra comandos, aprovações e recusas, e exporta um `SKILL.md` para agentes que usam a API HTTP.
+A chave, os níveis de acesso, a porta e o token ficam salvos, então um agente registrado continua funcionando depois que você reinicia o Faro. Registre-o de novo (passo 3) se você selecionar **Generate a new token** em **Setup & commands**, se mudar a porta ali ou se o Faro avisar que a porta estava ocupada e que, por enquanto, está escutando em outra. O `faro-cli` lê sozinho o endereço e o token atuais.
+
+A ponte escuta em `127.0.0.1`, exige seu token bearer em cada solicitação e só alcança os servidores aos quais você deu acesso. Os comandos exigem aprovação por padrão. O Faro registra comandos, aprovações e recusas, e exporta um `SKILL.md` para agentes que usam a API HTTP.
 
 ## Faro Agent
 

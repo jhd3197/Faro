@@ -22,6 +22,13 @@ const echoed = new Set<string>();
 const editorFiles = new Map<string, { text: string; stamp: FileStamp }>();
 // Adjacent nanosecond timestamps would collide if converted to JS numbers.
 let editorClock = 1_796_593_535_701_656_399n;
+/** What a connection lacks: the backend's rules, without a keychain. A key
+ *  path under /missing stands for a file that isn't on this computer. */
+function mockNeeds(p: any): string[] {
+  if (p.auth?.kind === "key" && (!p.auth.path?.trim() || p.auth.path.startsWith("/missing"))) return ["key"];
+  if (["dropbox", "onedrive", "gdrive", "box"].includes(p.protocol) && !p.account) return ["sign-in"];
+  return [];
+}
 function editorFile(path: string) {
   let file = editorFiles.get(path);
   if (!file) {
@@ -159,6 +166,7 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
     // ---- profiles ----
     case "folder_sync_conflicts": return [];
     case "folder_sync_resolve": return null;
+    case "folder_sync_compare": return { local: "", remote: "" };
     case "credential_providers": return ["1password", "bitwarden"];
     case "group_gateways": return groupGateways;
     case "set_group_gateway": { if (a.gateway) groupGateways[a.group] = a.gateway; else delete groupGateways[a.group]; return null; }
@@ -461,16 +469,16 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
       const dir = a.remotePath.replace(/\/[^/]*$/, "") || "/";
       const name = a.remotePath.split("/").pop();
       const size = data.listDir(a.sessionId, dir).find((e) => e.name === name)?.size;
-      return transfers.start("download", a.remotePath, a.localDir, size);
+      return transfers.start("download", a.remotePath, a.localDir, size, data.profileOf(a.sessionId), (p, n) => vfs.land("local", p, n));
     }
     case "start_upload":
-      return transfers.start("upload", a.localPath, a.remoteDir);
+      return transfers.start("upload", a.localPath, a.remoteDir, undefined, data.profileOf(a.sessionId), (p, n) => vfs.land(a.sessionId, p, n));
     case "inspect_upload_paths":
       // What an upload would send: one entry per picked path (a name with an
       // extension is a file, anything else a folder).
       return (a.paths as string[]).map((p) => {
         const dir = !/\.[^\\/.]+$/.test(p);
-        return { path: p, kind: dir ? "directory" : "file", files: dir ? 0 : 1, directories: dir ? 1 : 0, directoryPaths: [], fingerprint: `mock:${p}`, size: dir ? 0 : 1204 };
+        return { path: p, kind: dir ? "directory" : "file", files: dir ? 0 : 1, directories: dir ? 1 : 0, directoryPaths: [], fingerprint: `mock:${p}`, size: dir ? 0 : transfers.sizeOf(p) };
       });
     case "start_archive":
       return "t-new";
@@ -518,19 +526,23 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
       // Previews that carry a whole connection (`.faro`, CLI discovery) are
       // stored, so the rail and the CLIs page show them; a Replace updates
       // the connection it points at. Others stay a no-op as before.
-      let n = 0;
+      const saved: { id: string; name: string; needs: string[] }[] = [];
       let next = [...data.profiles];
       for (const p of (a.previews ?? []) as any[]) {
         if (!p.profile) continue;
         if (p.conflict && p.resolution === "skip") continue;
         const replace = p.conflict && p.resolution === "replace";
-        const id = replace ? p.conflict.id : `p-imp-${Date.now()}-${n}`;
+        const id = replace ? p.conflict.id : `p-imp-${Date.now()}-${saved.length}`;
         const profile = { ...p.profile, id, name: p.name };
         next = replace ? next.map((x) => (x.id === id ? { ...x, host: profile.host, cliSource: profile.cliSource } : x)) : [...next, profile];
-        n++;
+        saved.push({ id, name: p.name, needs: mockNeeds(profile) });
       }
       data.setProfiles(next);
-      return n;
+      return saved;
+    }
+    case "connection_needs": {
+      const ids = (a.ids ?? []) as string[];
+      return Object.fromEntries(data.profiles.filter((p) => ids.includes(p.id)).map((p) => [p.id, mockNeeds(p)]));
     }
     case "cf_account_status":
       return { connected: false, choices: [], permissions: [] };

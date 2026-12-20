@@ -61,7 +61,7 @@ import {
   ArrowUpCircle,
 } from "lucide-react";
 import { useEditor } from "./stores/editorStore";
-import { followToastAction, toast, toastDetails, unseenErrors, useToasts, type Toast, type ToastVariant } from "./stores/toastStore";
+import { followToastAction, notificationsIn, toast, toastDetails, unseenErrors, useToasts, type Toast, type ToastVariant } from "./stores/toastStore";
 import { CopyTextButton, notificationText } from "./components/ui/CopyText";
 import { useBridge } from "./stores/bridgeStore";
 import { useSync } from "./stores/syncStore";
@@ -78,6 +78,7 @@ import { PROTOCOL_DEFAULT_PORT } from "./lib/types";
 import { Toaster } from "./components/ui/Toaster";
 import { Popover } from "./components/ui/Popover";
 import { OverwriteDialogHost } from "./components/OverwriteModal";
+import { ReplanDialogHost } from "./components/SyncDialog";
 import { CommandPalette } from "./components/CommandPalette";
 import { KeyboardShortcutsDialog } from "./components/KeyboardShortcutsDialog";
 import { AgentLaunchConfirm } from "./components/AgentLaunchConfirm";
@@ -268,6 +269,7 @@ export default function App() {
       <QuitGate />
       <AgentBridgeHost />
       <OverwriteDialogHost />
+      <ReplanDialogHost />
       <DirectoryDiffHost />
       <FindDuplicatesHost />
       <FleetSearchHost />
@@ -385,6 +387,9 @@ function ZenExit() {
   );
 }
 
+/** Rows the notification centre shows before "Show older". */
+const NOTIFICATION_PAGE = 50;
+
 function StatusBar({
   terminalOpen,
   onToggleTerminal,
@@ -421,15 +426,19 @@ function StatusBar({
   const closeServerView = useServerView((s) => s.close);
 
   const history = useToasts((s) => s.history);
-  const unread = useToasts((s) => s.unreadCount);
-  const markAllRead = useToasts((s) => s.markAllRead);
+  const unread = useToasts((s) => s.unreadIds.length);
+  const center = useToasts((s) => s.center);
+  const openCenter = useToasts((s) => s.openCenter);
+  const closeCenter = useToasts((s) => s.closeCenter);
   const clearHistory = useToasts((s) => s.clearHistory);
   const errorsSeenAt = useToasts((s) => s.errorsSeenAt);
   const errorCount = unseenErrors(history, errorsSeenAt);
-  const [notifOpen, setNotifOpen] = useState(false);
-  /** The error pill opens the notification centre showing only errors. */
-  const [notifFilter, setNotifFilter] = useState<"all" | "errors">("all");
-  const shownHistory = notifFilter === "errors" ? history.filter((n) => n.variant === "error") : history;
+  const notifOpen = center !== null;
+  const notifFilter = center ?? "all";
+  const shownHistory = notificationsIn(history, notifFilter);
+  // Rows are revealed a page at a time; every kept one is reachable.
+  const [notifLimit, setNotifLimit] = useState(NOTIFICATION_PAGE);
+  useEffect(() => setNotifLimit(NOTIFICATION_PAGE), [center]);
 
   const bridgeRunning = useBridge((s) => s.status.running);
   const waiting = useBridge((s) => s.approvals.length);
@@ -605,11 +614,7 @@ function StatusBar({
           <PillButton
             data-error-pill=""
             danger
-            onClick={() => {
-              setNotifFilter("errors");
-              setNotifOpen(true);
-              markAllRead();
-            }}
+            onClick={() => openCenter("errors")}
             icon={<AlertCircle size={11} />}
             badge={errorCount}
             title="Show errors"
@@ -619,12 +624,7 @@ function StatusBar({
         )}
         <PillButton
           active={notifOpen}
-          onClick={() => {
-            const next = !notifOpen;
-            setNotifOpen(next);
-            setNotifFilter("all");
-            if (next) markAllRead();
-          }}
+          onClick={() => (notifOpen ? closeCenter() : openCenter("all"))}
           icon={<Bell size={11} />}
           badge={unread > 0 ? unread : undefined}
           title="Notifications"
@@ -632,7 +632,7 @@ function StatusBar({
         {notifOpen && (
           <StatusPopover
             anchorRef={notifWrapRef}
-            onClose={() => setNotifOpen(false)}
+            onClose={closeCenter}
           >
             <div className="flex items-center justify-between border-b border-border bg-bg-subtle px-3 py-1.5">
               <div className="flex items-center gap-1" role="tablist" aria-label="Show">
@@ -642,7 +642,7 @@ function StatusBar({
                     role="tab"
                     aria-selected={notifFilter === f}
                     data-notif-filter={f}
-                    onClick={() => setNotifFilter(f)}
+                    onClick={() => openCenter(f)}
                     className={cn(
                       "rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider",
                       notifFilter === f ? "bg-bg-hover text-text" : "text-text-dim hover:text-text"
@@ -652,12 +652,12 @@ function StatusBar({
                   </button>
                 ))}
               </div>
-              {history.length > 0 && (
+              {shownHistory.length > 0 && (
                 <button
-                  onClick={clearHistory}
+                  onClick={() => clearHistory(notifFilter)}
                   className="text-[10px] text-text-dim hover:text-text"
                 >
-                  Clear
+                  {notifFilter === "errors" ? "Clear errors" : "Clear all"}
                 </button>
               )}
             </div>
@@ -667,9 +667,17 @@ function StatusBar({
               </div>
             ) : (
               <div className="max-h-72 overflow-y-auto">
-                {shownHistory.slice(0, 50).map((n) => (
+                {shownHistory.slice(0, notifLimit).map((n) => (
                   <NotificationRow key={n.id} n={n} />
                 ))}
+                {shownHistory.length > notifLimit && (
+                  <button
+                    onClick={() => setNotifLimit((n) => n + NOTIFICATION_PAGE)}
+                    className="w-full px-3 py-2 text-center text-[11px] text-accent hover:bg-bg-hover"
+                  >
+                    Show older ({shownHistory.length - notifLimit})
+                  </button>
+                )}
               </div>
             )}
           </StatusPopover>

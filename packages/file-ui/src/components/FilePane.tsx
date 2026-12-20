@@ -49,6 +49,7 @@ import {
   FolderOpen,
   FileArchive,
   TextCursorInput,
+  Link2,
   FolderSearch,
   PanelLeftOpen,
   Wrench,
@@ -200,7 +201,11 @@ interface Props {
   onUpload?: (e: React.MouseEvent) => void;
   onDrop?: (entries: DirEntry[]) => void;
   transferLabel?: string;
-  /** Bump to force a re-listing of the current directory (e.g. after an upload). */
+  /** Why the transfer action can't run right now (the other side is read-only).
+   *  It stays visible but disabled, with this as the reason. */
+  transferBlocked?: string | null;
+  /** Bump when something outside the pane changed this folder (a finished
+   *  upload). The listing updates in place: selection, scroll and filter stay. */
   reloadToken?: number;
   /** Host-provided shortcuts for a remote folder; absent in generic/local panes. */
   onSaveSite?: (path: string) => void;
@@ -212,6 +217,8 @@ interface Props {
   onIndexFolder?: (path: string) => void;
   /** "Tags…" for the selected files (host-provided). */
   onEditTags?: (entries: DirEntry[]) => void;
+  /** "Copy link" for files that have a web address (host-provided). */
+  onCopyLink?: (entries: DirEntry[]) => void;
   toolbarActions?: ReactNode;
   /** Visible selected entries, including changes caused by filtering, for
    *  hosts that drive a preview pane. */
@@ -286,12 +293,14 @@ export function FilePane({
   onUpload,
   onDrop,
   transferLabel = "Transfer",
+  transferBlocked,
   reloadToken,
   onSaveSite,
   onCopyTo,
   onMountFolder,
   onIndexFolder,
   onEditTags,
+  onCopyLink,
   toolbarActions,
   onSelectionChange,
 }: Props) {
@@ -497,7 +506,34 @@ export function FilePane({
     // A slow response from a previous folder/session must not replace the
     // current entries or attach its warning to a different breadcrumb.
     return () => { ++loadVersion.current; };
-  }, [sessionId, path, load, reloadToken]);
+  }, [sessionId, path, load]);
+
+  // Something else changed this folder: take the new listing without touching
+  // what the person is doing here. A failure keeps the listing on screen; a
+  // navigation or a Refresh that starts meanwhile wins.
+  const shownReload = useRef(reloadToken);
+  const quietVersion = useRef(0);
+  useEffect(() => {
+    if (reloadToken === shownReload.current || !sessionId || loading) return;
+    shownReload.current = reloadToken;
+    const version = loadVersion.current;
+    const quiet = ++quietVersion.current;
+    void (async () => {
+      try {
+        const listing = fs.browseDirectory
+          ? await fs.browseDirectory(sessionId, path)
+          : { entries: await fs.listDirectory(sessionId, path), skippedEntries: 0 };
+        if (version !== loadVersion.current || quiet !== quietVersion.current) return;
+        const here = new Set(listing.entries.map((e) => e.path));
+        setEntries(listing.entries);
+        setSkippedEntries(listing.skippedEntries);
+        setListingError(null);
+        setSelected((prev) => ([...prev].every((p) => here.has(p)) ? prev : new Set([...prev].filter((p) => here.has(p)))));
+      } catch {
+        // The listing already shown is still the best answer.
+      }
+    })();
+  }, [reloadToken, sessionId, path, loading, fs]);
 
   // Pull capabilities once per session so chmod / mkdir / etc. can be hidden
   // for backends that don't support them (notably S3).
@@ -519,6 +555,14 @@ export function FilePane({
       cancelled = true;
     };
   }, [sessionId, fs]);
+
+  // Nothing can be changed here: offer downloads, and say so when a shortcut
+  // asks for more.
+  const readOnly = !!sessionId && !!caps?.readOnly;
+  const canEditHere = () => {
+    if (readOnly) say("This connection is read-only. You can download from it, not change it.", "info");
+    return !readOnly;
+  };
 
   // Copy within one connection needs a server-side copy: the local disk, or a
   // shell (cp) on the server. Elsewhere Copy still feeds a cross-pane paste.
@@ -630,6 +674,14 @@ export function FilePane({
           target.tagName === "TEXTAREA" ||
           target.isContentEditable);
       const inFilter = !!target?.closest?.("[data-pane-filter]");
+      // The menu key, or Shift+F10: the same menu as a right-click on the
+      // selection. Not remappable, like Esc. Text boxes and toolbar buttons
+      // keep their own.
+      if ((e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && !typing && !target?.closest?.('button, a, [role="button"]')) {
+        e.preventDefault();
+        openMenuFromKeyboard();
+        return;
+      }
       if (e.key === "Escape") {
         // Esc peels one layer at a time: an open context menu, filter text,
         // then the filter box itself, then the selection. Not remappable (the
@@ -682,7 +734,7 @@ export function FilePane({
           case "deletePermanent": {
             if (visibleSelection.length > 0) {
               e.preventDefault();
-              requestDelete(visibleSelection, action === "deletePermanent");
+              if (canEditHere()) requestDelete(visibleSelection, action === "deletePermanent");
             }
             return;
           }
@@ -694,7 +746,7 @@ export function FilePane({
           case "rename": {
             if (anchorEntry) {
               e.preventDefault();
-              setRenaming(anchorEntry.path);
+              if (canEditHere()) setRenaming(anchorEntry.path);
             }
             return;
           }
@@ -708,6 +760,7 @@ export function FilePane({
           case "newFolder":
             if (sessionId && caps?.hasDirectories !== false) {
               e.preventDefault();
+              if (!canEditHere()) return;
               // A focused folder row is where the new folder goes.
               setModal({
                 type: "mkdir",
@@ -736,14 +789,14 @@ export function FilePane({
           case "cut": {
             if (visibleSelection.length > 0) {
               e.preventDefault();
-              clipSelection(action, visibleSelection);
+              if (action === "copy" || canEditHere()) clipSelection(action, visibleSelection);
             }
             return;
           }
           case "paste":
             if (getFileClipboard()) {
               e.preventDefault();
-              void doPaste(pasteTargetFor(anchorEntry));
+              if (canEditHere()) void doPaste(pasteTargetFor(anchorEntry));
             }
             return;
         }
@@ -909,12 +962,14 @@ export function FilePane({
       onPathChange(entry.path);
       return;
     }
-    onTransfer?.([entry]);
+    transfer([entry]);
   };
 
-  const transferSelection = () => {
-    if (visibleSelection.length > 0) onTransfer?.(visibleSelection);
+  const transfer = (items: DirEntry[]) => {
+    if (transferBlocked) say(transferBlocked, "info");
+    else if (items.length > 0) onTransfer?.(items);
   };
+  const transferSelection = () => transfer(visibleSelection);
 
   // --- Drag & drop ---
 
@@ -990,7 +1045,7 @@ export function FilePane({
   const onPaneDragEnter = (e: React.DragEvent) => {
     if (!isOurDrag(e)) return;
     dragCounter.current++;
-    if (isOwnDrag()) return;
+    if (isOwnDrag() || readOnly) return;
     e.preventDefault();
     setIsDropTarget(true);
   };
@@ -1002,6 +1057,12 @@ export function FilePane({
       setDragPillHint(null);
       return;
     }
+    if (readOnly) {
+      // Not prevented: the pointer shows this is no place to drop.
+      e.dataTransfer.dropEffect = "none";
+      setDragPillHint("Read-only: can't upload here");
+      return;
+    }
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
   };
@@ -1011,6 +1072,7 @@ export function FilePane({
     if (dragCounter.current === 0) {
       setIsDropTarget(false);
       setDropFolder(null);
+      if (readOnly) setDragPillHint(null);
     }
   };
   const onPaneDrop = (e: React.DragEvent) => {
@@ -1029,7 +1091,7 @@ export function FilePane({
     } catch {
       return;
     }
-    if (payload.paneId === paneId) return;
+    if (payload.paneId === paneId || readOnly) return;
     if (!payload.entries.length) return;
     onDrop?.(payload.entries);
   };
@@ -1177,7 +1239,7 @@ export function FilePane({
 
   /** Whether Paste can do anything with `clip` here. */
   const canPaste = (clip: NonNullable<ReturnType<typeof getFileClipboard>>) =>
-    clip.sessionId === sessionId
+    readOnly ? false : clip.sessionId === sessionId
       ? clip.mode === "cut" || canServerCopy
       : clip.paneId !== paneId && !!onDrop;
 
@@ -1199,6 +1261,34 @@ export function FilePane({
   const openRowMenu = (e: React.MouseEvent, entry: DirEntry) => {
     e.preventDefault();
     e.stopPropagation();
+    showRowMenu(entry, e.clientX, e.clientY);
+  };
+
+  /** Shift+F10 or the menu key: the menu of the selection, at its row; the
+   *  folder's own menu when nothing is selected. */
+  const openMenuFromKeyboard = () => {
+    const pane = containerRef.current;
+    if (!sessionId || !pane || menuOpenRef.current) return;
+    const entry = anchorEntry ?? visibleSelection[0];
+    if (!entry) {
+      const r = pane.getBoundingClientRect();
+      showPaneMenu(r.left + 24, r.top + 96);
+      return;
+    }
+    const row = pane.querySelector<HTMLElement>(`[data-idx="${visible.indexOf(entry)}"]`);
+    row?.scrollIntoView({ block: "nearest" });
+    const r = (row ?? pane).getBoundingClientRect();
+    showRowMenu(entry, r.left + Math.min(32, r.width / 2), r.bottom);
+  };
+
+  /** Close the menu and give the keyboard back to the list, selection intact. */
+  const closeMenu = () => {
+    const pane = containerRef.current;
+    if (pane?.querySelector('[role="menu"]')?.contains(document.activeElement)) pane.focus({ preventScroll: true });
+    setMenu(null);
+  };
+
+  const showRowMenu = (entry: DirEntry, x: number, y: number) => {
     if (!selected.has(entry.path)) {
       setSelected(new Set([entry.path]));
       setAnchor(entry.path);
@@ -1244,12 +1334,16 @@ export function FilePane({
     if (single) {
       items.push({
         label: opensAsFolder(single) ? "Open" : transferLabel,
+        disabled: !opensAsFolder(single) && !!transferBlocked,
         hint: opensAsFolder(single) && actionCombo.open ? formatCombo(actionCombo.open) : undefined,
         icon: opensAsFolder(single) ? <FolderOpen size={14} /> : sessionId === LOCAL_SESSION ? <Upload size={14} /> : <Download size={14} />,
         onClick: () => onRowActivate(single),
       });
       if (single.kind === "directory" && isRemote && onSaveSite) {
         items.push({ label: "Save as site…", icon: <BookmarkPlus size={12} />, onClick: () => onSaveSite(single.path) });
+      }
+      if (single.kind === "file" && onCopyLink) {
+        items.push({ label: "Copy link", icon: <Link2 size={12} />, onClick: () => onCopyLink([single]) });
       }
       if (single.kind === "directory" && isRemote && onMountFolder) {
         items.push({ label: "Mount as folder…", icon: <HardDrive size={12} />, onClick: () => onMountFolder(single.path) });
@@ -1275,7 +1369,7 @@ export function FilePane({
       // Edit-in-place sits right under the primary action so it's easy to find
       // (it used to be last, below chmod). Remote files only — local files open
       // in their app via the OS, and there's nothing to upload back.
-      if (single.kind === "file" && isRemote && fs.editFile) {
+      if (single.kind === "file" && isRemote && fs.editFile && !readOnly) {
         items.push({
           label: editorLabel ? `Edit with ${editorLabel}…` : "Edit file…",
           icon: <ExternalLink size={12} />,
@@ -1401,18 +1495,21 @@ export function FilePane({
           onClick: () => doDuplicate(single),
         });
       }
-      items.push({
-        label: "Rename",
-        icon: <Edit3 size={12} />,
-        ...keyOf("rename"),
-        onClick: () => setRenaming(single.path),
-        separatorAfter: true,
-      });
+      if (!readOnly) {
+        items.push({
+          label: "Rename",
+          icon: <Edit3 size={12} />,
+          ...keyOf("rename"),
+          onClick: () => setRenaming(single.path),
+          separatorAfter: true,
+        });
+      }
     } else {
       items.push({
         label: `${transferLabel} ${selectedItems.length} items`,
         icon: sessionId === LOCAL_SESSION ? <Upload size={14} /> : <Download size={14} />,
-        onClick: () => onTransfer?.(selectedItems),
+        disabled: !!transferBlocked,
+        onClick: () => transfer(selectedItems),
         separatorAfter: !compressItem && !onCopyTo,
       });
       if (onEditTags && isRemote && selectedItems.every((e) => e.kind === "file")) {
@@ -1430,12 +1527,12 @@ export function FilePane({
     }
     // Cut / Copy the selection; Paste into a folder row once something is on
     // the clipboard.
+    if (!readOnly) items.push({ label: "Cut", icon: <Scissors size={14} />, ...keyOf("cut"), onClick: () => clipSelection("cut", selectedItems) });
     items.push(
-      { label: "Cut", icon: <Scissors size={14} />, ...keyOf("cut"), onClick: () => clipSelection("cut", selectedItems) },
       { label: "Copy", icon: <Files size={14} />, ...keyOf("copy"), onClick: () => clipSelection("copy", selectedItems) }
     );
     const clip = getFileClipboard();
-    if (clip && single && opensAsFolder(single) && !clip.entries.some((c) => samePath(c.path, single.path))) {
+    if (clip && !readOnly && single && opensAsFolder(single) && !clip.entries.some((c) => samePath(c.path, single.path))) {
       items.push({
         label: `Paste into “${single.name}”`,
         icon: <ClipboardPaste size={14} />,
@@ -1445,14 +1542,16 @@ export function FilePane({
       });
     }
     items[items.length - 1].separatorAfter = true;
-    items.push({
-      label: `Delete${selectedItems.length > 1 ? ` (${selectedItems.length})` : ""}`,
-      icon: <Trash2 size={12} />,
-      destructive: true,
-      ...keyOf("delete"),
-      onClick: () => requestDelete(selectedItems, false),
-      separatorAfter: !trashable,
-    });
+    if (!readOnly) {
+      items.push({
+        label: `Delete${selectedItems.length > 1 ? ` (${selectedItems.length})` : ""}`,
+        icon: <Trash2 size={12} />,
+        destructive: true,
+        ...keyOf("delete"),
+        onClick: () => requestDelete(selectedItems, false),
+        separatorAfter: !trashable,
+      });
+    }
     if (trashable) {
       items.push({
         label: "Delete permanently",
@@ -1507,17 +1606,27 @@ export function FilePane({
       organized.push({ label: "Reveal in Faro", icon: <PanelLeftOpen size={14} />, onClick: () => { fs.revealInBrowser!(sessionId!, opensAsFolder(single) ? single.path : path).catch((e) => setError(errorText(e))); } });
     }
     if (toolItems.length) organized.push({ label: "Tools", icon: <Wrench size={14} />, onClick: () => {}, children: toolItems });
-    if (properties) organized.push({ ...properties, separatorAfter: true });
+    if (properties) organized.push({ ...properties, separatorAfter: !!deleteItem });
     if (deleteItem) organized.push({ ...deleteItem, separatorAfter: false });
-    setMenu({ x: e.clientX, y: e.clientY, items: organized });
+    setMenu({ x, y, items: organized });
   };
 
   const openPaneMenu = (e: React.MouseEvent) => {
     if (!sessionId) return;
     e.preventDefault();
+    // The menu key also sends this event when it is released, by then to the
+    // menu it has just opened.
+    if ((e.target as HTMLElement).closest('[role="menu"]')) return;
+    // A web view that keeps the key press to itself still sends this event to
+    // the focused pane, without a mouse button.
+    if (e.target === containerRef.current && e.button !== 2 && !e.ctrlKey) openMenuFromKeyboard();
+    else showPaneMenu(e.clientX, e.clientY);
+  };
+
+  const showPaneMenu = (x: number, y: number) => {
     const items: MenuItem[] = [];
     const clip = getFileClipboard();
-    if (clip) {
+    if (clip && !readOnly) {
       items.push({
         label: "Paste",
         icon: <ClipboardPaste size={14} />,
@@ -1530,7 +1639,7 @@ export function FilePane({
     if (sessionId !== LOCAL_SESSION && onSaveSite) {
       items.push({ label: "Save as site…", icon: <BookmarkPlus size={12} />, onClick: () => onSaveSite(path), separatorAfter: true });
     }
-    if (caps?.hasDirectories !== false) {
+    if (caps?.hasDirectories !== false && !readOnly) {
       items.push({
         label: "New folder…",
         icon: <FolderPlus size={12} />,
@@ -1567,7 +1676,7 @@ export function FilePane({
       ...keyOf("refresh"),
       onClick: () => load(path),
     });
-    setMenu({ x: e.clientX, y: e.clientY, items });
+    setMenu({ x, y, items });
   };
 
   // --- File op handlers ---
@@ -1829,6 +1938,7 @@ export function FilePane({
       data-file-pane={paneId}
       data-file-session={sessionId ?? undefined}
       data-file-path={path}
+      data-file-read-only={readOnly ? "" : undefined}
       ref={containerRef}
       tabIndex={0}
       role="listbox"
@@ -1870,8 +1980,9 @@ export function FilePane({
         {selectionCount > 0 && onTransfer && (
           <button
             onClick={transferSelection}
-            className="flex items-center gap-1 rounded bg-accent-strong px-2 py-0.5 text-[11px] font-medium text-white hover:brightness-110"
-            title={`${transferLabel} ${selectionCount} item(s)`}
+            disabled={!!transferBlocked}
+            className="flex items-center gap-1 rounded bg-accent-strong px-2 py-0.5 text-[11px] font-medium text-white hover:brightness-110 disabled:opacity-40"
+            title={transferBlocked ?? `${transferLabel} ${selectionCount} item(s)`}
           >
             {transferLabel === "Upload" ? (
               <Upload size={11} />
@@ -1881,7 +1992,12 @@ export function FilePane({
             {transferLabel} {selectionCount}
           </button>
         )}
-        {onUpload && (
+        {readOnly && (
+          <span data-read-only="" title="Files here can be downloaded, not changed" className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-text-muted">
+            Read-only
+          </span>
+        )}
+        {onUpload && !readOnly && (
           <button
             onClick={onUpload}
             disabled={!sessionId}
@@ -1936,7 +2052,7 @@ export function FilePane({
             <CopyX size={13} />
           </button>
         )}
-        {caps?.hasDirectories !== false && (
+        {caps?.hasDirectories !== false && !readOnly && (
           <button
             onClick={() => setModal({ type: "mkdir" })}
             disabled={!sessionId}
@@ -2361,7 +2477,7 @@ export function FilePane({
           x={menu.x}
           y={menu.y}
           items={menu.items}
-          onClose={() => setMenu(null)}
+          onClose={closeMenu}
         />
       )}
 
@@ -2594,8 +2710,8 @@ const Row = memo(function Row({
     // Spoken, not a hover tooltip: the name alone gets a tooltip, and only
     // when it's cut off.
     "aria-description": opensAsFolder(entry)
-      ? "Double-click to open • Right-click for more"
-      : "Double-click to transfer • Right-click for more",
+      ? "Double-click to open • Right-click or Shift+F10 for more"
+      : "Double-click to transfer • Right-click or Shift+F10 for more",
     role: "option",
     id: `${paneId}-row-${index}`,
     "aria-selected": selected,

@@ -12,6 +12,8 @@ export interface ToastAction {
   settings?: { section: string; focus?: string };
   /** Connect a saved server and open a folder or site on it (a deep link's target). */
   connect?: { profileId: string; siteId?: string; path?: string };
+  /** Pick a saved server to connect, or add the first one. */
+  chooseServer?: boolean;
   /** Open the CLIs page on a tool, or run its sign-in (Plan 35). */
   clis?: { tool: string; signIn?: boolean; account?: string };
   /** Undo this file operation by its window-local history id. Never persisted. */
@@ -28,8 +30,13 @@ export interface Toast {
   detail?: string;
   /** How many times this toast fired in a row (same id, still on screen). */
   repeat?: number;
+  /** The Faro build that raised it. Absent on entries saved by older builds. */
+  version?: string;
   createdAt: number;
 }
+
+/** Which part of the notification centre is showing. */
+export type NotificationFilter = "all" | "errors";
 
 /** Options shared by the `toast.*` helpers. */
 export interface ToastOptions {
@@ -40,6 +47,8 @@ export interface ToastOptions {
   log?: boolean;
   detail?: string;
   duration?: number;
+  /** false = no "×N" when it replaces itself (the message has its own count). */
+  repeat?: boolean;
 }
 
 interface PushArgs {
@@ -57,25 +66,46 @@ interface PushArgs {
   /** false logs it to the notification centre without a card on screen
    *  (a crash the recover panel already shows, a background error). */
   show?: boolean;
+  repeat?: boolean;
 }
 
 interface ToastState {
   toasts: Toast[]; // currently on-screen
   history: Toast[]; // bounded, persisted log for the notification center
-  unreadCount: number;
+  /** Logged this session and not looked at yet. */
+  unreadIds: string[];
   /** Errors logged after this time count on the status-bar error pill. */
   errorsSeenAt: number;
 
   push: (args: PushArgs) => string;
   dismiss: (id: string) => void;
-  /** Also marks errors seen: opening the notification centre shows them. */
-  markAllRead: () => void;
-  clearHistory: () => void;
+  /** The notification centre: open or not, and which list it shows. */
+  center: NotificationFilter | null;
+  /** Show the centre on a list. Only what that list shows becomes read. */
+  openCenter: (filter?: NotificationFilter) => void;
+  closeCenter: () => void;
+  markRead: (filter?: NotificationFilter) => void;
+  /** Remove what the given list shows, and nothing else. */
+  clearHistory: (filter?: NotificationFilter) => void;
 }
 
 const HISTORY_KEY = "faro.notifications.v1";
 const ERRORS_SEEN_KEY = "faro.notifications.errorsSeenAt";
 const MAX_HISTORY = 100;
+
+const inFilter = (t: Toast, filter: NotificationFilter) => filter === "all" || t.variant === "error";
+
+/** The notifications a list shows. */
+export function notificationsIn(history: Toast[], filter: NotificationFilter): Toast[] {
+  return history.filter((t) => inFilter(t, filter));
+}
+
+// Told by the discovery store: this module can't import it back.
+const LAUNCHED_AT = Date.now();
+let appVersion: string | undefined;
+export function setToastVersion(version: string) {
+  appVersion = version;
+}
 
 let _seq = 0;
 const nextId = () => `n${Date.now().toString(36)}${++_seq}`;
@@ -119,16 +149,17 @@ function saveHistory(h: Toast[]) {
 export const useToasts = create<ToastState>((set, get) => ({
   toasts: [],
   history: loadHistory(),
-  unreadCount: 0,
+  unreadIds: [],
   errorsSeenAt: loadErrorsSeenAt(),
+  center: null,
 
-  push: ({ id, variant, title, message, action, duration, log = true, detail, show = true }) => {
+  push: ({ id, variant, title, message, action, duration, log = true, detail, show = true, repeat: counts = true }) => {
     const key = id ?? nextId();
     // A repeat of a toast still on screen replaces it and counts up; it
     // doesn't stack another card or bump the unread count again.
     const prev = get().toasts.find((t) => t.id === key);
-    const repeat = prev ? (prev.repeat ?? 1) + 1 : undefined;
-    const item: Toast = { id: key, variant, title, message, action, detail, repeat, createdAt: Date.now() };
+    const repeat = prev && counts ? (prev.repeat ?? 1) + 1 : undefined;
+    const item: Toast = { id: key, variant, title, message, action, detail, repeat, version: appVersion, createdAt: Date.now() };
     let history = get().history;
     if (log) {
       history = [item, ...history.filter((t) => t.id !== item.id)].slice(0, MAX_HISTORY);
@@ -137,7 +168,7 @@ export const useToasts = create<ToastState>((set, get) => ({
     set((s) => ({
       toasts: show ? [...s.toasts.filter((t) => t.id !== item.id), item] : s.toasts,
       history,
-      unreadCount: log && !prev ? s.unreadCount + 1 : s.unreadCount,
+      unreadIds: log && !prev ? [...s.unreadIds.filter((x) => x !== key), key] : s.unreadIds,
     }));
     const ms = duration ?? (variant === "error" ? 8000 : 4000);
     if (show && ms > 0)
@@ -149,18 +180,29 @@ export const useToasts = create<ToastState>((set, get) => ({
   },
 
   dismiss: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
-  markAllRead: () => {
+  openCenter: (filter = "all") => {
+    set({ center: filter });
+    get().markRead(filter);
+  },
+  closeCenter: () => set({ center: null }),
+  markRead: (filter = "all") => {
+    // Both lists show every error, so either one settles the error pill.
     const errorsSeenAt = Date.now();
     try {
       localStorage.setItem(ERRORS_SEEN_KEY, String(errorsSeenAt));
     } catch {
       // ignore quota failures
     }
-    set({ unreadCount: 0, errorsSeenAt });
+    set((s) => {
+      const shown = new Set(notificationsIn(s.history, filter).map((t) => t.id));
+      return { unreadIds: filter === "all" ? [] : s.unreadIds.filter((id) => !shown.has(id)), errorsSeenAt };
+    });
   },
-  clearHistory: () => {
-    saveHistory([]);
-    set({ history: [] });
+  clearHistory: (filter = "all") => {
+    const history = get().history.filter((t) => !inFilter(t, filter));
+    saveHistory(history);
+    const kept = new Set(history.map((t) => t.id));
+    set((s) => ({ history, unreadIds: s.unreadIds.filter((id) => kept.has(id)) }));
   },
 }));
 
@@ -178,13 +220,17 @@ export const toast = {
 };
 
 /** The full text "Copy details" puts on the clipboard: what failed, the
- *  message, the raw error, and when. */
-export function toastDetails(t: Pick<Toast, "title" | "message" | "detail" | "createdAt">, version?: string | null): string {
+ *  message, the raw error, when, and the build it happened on. `version` is
+ *  the running build, which may be newer than the error. */
+export function toastDetails(t: Pick<Toast, "title" | "message" | "detail" | "createdAt" | "version">, version?: string | null): string {
   const lines = [t.title];
   if (t.message) lines.push(t.message);
   if (t.detail && t.detail !== t.message && !t.message?.includes(t.detail)) lines.push("", `Error: ${t.detail}`);
   lines.push("", `Time: ${new Date(t.createdAt).toISOString()}`);
-  if (version) lines.push(`Faro ${version}`);
+  // Raised this session before the version was known: it can only be this one.
+  const raisedBy = t.version ?? (t.createdAt >= LAUNCHED_AT ? version : undefined);
+  if (raisedBy) lines.push(raisedBy === version || !version ? `Faro ${raisedBy}` : `Faro ${raisedBy} (now running ${version})`);
+  else if (version) lines.push(`Faro version not recorded (now running ${version})`);
   return lines.join("\n");
 }
 
@@ -204,6 +250,13 @@ export function followToastAction(action: ToastAction): void {
     // Loaded on demand: the connection stores import this one.
     const target = action.connect;
     void import("@/lib/linkTarget").then((m) => m.connectLinkTarget(target));
+    return;
+  }
+  if (action.chooseServer) {
+    void import("./connectionsStore").then((m) =>
+      m.useConnections.getState().profiles.length
+        ? useLayout.getState().openServerPicker()
+        : useLayout.getState().openNewConnection());
     return;
   }
   if (action.clis) {

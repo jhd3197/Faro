@@ -156,17 +156,20 @@ S3 预设包括 AWS、Cloudflare R2、Backblaze B2、Wasabi、DigitalOcean Space
   <img src="images/readme/zh-CN/bridge.svg" width="100%" alt="本地 AI 智能体 → localhost 上的 MCP → Faro 与你的审批策略 → 已认证的服务器会话" />
 </picture>
 
-1. 连接服务器，打开 **Bridge**，选择 **Start**，并为会话启用 **Allow agent access**。
-2. 复制面板生成的命令。Claude Code 的命令格式如下：
+1. 连接服务器，打开 **Agent Bridge**，并开启 **Bridge** 开关。
+2. 在 **Access** 标签页中，为每台服务器选择 **Off**、**Ask** 或 **Auto**：**Read**、**Write**、**Commands** 和 **Sudo** 分别设置。Ask 表示每个请求都由你批准；Auto 表示直接执行，不再询问。
+3. 选择 **Copy MCP command**，并运行一次该命令。Claude Code 的命令格式如下：
 
    ```bash
    claude mcp add --transport http faro http://127.0.0.1:<port>/mcp \
      --header "Authorization: Bearer <token>"
    ```
 
-3. 请智能体检查服务器。Faro 提供会话、命令、文件、搜索和工作流工具，审批请求及活动记录会显示在 Bridge 面板中。
+4. 请智能体检查服务器。Faro 提供会话、命令、文件、搜索和工作流工具，等待你处理的请求和最近的活动会显示在 Agent Bridge 页面中。
 
-桥接服务绑定到 `127.0.0.1`，要求使用每次启动生成的 bearer 令牌，并将访问范围限制为你启用的会话。命令默认需要审批，你也可以配置审批策略。面板记录命令、批准和拒绝操作，并可导出供 HTTP API 智能体使用的 `SKILL.md`。
+开关、访问级别、端口和令牌都会保存，因此重启 Faro 后，已注册的智能体仍可继续使用。如果你在 **Setup & commands** 中选择 **Generate a new token**、在那里更改端口，或者 Faro 提示端口已被占用并暂时改用其他端口，请重新注册（步骤 3）。`faro-cli` 会自动读取当前的地址和令牌。
+
+桥接服务绑定到 `127.0.0.1`，每个请求都必须携带 bearer 令牌，并且只能访问你授权的服务器。命令默认需要审批。Faro 会记录命令、批准和拒绝操作，并可导出供 HTTP API 智能体使用的 `SKILL.md`。
 
 ## Faro Agent
 

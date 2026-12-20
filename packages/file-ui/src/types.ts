@@ -44,6 +44,9 @@ export interface Capabilities {
   /** Backend runs typed, non-shell commands (WordPress REST). Optional;
    *  absent means no. */
   hasCommands?: boolean;
+  /** Nothing here can be written, renamed or deleted (a plain web server).
+   *  The pane then offers downloads only. Optional; absent means writable. */
+  readOnly?: boolean;
   /** How this backend reports change — drives the sync index's staleness check.
    *  Optional so older adapters that omit it default to mtime+size behaviour. */
   changeSignal?: "mtimeSize" | "etag" | "hash";

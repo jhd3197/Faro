@@ -66,6 +66,7 @@ import { BRAND_ICONS } from "@/lib/brandIconData";
 import { monogram } from "@/lib/format";
 import { IconPicker } from "./IconPicker";
 import { generatePassword } from "@/lib/password";
+import { credentialRefMissing } from "@/lib/credentialRef";
 import { ipc, type DiagnosticCredential, type OAuthApp } from "@/lib/ipc";
 import { messageOf } from "@/lib/errors";
 import { ConnectionHelp } from "@/components/ui/ConnectionHelp";
@@ -881,14 +882,19 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
   const cfCertBlocked =
     protocol === "sftp" && authKind === "cloudflarecert" && (!cfRoute || cfServiceToken);
   const usingCli = !!cliTool && cliToolFor(protocol) === cliTool;
-  const canSave = isS3
-    ? !!bucket && (usingCli || (!!username && !!password))
+  // A password-manager reference stands in for the typed secret, once it is
+  // complete enough to be read.
+  const usingRef = useCredentialRef && !usingCli;
+  const refMissing = usingRef ? credentialRefMissing(credentialProvider, credentialItem) : null;
+  const secretOk = usingRef || !!password;
+  const canSave = !refMissing && (isS3
+    ? !!bucket && (usingCli || (!!username && secretOk))
     : isAzure
-      ? !!azureAccount && !!bucket && (usingCli || !!password)
+      ? !!azureAccount && !!bucket && (usingCli || secretOk)
       : isGcs
         ? !!bucket && (usingCli || gcsCredOk)
         : isWebdav
-          ? !!endpoint && !!password
+          ? !!endpoint && secretOk
           : isHttp
             ? !!endpoint
             : isShopify
@@ -903,20 +909,20 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
                 ? cloudAuthed
                 : isAgent
                   ? !!host && !!agentKey
-                  : !!sshHost && !!username && !cfCertBlocked && !jumpMissing;
+                  : !!sshHost && !!username && !cfCertBlocked && !jumpMissing);
   // Name what's still required so a disabled Save isn't a dead end.
-  const missing = (
+  const missing = [...(
     isS3
-      ? [!bucket && "bucket", !username && "access key ID", !password && "secret key"]
+      ? [!bucket && "bucket", !usingCli && !username && "access key ID", !usingCli && !secretOk && "secret key"]
       : isAzure
-        ? [!azureAccount && "account", !bucket && "container", !password && "access key"]
+        ? [!azureAccount && "account", !bucket && "container", !usingCli && !secretOk && "access key"]
         : isGcs
           ? [
               !bucket && "bucket",
-              !gcsCredOk && (authKind === "key" ? "key file path" : "JSON key"),
+              !usingCli && !gcsCredOk && (authKind === "key" ? "key file path" : "JSON key"),
             ]
           : isWebdav
-            ? [!endpoint && "server URL", !password && "password / token"]
+            ? [!endpoint && "server URL", !secretOk && "password / token"]
             : isHttp
               ? [!endpoint && "URL"]
               : isShopify
@@ -953,7 +959,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
                           ? "a login other than Cloudflare certificate (service token)"
                           : "Through Cloudflare (above)"),
                     ]
-  ).filter(Boolean);
+  ), refMissing].filter(Boolean);
 
   const isSftp = protocol === "sftp";
   const iconField = <>

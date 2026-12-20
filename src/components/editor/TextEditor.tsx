@@ -513,7 +513,7 @@ function CompareBar({
 }
 
 /** Two read-only versions side by side, differences marked. */
-function MergePane({ theirs, mine, dark }: { theirs: string; mine: string; dark: boolean }) {
+export function MergePane({ theirs, mine, dark }: { theirs: string; mine: string; dark: boolean }) {
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!host.current) return;

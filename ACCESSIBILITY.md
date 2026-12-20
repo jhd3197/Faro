@@ -10,7 +10,7 @@ Faro should be usable by everyone who manages files and servers, including peopl
 
 ## What Faro supports today
 
-- **Keyboard.** The file panes, dialogs and Settings can be used from the keyboard, and shortcuts can be changed or turned off in Settings › Keyboard.
+- **Keyboard.** The file panes, dialogs and Settings can be used from the keyboard, and shortcuts can be changed or turned off in Settings › Keyboard. In a file pane, Shift+F10 or the menu key opens the menu of the selected items (the folder's menu when nothing is selected), and Esc returns to the list.
 - **Reduced motion.** Faro follows your operating system's "reduce motion" setting and turns off its animations.
 - **Themes.** Light and dark themes, or follow the operating system.
 - **Zoom.** Zoom In and Zoom Out scale the whole interface (text, icons and layout together).

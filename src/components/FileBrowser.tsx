@@ -17,6 +17,10 @@ import { SETTINGS_ENTRY_POINTS } from "@/lib/settingsNav";
 import { LOCAL_SESSION, type DirEntry } from "@/lib/types";
 import { useSiteBrowser } from "@/hooks/useSiteBrowser";
 import { useRememberedLocalPath } from "@/hooks/useRememberedLocalPath";
+import { useReadOnly } from "@/hooks/useReadOnly";
+import { useTransferReload } from "@/hooks/useTransferReload";
+import { explainNoServer } from "@/lib/needServer";
+import { httpFileLink } from "@/lib/httpLink";
 import { FilePreview } from "./FilePreview";
 import { ResizablePanel } from "./ResizablePanel";
 import { cn } from "@/lib/cn";
@@ -44,13 +48,6 @@ export function FileBrowser() {
 
   const enqueueDownloads = useTransfers((s) => s.enqueueDownloads);
   const enqueueUploads = useTransfers((s) => s.enqueueUploads);
-  const activeCount = useTransfers(
-    (s) =>
-      Object.values(s.byId).filter(
-        (t) => t.status === "transferring" || t.status === "queued"
-      ).length
-  );
-
   const [localPath, setLocalPath] = useRememberedLocalPath(profile, activeSessionId);
   const siteBrowser = useSiteBrowser(profile);
 
@@ -72,17 +69,6 @@ export function FileBrowser() {
     }
     // A reveal for a non-active session is left pending until it becomes active.
   }, [revealTarget, serverSid, setBrowseLocal, clearReveal, siteBrowser.setPath]);
-
-  // Re-list the directory whenever a batch of transfers drains to zero, so an
-  // upload's result shows up without a manual refresh.
-  const [reloadToken, setReloadToken] = useState(0);
-  const prevActive = useRef(0);
-  useEffect(() => {
-    if (prevActive.current > 0 && activeCount === 0) {
-      setReloadToken((t) => t + 1);
-    }
-    prevActive.current = activeCount;
-  }, [activeCount]);
 
   // Download destination: the setting if present, else the OS Downloads dir.
   const downloadsRef = useRef<string | null>(null);
@@ -106,6 +92,9 @@ export function FileBrowser() {
     if (browseLocal) setLocalPath(p);
     else if (serverSid) siteBrowser.setPath(p);
   };
+  // A finished transfer into this folder shows up without a manual refresh.
+  const reloadToken = useTransferReload(path, browseLocal ? null : serverSid ? profile?.id : undefined);
+  const readOnly = useReadOnly(serverSid);
   const title = browseLocal ? "Local" : siteBrowser.site?.name ?? profile?.name ?? "Server";
 
   // ---- Upload (server view) — native picker into the current remote dir ----
@@ -154,7 +143,7 @@ export function FileBrowser() {
     if (browseLocal) {
       // Local view → upload the selection to the active server's current dir.
       if (!serverSid) {
-        toast.info("Not connected", "Connect to a server to upload there.");
+        explainNoServer(entries.length);
         return;
       }
       enqueueUploads(serverSid, entries.map(toTransferItem), serverRemotePath).catch(
@@ -217,6 +206,13 @@ export function FileBrowser() {
         onTransfer={onTransfer}
         onUpload={browseLocal ? undefined : onUpload}
         transferLabel={browseLocal ? "Upload" : "Download"}
+        transferBlocked={browseLocal && readOnly ? `${profile?.name ?? "This server"} is read-only. You can download from it, not upload to it.` : null}
+        onCopyLink={!browseLocal && serverSid && profile?.protocol === "http" ? ([file]) => {
+          const link = httpFileLink(profile, file.path);
+          if (!link) return;
+          void navigator.clipboard.writeText(link);
+          toast.info("Link copied", link, undefined, { log: false });
+        } : undefined}
         reloadToken={reloadToken}
         onSaveSite={browseLocal || !serverSid ? undefined : siteBrowser.saveSite}
         onCopyTo={target ? (entries) => useCopyJobs.getState().openCopyTo(target, entries) : undefined}

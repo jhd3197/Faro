@@ -69,14 +69,20 @@ export interface ConnectFailure {
 }
 
 /**
- * Why a saved profile can't connect as it stands, or null. Only uses what
- * Faro already knows: the saved fields, and how the last connect attempt in
- * this run failed (sign-in rejected, or a key/path that doesn't exist).
+ * Why a saved profile can't connect until it is edited, or null. Only a
+ * missing field counts: anything that can be fixed outside Faro (a key file
+ * put back, a server that accepts the login again) keeps its Retry.
  */
-export function profileProblem(p: ConnectionProfile, failure?: ConnectFailure | null): string | null {
+export function profileProblem(p: ConnectionProfile): string | null {
   if (p.protocol === "faro-agent" && !p.agentKey) return "Not paired yet";
   // Imported or partial profiles may lack auth entirely; that is not a key problem.
   if (p.auth?.kind === "key" && !p.auth.path?.trim()) return "No key file chosen";
+  return null;
+}
+
+/** How the last connect in this run failed, when that is worth a look before
+ *  trying again: the sign-in was rejected, or a key or path wasn't there. */
+export function lastFailure(failure?: ConnectFailure | null): string | null {
   if (failure?.kind === "auth") return "Sign-in failed last time";
   if (failure?.kind === "not-found") return "Key file or path not found last time";
   return null;

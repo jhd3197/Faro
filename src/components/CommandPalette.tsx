@@ -68,7 +68,7 @@ export function CommandPalette() {
   useEffect(() => {
     if (open) {
       setQuery("");
-      setMode("commands");
+      setMode(useLayout.getState().palettePicksServer ? "servers" : "commands");
       setActive(0);
       requestAnimationFrame(() => inputRef.current?.focus());
     }

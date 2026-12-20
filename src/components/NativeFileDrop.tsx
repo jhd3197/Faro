@@ -42,6 +42,12 @@ export function NativeFileDrop() {
         if (event.type !== "drop") setDestination("Drop unavailable — choose a connected remote pane");
         return;
       }
+      if (pane.dataset.fileReadOnly !== undefined) {
+        const why = "This connection is read-only. You can download from it, not upload to it.";
+        if (event.type === "drop") toast.info("Read-only connection", why, undefined, { log: false });
+        else setDestination("Read-only connection: can't upload here");
+        return;
+      }
       const folder = element?.closest<HTMLElement>("[data-upload-directory]");
       const target = folder?.dataset.uploadDirectory ?? pane.dataset.filePath;
       if (!target) return;

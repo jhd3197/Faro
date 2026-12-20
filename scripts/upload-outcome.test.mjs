@@ -2,9 +2,14 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import ts from 'typescript';
-const source = ts.transpileModule(readFileSync(new URL('../src/lib/uploadOutcome.ts', import.meta.url), 'utf8'),
-  { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
-const { uploadOutcome } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
+const load = async (path, deps = {}) => {
+  let source = ts.transpileModule(readFileSync(new URL(path, import.meta.url), 'utf8'),
+    { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+  for (const [name, url] of Object.entries(deps)) source = source.replace(`"${name}"`, `"${url}"`);
+  return `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;
+};
+const { uploadOutcome } = await import(await load('../src/lib/uploadOutcome.ts',
+  { './transferSummary': await load('../src/lib/transferSummary.ts') }));
 const baseline = { preparing: false, files: 2, directories: 3, verifiedDirectories: 3,
   errors: [], skipped: 0, canceled: false };
 const rows = (...statuses) => statuses.map(status => ({ status }));

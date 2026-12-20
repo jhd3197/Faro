@@ -112,7 +112,12 @@ function OverwriteModal({
               {info.remaining > 0 ? ` (${info.remaining} more)` : ""}
             </Check>
             {!info.unchecked && <Check checked={remember} onChange={setRemember}>
-              Remember my choice as the default
+              <span>
+                Use this choice for future transfers without asking
+                <span className="block text-xs text-text-dim">
+                  Uploads and downloads. Change it in Settings › Transfers.
+                </span>
+              </span>
             </Check>}
           </div>
         </div>
@@ -192,12 +197,12 @@ function Check({
   children: React.ReactNode;
 }) {
   return (
-    <label className="flex cursor-pointer select-none items-center gap-2 text-sm text-text-muted">
+    <label className="flex cursor-pointer select-none items-start gap-2 text-sm text-text-muted">
       <input
         type="checkbox"
         checked={checked}
         onChange={(e) => onChange(e.target.checked)}
-        className="h-3.5 w-3.5 accent-[rgb(var(--accent))]"
+        className="mt-[3px] h-3.5 w-3.5 shrink-0 accent-[rgb(var(--accent))]"
       />
       {children}
     </label>

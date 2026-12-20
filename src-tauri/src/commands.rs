@@ -1345,7 +1345,12 @@ pub async fn transfer_retry(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    state.transfers.retry(&transfer_id, &app).await.map_err(err)
+    let profile_id = state.transfers.snapshot(&transfer_id).await.and_then(|t| t.profile_id);
+    let open = match &profile_id {
+        Some(id) => state.sessions.find_by_profile(id).await,
+        None => None,
+    };
+    state.transfers.retry(&transfer_id, open, &app).await.map_err(err)
 }
 
 /// Reorder a waiting transfer in the queue FIFO (Plan 17). `direction` is
@@ -2372,14 +2377,58 @@ pub async fn import_faro_file(
     Ok(FaroImport { encrypted, secrets, previews: Some(previews) })
 }
 
+/// A connection the Import dialog saved, and what it still lacks.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedConnection {
+    pub id: String,
+    pub name: String,
+    pub needs: Vec<String>,
+}
+
+/// What a saved connection still lacks, looking at this machine's keychain
+/// and key files.
+fn missing_setup(profile: &ConnectionProfile) -> Vec<String> {
+    use crate::credentials::has_secret;
+    let stored = match &profile.auth {
+        AuthMethod::KeyRef { key_ref } => has_secret(key_ref),
+        _ => {
+            // Cloud drives keep a token per profile; Shopify, HubSpot,
+            // WordPress and a Dynamics client login keep a key.
+            has_secret(&format!("{}:{}", profile.protocol, profile.id))
+                || crate::session::oauth_token_service(&profile.protocol).is_some_and(|service| {
+                    keyring::Entry::new(service, &profile.id)
+                        .and_then(|entry| entry.get_password())
+                        .is_ok()
+                })
+        }
+    };
+    crate::faro_file::setup_needs(profile, stored)
+}
+
+/// What each of these connections still lacks, after one was edited.
+#[tauri::command]
+pub async fn connection_needs(
+    ids: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+    let mut out = std::collections::HashMap::new();
+    for id in ids {
+        if let Some(profile) = state.profiles.get(&id).await.map_err(err)? {
+            out.insert(id, missing_setup(&profile));
+        }
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 pub async fn save_imported_profiles(
     previews: Vec<ProfilePreview>,
     state: State<'_, AppState>,
-) -> Result<usize, String> {
+) -> Result<Vec<ImportedConnection>, String> {
     let existing = state.profiles.list().await.map_err(err)?;
     let profiles = crate::importers::into_profiles_with_keys(previews, &existing);
-    let n = profiles.len();
+    let mut saved = Vec::with_capacity(profiles.len());
     for (mut profile, key) in profiles {
         // A keychain-held key from an encrypted `.faro` file goes back into
         // this machine's keychain, under the new profile's id.
@@ -2392,9 +2441,14 @@ pub async fn save_imported_profiles(
         if state.profiles.keychain_enabled() {
             crate::profiles::sync_profile_secret(&profile, &state.db, false).map_err(err)?;
         }
+        saved.push(ImportedConnection {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            needs: missing_setup(&profile),
+        });
         state.profiles.upsert(profile).await.map_err(err)?;
     }
-    Ok(n)
+    Ok(saved)
 }
 
 /// Write the connections `ids` (and the jump hosts they go through) to

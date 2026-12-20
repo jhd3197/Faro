@@ -116,6 +116,9 @@ export function openSession(profileId: string): string {
 export function closeSession(sid: string) {
   sessions.delete(sid);
 }
+export function profileOf(sessionId: string): string | undefined {
+  return sessions.get(sessionId);
+}
 function protocolOf(sessionId: string): string {
   const pid = sessions.get(sessionId);
   return profiles.find((p) => p.id === pid)?.protocol ?? "sftp";
@@ -226,6 +229,9 @@ export function capabilities(sessionId: string): Capabilities {
   }
   if (proto === "s3" || proto === "azure" || proto === "gcs") {
     return { canChmod: false, canSymlink: false, canRename: true, hasDirectories: false, hasShell: false };
+  }
+  if (proto === "http") {
+    return { canChmod: false, canSymlink: false, canRename: false, hasDirectories: true, hasShell: false, readOnly: true };
   }
   if (proto === "ftp" || proto === "ftps") {
     return { canChmod: true, canSymlink: false, canRename: true, hasDirectories: true, hasShell: false };

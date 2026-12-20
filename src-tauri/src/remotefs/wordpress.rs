@@ -432,6 +432,7 @@ impl RemoteFs for WordPressFs {
             has_directories: true,
             has_shell: false,
             has_commands: true,
+            read_only: false,
             change_signal: ChangeSignal::MtimeSize,
         }
     }

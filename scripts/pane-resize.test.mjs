@@ -22,7 +22,11 @@ test('file panes resize with pointer and keyboard without disrupting Sync', { ti
     await page.evaluate(() => window.__demo.useSettings.getState().setBrowserLayout('dual'));
     const selector = '[role="separator"][aria-label="Resize file browser panes"]';
     await page.waitForSelector(selector);
-    const settle = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    // Two frames for React, then whatever the pane is still easing into.
+    const settle = () => page.evaluate(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      await Promise.allSettled(document.getAnimations().filter(a => a instanceof CSSTransition).map(a => a.finished));
+    });
     const geometry = () => page.$eval(selector, el => {
       const container = el.parentElement.parentElement;
       const r = container.getBoundingClientRect();

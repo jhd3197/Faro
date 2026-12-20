@@ -5,6 +5,7 @@ import { releaseChanges } from "@/lib/releaseNotes";
 import type { ConnectionProfile, ImporterKind, ProfilePreview } from "@/lib/types";
 import { useLayout } from "./layoutStore";
 import { SESSION_SNAPSHOT_KEY, startupSettled } from "./sessionStore";
+import { setToastVersion } from "./toastStore";
 
 export interface ReleaseNotes { version: string; notes: string | null }
 /** Connections another client on this machine already has, not yet in Faro. */
@@ -97,6 +98,7 @@ export const useDiscovery = create<{
       const [version, settings] = await Promise.all([getVersion(), ipc.settingsGetAll()]);
       settingsCache = settings;
       set({ version });
+      setToastVersion(version);
       const seen = settings[SEEN_KEY];
       if (seen === version) return;
       // Builds before the walkthrough never recorded a version, so a missing

@@ -70,6 +70,9 @@ interface BridgeStoreState {
   setDirectCli: (enabled: boolean) => Promise<void>;
   /** Set one server's levels (works offline; all-off revokes the grant). */
   setProfileAccess: (profileId: string, access: ProfileAccess) => Promise<void>;
+  /** The same without the optimistic flip: resolves with what the bridge now
+   *  has and rejects when it refused, for changes that report a result. */
+  applyProfileAccess: (profileId: string, access: ProfileAccess) => Promise<BridgeStatus>;
   respond: (requestId: string, decision: ApprovalDecision) => Promise<void>;
   clearConsole: () => void;
   // History (in-memory activity log, last 200).
@@ -309,6 +312,12 @@ export const useBridge = create<BridgeStoreState>((set, get) => ({
       toast.error("Couldn't update agent access", String(e));
       void get().refresh();
     }
+  },
+
+  applyProfileAccess: async (profileId, access) => {
+    const status = await ipc.bridgeSetProfileAccess(profileId, access);
+    set({ status });
+    return status;
   },
 
   respond: async (requestId, decision) => {

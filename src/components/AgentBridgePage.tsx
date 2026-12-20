@@ -13,7 +13,6 @@ import { useConnections } from "@/stores/connectionsStore";
 import { useLayout } from "@/stores/layoutStore";
 import {
   ACCESS_COLUMNS,
-  ALL_OFF,
   accessCaps,
   effectiveAccess,
   type AccessColumn,
@@ -22,7 +21,9 @@ import { cn } from "@/lib/cn";
 import { toast } from "@/stores/toastStore";
 import { PROTOCOL_LABEL } from "@/lib/types";
 import type { AccessLevel, BridgeActivity, ConnectionProfile, ProfileAccess } from "@/lib/types";
+import type { BulkAction } from "@/lib/bulkAccess";
 import { AccessSeg } from "./ui/AccessSeg";
+import { BulkAccessDialog } from "./BulkAccessDialog";
 import { AgentBridgeSetup, mcpAddCmd } from "./AgentBridge";
 import { ActivityLine, ApprovalCard, clockTime } from "./AgentDrawer";
 import { profileAddress } from "./ServerRail";
@@ -52,6 +53,7 @@ export function AgentBridgePage({ onClose }: { onClose: () => void }) {
   const [filter, setFilter] = useState<Filter>({ kind: "all" });
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [closedGroups, setClosedGroups] = useState<Set<string>>(new Set());
+  const [bulk, setBulk] = useState<BulkAction | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -129,21 +131,18 @@ export function AgentBridgePage({ onClose }: { onClose: () => void }) {
     if (!caps.sudo) next.sudo = "off";
     void setProfileAccess(p.id, next);
   };
-  const setBulk = (col: AccessColumn, v: AccessLevel) => {
-    const targets = profiles.filter((p) => selected.has(p.id));
-    for (const p of targets) {
-      const caps = accessCaps(p.protocol);
-      if ((col === "exec" && !caps.exec) || (col === "sudo" && !caps.sudo)) continue;
-      setCell(p, col, v);
-    }
-    toast.info(
-      `Updated ${targets.length} server${targets.length === 1 ? "" : "s"}`,
-      `${ACCESS_COLUMNS.find((c) => c.key === col)?.label}: ${v}`
-    );
-  };
-  const revokeSelected = () => {
-    for (const id of selected) void setProfileAccess(id, ALL_OFF);
-    setSelected(new Set());
+  // A bulk change covers the whole selection, filtered out or not, so it says
+  // which servers those are first.
+  const targets = ordered.filter((p) => selected.has(p.id));
+  const hidden = new Map<string, string>();
+  for (const p of targets) {
+    if (!visible.includes(p)) hidden.set(p.id, "hidden by the filter");
+    else if (closedGroups.has(p.group || UNGROUPED)) hidden.set(p.id, "in a closed group");
+  }
+  const showSelected = () => {
+    setQuery("");
+    setFilter({ kind: "all" });
+    setClosedGroups((s) => new Set([...s].filter((g) => !targets.some((p) => (p.group || UNGROUPED) === g))));
   };
   const toggleSel = (ids: string[], on: boolean) =>
     setSelected((s) => {
@@ -304,9 +303,15 @@ export function AgentBridgePage({ onClose }: { onClose: () => void }) {
             </div>
 
             {/* Bulk bar */}
-            {selected.size > 0 && (
+            {targets.length > 0 && (
               <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-accent/30 bg-accent/[0.07] px-3 py-2 text-[12px]">
-                <span className="font-semibold">{selected.size} selected</span>
+                <span data-bulk-count="" className="font-semibold">
+                  {targets.length} selected
+                  {hidden.size > 0 && <span className="font-normal text-text-muted"> · {hidden.size} not shown</span>}
+                </span>
+                {hidden.size > 0 && (
+                  <button onClick={showSelected} className="text-accent hover:underline">Show them</button>
+                )}
                 <span className="text-text-muted">Set for all:</span>
                 {ACCESS_COLUMNS.map((c) => (
                   <span key={c.key} className="flex items-center gap-1.5">
@@ -314,17 +319,17 @@ export function AgentBridgePage({ onClose }: { onClose: () => void }) {
                     <AccessSeg
                       value={null}
                       risky={c.risky}
-                      label={`${c.label} for ${selected.size} selected servers`}
-                      onChange={(v) => setBulk(c.key, v)}
+                      label={`${c.label} for ${targets.length} selected servers`}
+                      onChange={(level) => setBulk({ kind: "set", column: c.key, level })}
                     />
                   </span>
                 ))}
                 <span className="flex-1" />
                 <button
-                  onClick={revokeSelected}
+                  onClick={() => setBulk({ kind: "revoke" })}
                   className="h-7 rounded-md border border-danger/40 px-2.5 text-danger hover:bg-danger/10"
                 >
-                  Revoke all access
+                  Revoke all access…
                 </button>
                 <button
                   onClick={() => setSelected(new Set())}
@@ -428,6 +433,18 @@ export function AgentBridgePage({ onClose }: { onClose: () => void }) {
           </>
         )}
       </div>
+
+      {bulk && (
+        <BulkAccessDialog
+          action={bulk}
+          profileIds={targets.map((p) => p.id)}
+          hidden={hidden}
+          onClose={(done) => {
+            setBulk(null);
+            if (done && bulk.kind === "revoke") setSelected(new Set());
+          }}
+        />
+      )}
 
       {/* Waiting + recent */}
       <aside

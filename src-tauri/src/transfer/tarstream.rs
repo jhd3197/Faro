@@ -529,6 +529,7 @@ pub async fn download(
     mgr.update(id, |t| {
         t.size = unpacked.bytes;
         t.files = Some(count);
+        t.kept = (unpacked.kept > 0).then_some(unpacked.kept as u32);
         if let Some(note) = note {
             t.notice = Some(note);
         }
