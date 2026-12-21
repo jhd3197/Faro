@@ -31,7 +31,7 @@ async function harness(options = {}) {
   const start = (kind, args) => {
     calls.push([kind, ...args]);
     if (options.startError && kind === 'directory') throw new Error('assets: permission denied');
-    const ids = Array.from({ length: kind === 'directory' ? 2 : 1 }, () => `transfer-${++seq}`);
+    const ids = Array.from({ length: kind === 'directory' && !options.stream ? 2 : 1 }, () => `transfer-${++seq}`);
     for (const id of ids) event('added', { id, status: options.fileError ? 'error' : 'done', transferred: options.volumeMismatch ? 3 : 4, size: 4, source: args[1], kind: 'upload', error: options.fileError ? 'network interrupted' : undefined });
     return kind === 'directory' ? ids : ids[0];
   };
@@ -40,7 +40,10 @@ async function harness(options = {}) {
     startDirectoryUpload: async (...args) => start('directory', args),
     startUpload: async (...args) => start('file', args),
     capabilities: async () => ({ hasDirectories: true, canRename: true }),
-    createDirectory: async (...args) => calls.push(['mkdir', ...args]),
+    createDirectory: async (...args) => {
+      calls.push(['mkdir', ...args]);
+      if (options.mkdirError) throw new Error('Cannot create staging folder');
+    },
     listDirectory: async () => {
       if (options.listError) throw new Error('Cannot read destination');
       return options.existing ?? [];
@@ -137,6 +140,90 @@ test('Clear finished retires completed uploads and keeps what needs attention', 
   assert.equal(store.getState().uploadReports.length, 1);
 });
 
+const resultFor = (store, index = 0) => {
+  const { uploadReports, byId } = store.getState();
+  return uploadOutcome.uploadResult(uploadReports[index], byId);
+};
+
+for (const status of ['error', 'canceled']) {
+  test(`dismissing a ${status} row keeps the terminal result and lets Clear finished remove it`, async () => {
+    const { store, single, calls, emit } = await harness({ fileError: true });
+    await store.getState().enqueueUploads('server', [single], '/target');
+    const [id] = store.getState().uploadReports[0].transferIds;
+    emit('updated', upload(id, status, { transferred: 2 }));
+    const before = resultFor(store);
+    store.getState().dismiss(id);
+    const after = resultFor(store);
+    assert.equal(after.pending, false);
+    assert.equal(after.status, status === 'error' ? 'Upload failed' : 'Upload canceled');
+    assert.equal(after.status, before.status);
+    assert.equal(after.bytesSent, 2);
+    assert.equal(after.rows.filter(Boolean).length, 0, 'no action on a forgotten transfer');
+    store.getState().clearFinished();
+    assert.equal(store.getState().uploadReports.length, 0);
+    assert.equal(calls.filter(c => c[0] === 'forget').length, 1);
+  });
+}
+
+test('dismissing one failed row keeps the other failures and active transfers actionable', async () => {
+  const { store, folder, single, emit, settle, calls } = await harness({ fileError: true });
+  await store.getState().enqueueUploads('server', [folder, single], '/target', true);
+  const [a, b, c] = store.getState().uploadReports[0].transferIds;
+  emit('updated', upload(c, 'transferring'));
+  store.getState().dismiss(a);
+  store.getState().clearFinished();
+  assert.equal(resultFor(store).pending, true);
+  assert.deepEqual(Object.keys(store.getState().byId), [b, c]);
+  emit('done', upload(c, 'done'));
+  store.getState().clearFinished();
+  assert.equal(resultFor(store).status, 'Upload partially complete');
+  assert.equal(resultFor(store).tally.failed, 2);
+  assert.deepEqual(Object.keys(store.getState().byId), [b, c]);
+  emit('done', upload(b, 'done'));
+  await settle();
+  assert.equal(resultFor(store).complete, false);
+  assert.equal(calls.some(c => c[0] === 'publish'), false);
+  store.getState().clearFinished();
+  assert.equal(store.getState().uploadReports.length, 0);
+  assert.deepEqual(Object.keys(store.getState().byId), []);
+});
+
+test('a dismissed replacement is terminal while a missing sibling still waits for its first event', async () => {
+  const { store, folder, emit } = await harness({ fileError: true });
+  await store.getState().enqueueUploads('server', [folder], '/target');
+  const [parent, other] = store.getState().uploadReports[0].transferIds;
+  emit('updated', upload(parent, 'error', { recovery: 'perFile', replacedBy: ['child'] }));
+  emit('done', upload(other, 'done'));
+  assert.equal(resultFor(store).pending, true);
+  store.getState().clearFinished();
+  assert.equal(store.getState().uploadReports.length, 1);
+  emit('error', upload('child', 'error'));
+  store.getState().dismiss('child');
+  assert.equal(resultFor(store).status, 'Upload partially complete');
+  store.getState().clearFinished();
+  assert.equal(store.getState().uploadReports.length, 0);
+  assert.deepEqual(Object.keys(store.getState().byId), []);
+});
+
+test('dismiss and clear work even when a folder reports its replacement IDs late', async () => {
+  const { store, folder, emit } = await harness({ fileError: true, stream: true });
+  await store.getState().enqueueUploads('server', [folder], '/target');
+  const [parent] = store.getState().uploadReports[0].transferIds;
+  emit('error', upload(parent, 'error', { recovery: 'perFile' }));
+  emit('done', upload('done', 'done'));
+  emit('error', upload('lost', 'error'));
+  store.getState().dismiss('lost');
+  store.getState().clearFinished();
+  assert.equal(resultFor(store).pending, true);
+  emit('updated', upload(parent, 'error', { recovery: 'perFile', replacedBy: ['done', 'lost'] }));
+  assert.equal(resultFor(store).status, 'Upload partially complete');
+  assert.equal(resultFor(store).done, 1);
+  assert.equal(resultFor(store).failed, 1);
+  store.getState().clearFinished();
+  assert.equal(store.getState().uploadReports.length, 0);
+  assert.deepEqual(Object.keys(store.getState().byId), []);
+});
+
 test('a refused retry is explained on its row and cleared when the row moves', async () => {
   const { store, emit } = await harness({ retryError: true });
   emit('error', upload('x', 'error', { error: 'network' }));
@@ -196,6 +283,44 @@ for (const side of ['local', 'remote']) {
     });
   }
 }
+
+test('skipping a whole folder counts files in its inventory alongside successful files', async () => {
+  const { store, single, folder, calls } = await harness({
+    prompt: true, existing: [{ name: 'dist' }], decision: { action: 'skip' },
+  });
+  await store.getState().enqueueUploads('server', [single, folder], '/target');
+  const report = store.getState().uploadReports[0];
+  assert.equal(report.files, 3);
+  assert.equal(report.skipped, 2);
+  assert.equal(report.skippedFolders, 2);
+  assert.equal(resultFor(store).done, 1);
+  assert.equal(resultFor(store).status, 'Upload finished, some files skipped');
+  assert.equal(calls.some(([kind]) => kind === 'directory'), false);
+});
+
+test('skip all uses the full inventory even when the destination cannot be read', async () => {
+  const { store, single, folder, calls } = await harness({
+    prompt: true, listError: true, decision: { action: 'skip', applyToAll: true },
+  });
+  await store.getState().enqueueUploads('server', [folder, single], '/target');
+  assert.equal(calls.filter(([kind]) => kind === 'prompt').length, 1);
+  assert.equal(resultFor(store).skipped, 3);
+  assert.equal(resultFor(store).status, 'Upload skipped');
+  assert.equal(resultFor(store).rows.length, 0);
+});
+
+test('a skipped empty directory counts no files and never publishes a staging folder', async () => {
+  const { store, folder, calls, settle } = await harness({
+    prompt: true, existing: [{ name: 'dist' }], decision: { action: 'skip' },
+  });
+  Object.assign(folder, { files: 0, size: 0 });
+  await store.getState().enqueueUploads('server', [folder], '/target', true);
+  await settle();
+  assert.equal(resultFor(store).skipped, 0);
+  assert.equal(resultFor(store).status, 'Upload skipped');
+  assert.equal(store.getState().uploadReports[0].skippedFolders, 2);
+  assert.equal(calls.some(([kind]) => kind === 'verify' || kind === 'publish'), false);
+});
 
 test('a listed collision keeps its facts and an empty listing does not prompt', async () => {
   const { store, single, calls } = await harness({
@@ -274,3 +399,78 @@ for (const options of [{ fileError: true }, { verifyError: true }, { volumeMisma
     assert.notEqual(store.getState().uploadReports[0].validation, 'done');
   });
 }
+
+test('retry starts only failed items and publishes the original staged batch exactly once', async () => {
+  const options = { startError: true };
+  const { store, folder, single, calls, settle } = await harness(options);
+  await store.getState().enqueueUploads('server', [single, folder], '/target', true);
+  const failed = store.getState().uploadReports[0];
+  const { stagedPath, finalPath } = failed.publication;
+  assert.equal(failed.transferIds.length, 1);
+  assert.equal(failed.retryItems.length, 1);
+  assert.ok(!calls.some(([op]) => op === 'publish'));
+  options.startError = false;
+  const retry = () => store.getState().startPendingUploads(failed.id);
+  await Promise.all([retry(), retry()]);
+  await settle();
+  await retry();
+  const { uploadReports, byId } = store.getState();
+  assert.equal(uploadReports.length, 1);
+  const [report] = uploadReports;
+  assert.equal(report.id, failed.id);
+  assert.equal(report.files, 3);
+  assert.equal(report.transferIds.length, 3);
+  assert.equal(report.transferIds[0], failed.transferIds[0]);
+  assert.equal(report.errors.length + report.retryItems.length, 0);
+  assert.equal(report.destination, finalPath);
+  assert.equal(uploadOutcome.uploadResult(report, byId).complete, true);
+  assert.deepEqual(calls.map(([op]) => op), ['mkdir', 'file', 'directory', 'directory', 'verify', 'publish']);
+  assert.deepEqual(calls[3], ['directory', 'server', folder.path, stagedPath, 'overwrite', folder.fingerprint]);
+  assert.deepEqual(calls[5], ['publish', 'server', stagedPath, finalPath]);
+});
+
+for (const failure of ['inspectError', 'mkdirError']) {
+  test(`a retry after ${failure} still creates and validates a stage before publication`, async () => {
+    const options = { [failure]: true };
+    const { store, folder, calls, settle } = await harness(options);
+    await store.getState().enqueueUploads('server', [folder], '/target', true);
+    const [report] = store.getState().uploadReports;
+    assert.ok(!calls.some(([op]) => op === 'directory'));
+    options[failure] = false;
+    await store.getState().startPendingUploads(report.id);
+    await settle();
+    const [mkdir, start, verify, publish] = calls.slice(-4);
+    const stage = `/target/.faro-staging-${report.id}`;
+    assert.deepEqual(mkdir, ['mkdir', 'server', stage]);
+    assert.equal(start[3], stage);
+    assert.equal(verify[0], 'verify');
+    assert.deepEqual(publish, ['publish', 'server', stage, `/target/release-${report.id}`]);
+  });
+}
+
+test('a successful staged retry cannot publish while another item is still failed', async () => {
+  const options = { startError: true, fileError: true };
+  const { store, folder, single, calls, emit, settle } = await harness(options);
+  await store.getState().enqueueUploads('server', [single, folder], '/target', true);
+  const [report] = store.getState().uploadReports;
+  options.startError = options.fileError = false;
+  await store.getState().startPendingUploads(report.id);
+  await settle();
+  assert.ok(!calls.some(([op]) => op === 'publish'));
+  assert.equal(store.getState().uploadReports[0].validation, 'waiting');
+  emit('done', upload(report.transferIds[0], 'done'));
+  await settle();
+  assert.equal(calls.filter(([op]) => op === 'publish').length, 1);
+});
+
+test('overlapping validation passes publish each ready stage once', async () => {
+  const { store, folder, calls } = await harness({ fileError: true });
+  for (const dir of ['/a', '/b']) await store.getState().enqueueUploads('server', [folder], dir, true);
+  // Both reports became ready together, as when progress updates arrive in a batch.
+  const byId = Object.fromEntries(Object.keys(store.getState().byId).map(id => [id, upload(id, 'done')]));
+  store.setState({ byId });
+  await Promise.all([store.getState().validateUploads(), store.getState().validateUploads()]);
+  const targets = calls.filter(([op]) => op === 'publish').map(c => c[3]);
+  assert.equal(targets.length, 2);
+  assert.equal(new Set(targets).size, 2);
+});

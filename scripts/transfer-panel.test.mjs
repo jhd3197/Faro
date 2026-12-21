@@ -40,6 +40,60 @@ test("transfers and notifications", { timeout: 90000 }, (t) => withMockApp(puppe
     await page.waitForFunction(() => !window.__demo.useTransfers.getState().byId.bad);
   });
 
+  await t.test("dismissing a failed upload preserves the result, not a pending or retryable row", async () => {
+    await seed([row("asset", "error", { error: "disk full" })], { waiting: [] });
+    await demo(() => window.__demo.useTransfers.setState({ uploadReports: [{
+      id: "partial", sessionId: "demo", transferIds: ["asset"], destination: "/srv",
+      files: 3, skipped: 2, skippedFolders: 1, directories: 1, verifiedDirectories: 0,
+      bytes: 300, errors: [], retryItems: [], preparing: false, validation: "waiting",
+    }] }));
+    const result = "[data-upload-report]";
+    await waitText(result, /Retry failed files/);
+    await clickButton("body", "Dismiss /src/asset.bin");
+    await page.waitForFunction(() => !document.querySelector("[data-upload-report]")?.innerText.includes("Retry failed files"));
+    const summary = await text(result);
+    assert.match(summary, /Upload failed/);
+    assert.match(summary, /2 skipped · 1 failed \(of 3 files\)/);
+    assert.match(summary, /Folders skipped: 1/);
+    assert.match(summary, /Bytes sent: 10 \/ 300/);
+    assert.doesNotMatch(summary, /in progress|disk full/);
+    await clickButton("body", "Clear finished");
+    await page.waitForSelector(result, { hidden: true });
+  });
+
+  await t.test("retrying a staged folder from Upload results publishes the original release", async () => {
+    await demo(async () => {
+      const { ipc } = await import("/src/lib/ipc.ts");
+      const { useTransfers } = window.__demo;
+      const original = { capabilities: ipc.capabilities, createDirectory: ipc.createDirectory,
+        listDirectory: ipc.listDirectory, renamePath: ipc.renamePath, startDirectoryUpload: ipc.startDirectoryUpload };
+      window.restoreUpload = () => Object.assign(ipc, original);
+      window.published = [];
+      ipc.capabilities = async () => ({ hasDirectories: true, canRename: true });
+      ipc.createDirectory = async () => {};
+      ipc.listDirectory = async () => [];
+      ipc.renamePath = async (_sid, from, to) => window.published.push([from, to]);
+      ipc.startDirectoryUpload = async () => { throw Error("Folder not available"); };
+      await useTransfers.getState().enqueueUploads("demo", [{ kind: "directory", path: "/src/dist" }], "/srv", true);
+      // The mock inventory contains one empty directory and no file rows.
+      ipc.startDirectoryUpload = async () => [];
+    });
+    try {
+      const result = "[data-upload-report]";
+      await waitText(result, /Retry items that could not start/);
+      const id = await demo(() => window.__demo.useTransfers.getState().uploadReports[0].id);
+      await clickButton(result, "Retry items that could not start");
+      await waitText(result, /Upload complete/);
+      assert.deepEqual(await demo(() => window.published), [[`/srv/.faro-staging-${id}`, `/srv/release-${id}`]]);
+      assert.equal((await page.$$(result)).length, 1);
+      assert.ok((await text(result)).includes(`/srv/release-${id}`));
+      await clickButton(result, "Dismiss");
+      await page.waitForSelector(result, { hidden: true });
+    } finally {
+      await demo(() => window.restoreUpload());
+    }
+  });
+
   await t.test("a transfer from the last session says what it needs", async () => {
     await demo(async () => {
       const c = window.__demo.useConnections.getState();
