@@ -22,7 +22,11 @@ export function useRememberedLocalPath(
   const selectionVersion = useSites(s => s.selectionVersion);
   const siteId = useSites(s => profile ? s.activeByProfile[profile.id] : undefined);
   const key = profile ? browserLocationKey(profile.id, siteId) : null;
-  const saved = useSites(s => key ? s.localPaths[key] : undefined);
+  const saved = useSites(s => {
+    const remembered = key ? s.localPaths[key] : undefined;
+    if (remembered !== undefined || !siteId) return remembered;
+    return s.sites.find(site => site.profileId === profile?.id && site.id === siteId)?.initialLocalPath;
+  });
   const path = saved ?? profile?.defaultLocalPath ?? fallback;
   const current = useRef({ key, activeSessionId, path });
   current.current = { key, activeSessionId, path };

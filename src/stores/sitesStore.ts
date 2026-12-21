@@ -7,6 +7,8 @@ export interface SiteShortcut {
   profileId: string;
   name: string;
   path: string;
+  /** Split view saves both starting folders atomically. Later navigation wins. */
+  initialLocalPath?: string;
 }
 
 const STORAGE_KEY = "siteShortcuts";
@@ -114,7 +116,10 @@ function decode(raw?: string): SiteShortcut[] {
     throw new Error("Saved site shortcuts could not be read.");
   }
   // Only metadata is stored here. Authentication always belongs to the parent.
-  return value.map(({ id, profileId, name, path }) => ({ id, profileId, name, path }));
+  return value.map(({ id, profileId, name, path, initialLocalPath }) => ({
+    id, profileId, name, path,
+    initialLocalPath: typeof initialLocalPath === "string" && initialLocalPath.trim() ? initialLocalPath : undefined,
+  }));
 }
 
 /** Serialize read/modify/write operations; failed saves leave the current list intact. */
@@ -187,10 +192,12 @@ export const useSites = create<SitesState>((set, get) => ({
     if (sites.some(s => s.id !== site.id && s.profileId === site.profileId && s.path === site.path)) {
       throw new Error("This folder is already saved as a site on this server.");
     }
-    const saved = { id: site.id, profileId: site.profileId, name, path: site.path };
-    return sites.some(s => s.id === site.id)
-      ? sites.map(s => s.id === site.id ? saved : s)
-      : [...sites, saved];
+    const existing = sites.find(s => s.id === site.id);
+    const saved = {
+      id: site.id, profileId: site.profileId, name, path: site.path,
+      initialLocalPath: existing ? existing.initialLocalPath : site.initialLocalPath,
+    };
+    return existing ? sites.map(s => s.id === site.id ? saved : s) : [...sites, saved];
   }),
   remove: id => update(sites => sites.filter(s => s.id !== id)),
   removeForProfile: async profileId => {
