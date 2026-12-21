@@ -64,9 +64,11 @@ export function SyncDialog({ localPath, remotePath, initial, onClose }: Props) {
 
   const [direction, setDirection] = useState<SyncDirection>(initial?.direction ?? "localToRemote");
   const [strategy, setStrategy] = useState<SyncStrategy>(initial?.strategy ?? "additive");
-  // A read-only connection can only be the source.
+  // A new sync can default to downloading. Never reverse a stopped upload
+  // when a connection has become read-only since it ran.
   const readOnly = useReadOnly(sessionId);
-  useEffect(() => { if (readOnly) setDirection("remoteToLocal"); }, [readOnly]);
+  useEffect(() => { if (readOnly && !initial) setDirection("remoteToLocal"); }, [readOnly, initial]);
+  const blockedUpload = readOnly && direction === "localToRemote";
   const [plan, setPlan] = useState<SyncPlan | null>(null);
   const [planning, setPlanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -93,7 +95,7 @@ export function SyncDialog({ localPath, remotePath, initial, onClose }: Props) {
   // here — the planner returns an empty list and the user sees the result.
 
   const computePlan = async () => {
-    if (!sessionId) return;
+    if (!sessionId || blockedUpload) return;
     const request = ++generation.current;
     setPlanning(true);
     setSkipped(new Set());
@@ -116,7 +118,7 @@ export function SyncDialog({ localPath, remotePath, initial, onClose }: Props) {
   };
 
   const execute = async () => {
-    if (!sessionId || !plan || executing) return;
+    if (!sessionId || !plan || executing || blockedUpload) return;
     const request = ++generation.current;
     const label = `${activeProfile?.name ?? "Server"} · ${localPath} ${direction === "localToRemote" ? "→" : "←"} ${remotePath}`;
     const stillOpen = () => !!panelRef.current && generation.current === request;
@@ -126,7 +128,7 @@ export function SyncDialog({ localPath, remotePath, initial, onClose }: Props) {
       const copies = plan.copies.filter(c => !skipped.has(c.relative));
       await useSync.getState().executePlan(sessionId, label, {
         ...plan, copies, totalBytes: copies.reduce((sum, c) => sum + c.size, 0),
-      }, activeProfile?.id);
+      });
       // An additive plan returns as soon as its copies are queued. Only a
       // plan with recovery moves waits for the copies to finish.
       if (plan.deletes.length) toast.success("Sync recovery moves finished", activeProfile?.name);
@@ -228,6 +230,9 @@ export function SyncDialog({ localPath, remotePath, initial, onClose }: Props) {
               </div>
             </div>
 
+            {blockedUpload && (
+              <p role="alert" className="text-xs text-warning">This connection is read-only. The original upload cannot be retried.</p>
+            )}
             {strategy === "mirror" && (
               <div className="flex items-start gap-2 rounded-md border border-danger/30 bg-danger-soft/60 px-2.5 py-2 text-[11.5px] text-text-muted">
                 <AlertTriangle size={12} className="mt-0.5 shrink-0 text-danger" />
@@ -245,7 +250,7 @@ export function SyncDialog({ localPath, remotePath, initial, onClose }: Props) {
               </button>
               <button
                 onClick={computePlan}
-                disabled={!sessionId || planning || showRecovery}
+                disabled={!sessionId || planning || showRecovery || blockedUpload}
                 className="flex items-center gap-1.5 rounded-md border border-border bg-bg-subtle px-2.5 py-1.5 text-[12px] hover:bg-bg-hover disabled:opacity-40"
               >
                 {planning ? (
@@ -293,7 +298,7 @@ export function SyncDialog({ localPath, remotePath, initial, onClose }: Props) {
             </button>
             <button
               onClick={execute}
-              disabled={!plan || totalOps === 0 || executing || planning || showRecovery}
+              disabled={!plan || totalOps === 0 || executing || planning || showRecovery || blockedUpload}
               className="btn-accent flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
             >
               {executing ? (

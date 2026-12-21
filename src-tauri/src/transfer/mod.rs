@@ -302,6 +302,9 @@ pub struct Transfer {
     /// What gets a failed or canceled row moving again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery: Option<Recovery>,
+    /// Only sync replacements can be re-planned. Never infer the origin from paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_origin: Option<Box<crate::sync::SyncOrigin>>,
     /// Existing files a folder stream left alone (they are not in `files`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kept: Option<u32>,
@@ -803,6 +806,7 @@ impl TransferManager {
             profile_id: Some(session.profile().id.clone()),
             verified: None,
             recovery: None,
+            sync_origin: None,
             kept: None, uncounted: false, replaced_by: Vec::new(),
         };
         self.insert(transfer.clone()).await;
@@ -995,6 +999,7 @@ impl TransferManager {
                 profile_id: Some(row.connection_id.clone()),
                 verified: None,
                 recovery: None,
+                sync_origin: None,
                 kept: None, uncounted: false, replaced_by: Vec::new(),
             };
             let state = ResumeState {
@@ -1918,16 +1923,18 @@ impl TransferManager {
 
     /// A replacement remains a single queue item until publication succeeds.
     pub async fn start_sync_replacement(
-        self: &Arc<Self>, session: Arc<Session>, source: String,
+        self: &Arc<Self>, session: Arc<Session>, copy: crate::sync::SyncFile,
         direction: crate::sync::SyncDirection, stage: crate::sync::recovery::StagedReplacement,
-        destination: String, app: AppHandle,
+        origin: Option<&crate::sync::SyncOrigin>, app: AppHandle,
     ) -> Result<String> {
         self.set_app(&app);
+        let source = copy.source_path;
         let id = Uuid::new_v4().to_string();
         let transfer = Transfer {
             id: id.clone(),
             kind: match direction { crate::sync::SyncDirection::LocalToRemote => TransferKind::Upload, _ => TransferKind::Download },
-            source: source.clone(), destination, size: stage.size, transferred: 0,
+            source: source.clone(), destination: copy.destination_path, size: stage.size, transferred: 0,
+            sync_origin: origin.cloned().map(Box::new),
             status: TransferStatus::Queued, error: None, retry_attempt: None, delta: None,
             started_at: now_ts(), bytes_per_sec: None, eta_secs: None, segments: None,
             stalled: false, notice: Some("Staging replacement; original stays in place until verified".into()), restored: false, files: None,
@@ -1999,6 +2006,7 @@ impl TransferManager {
             profile_id: Some(session.profile().id.clone()),
             verified: None,
             recovery: None,
+            sync_origin: None,
             kept: None, uncounted: false, replaced_by: Vec::new(),
         };
         self.insert(transfer.clone()).await;
@@ -2082,6 +2090,7 @@ impl TransferManager {
             profile_id: Some(session.profile().id.clone()),
             verified: None,
             recovery: None,
+            sync_origin: None,
             kept: None, uncounted: false, replaced_by: Vec::new(),
         };
         self.insert(transfer.clone()).await;
@@ -3238,6 +3247,7 @@ impl TransferManager {
             profile_id: Some(session.profile().id.clone()),
             verified: None,
             recovery: Some(Recovery::StartAgain),
+            sync_origin: None,
             kept: None, uncounted: false, replaced_by: Vec::new(),
         };
         self.insert(t.clone()).await;
@@ -4798,6 +4808,7 @@ mod tests {
             profile_id: None,
             verified: None,
             recovery: None,
+            sync_origin: None,
             kept: None, uncounted: false, replaced_by: Vec::new(),
         })
         .await;
@@ -4916,6 +4927,7 @@ mod tests {
                 profile_id: None,
                 verified: None,
                 recovery: None,
+                sync_origin: None,
                 kept: None, uncounted: false, replaced_by: Vec::new(),
             })
             .await;
@@ -5124,6 +5136,7 @@ mod tests {
             profile_id: None,
             verified: None,
             recovery: None,
+            sync_origin: None,
             kept: None, uncounted: false, replaced_by: Vec::new(),
         })
         .await;
@@ -5466,6 +5479,7 @@ mod tests {
             profile_id: None,
             verified: None,
             recovery: None,
+            sync_origin: None,
             kept: None, uncounted: false, replaced_by: Vec::new(),
         })
         .await;

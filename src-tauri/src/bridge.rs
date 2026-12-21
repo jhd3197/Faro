@@ -4631,7 +4631,8 @@ async fn op_sync(
     }
 
     let transfers = app.state::<AppState>().transfers.clone();
-    match crate::commands::execute_sync_plan(sess.clone(), plan, &transfers, app).await {
+    // Bridge requests have their own approval flow, not a desktop sync to reopen.
+    match crate::commands::execute_sync_plan(sess.clone(), plan, None, &transfers, app).await {
         Ok(ids) => {
             state
                 .log(

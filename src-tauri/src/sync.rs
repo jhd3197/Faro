@@ -71,6 +71,31 @@ pub struct SyncPlan {
     pub total_bytes: u64,
 }
 
+/// Where a stopped replacement can be planned again. A saved pair's worker
+/// owns its exact configuration, including excludes and two-way behavior.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum SyncOrigin {
+    Manual {
+        local_path: String,
+        remote_path: String,
+        direction: SyncDirection,
+        strategy: SyncStrategy,
+    },
+    Pair { pair_id: String, worker_id: uuid::Uuid },
+}
+
+impl SyncOrigin {
+    pub fn manual(plan: &SyncPlan) -> Self {
+        Self::Manual {
+            local_path: plan.local_root.clone(),
+            remote_path: plan.remote_root.clone(),
+            direction: plan.direction,
+            strategy: plan.strategy,
+        }
+    }
+}
+
 pub(crate) fn join(base: &str, rel: &str) -> String {
     let absolute = base.starts_with('/');
     let base = base.trim_end_matches('/').trim_end_matches('\\');
@@ -449,6 +474,20 @@ mod index_tests {
 mod tests {
     use super::*;
     use crate::remotefs::{local::LocalFs, ChangeSignal};
+
+    #[test]
+    fn manual_replan_keeps_the_requested_roots_direction_and_strategy() {
+        let plan = SyncPlan {
+            direction: SyncDirection::RemoteToLocal, strategy: SyncStrategy::Additive,
+            local_root: "C:/site/blog".into(), remote_root: "/www/blog".into(),
+            copies: vec![], directories: vec![], deletes: vec![], total_bytes: 0,
+        };
+        assert_eq!(serde_json::to_value(SyncOrigin::manual(&plan)).unwrap(),
+            serde_json::json!({
+                "kind": "manual", "localPath": "C:/site/blog", "remotePath": "/www/blog",
+                "direction": "remoteToLocal", "strategy": "additive"
+            }));
+    }
 
     #[test]
     fn synced_file_is_not_newer_just_because_the_far_clock_is_behind() {

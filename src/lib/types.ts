@@ -854,6 +854,11 @@ export interface SyncPlan {
   totalBytes: number;
 }
 
+/** Plan snapshot or exact saved worker that queued a replacement. */
+export type SyncOrigin =
+  | { kind: "manual"; localPath: string; remotePath: string; direction: SyncDirection; strategy: SyncStrategy }
+  | { kind: "pair"; pairId: string; workerId: string };
+
 // ---- Folder Sync (continuous watched sync pairs; mirrors foldersync.rs) ----
 
 export type PairState = "idle" | "scanning" | "syncing" | "error";
@@ -878,6 +883,7 @@ export interface SyncPair {
 /** A sync pair plus its live runtime status (what the backend returns). */
 export interface PairView extends SyncPair {
   running: boolean;
+  workerId?: string | null;
   state: PairState;
   inFlight: number;
   lastSynced: number | null; // ms epoch
@@ -1736,6 +1742,7 @@ export interface Transfer {
   /** What gets a failed or canceled row moving again. "perFile": a folder
    *  stream that failed and is being sent one file at a time instead. */
   recovery?: "retry" | "replan" | "startAgain" | "perFile";
+  syncOrigin?: SyncOrigin;
   /** The rows that took over from a failed folder stream. */
   replacedBy?: string[];
 }

@@ -179,6 +179,7 @@ fn row(id: &str, kind: TransferKind, src: &str, dst: &str, size: u64) -> Transfe
         profile_id: None,
         verified: None,
         recovery: None,
+        sync_origin: None,
         kept: None, uncounted: false, replaced_by: Vec::new(),
     }
 }

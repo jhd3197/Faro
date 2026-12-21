@@ -306,13 +306,13 @@ function Row({
   };
   const stopped = t.status === "error" || t.status === "canceled";
   const streamed = handedOver(t);
-  const sync = stopped && t.recovery === "replan" ? syncOf(t) : null;
+  const sync = useSync((s) => profile ? syncOf(t, s.pairs) : null);
   const replan = async () => {
-    if (!sync) return;
-    if ("pair" in sync) return void useSync.getState().syncNow(sync.pair.id);
+    if (!sync || !profile) return;
+    if (sync.kind === "pair") return void useSync.getState().syncNow(sync.pairId, sync.workerId);
     try {
-      await useConnections.getState().connect(sync.manual.profileId);
-      useSync.getState().setReplanning(sync.manual);
+      await useConnections.getState().connect(profile.id);
+      useSync.getState().setReplanning({ ...sync, profileId: profile.id });
     } catch {
       /* connect() said why */
     }
@@ -485,7 +485,7 @@ function Row({
           <RotateCcw size={12} />
         </button>
       ))}
-      {stopped && !streamed && (
+      {stopped && t.recovery !== "perFile" && (
         <button
           onClick={onDismiss}
           className="rounded p-1 text-text-muted hover:bg-bg-hover hover:text-text"

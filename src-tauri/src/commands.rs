@@ -2533,7 +2533,8 @@ pub async fn sync_execute(
         .get(&session_id)
         .await
         .ok_or_else(|| format!("session {session_id} not found"))?;
-    execute_sync_plan(session, plan, &state.transfers, &app)
+    let origin = sync::SyncOrigin::manual(&plan);
+    execute_sync_plan(session, plan, Some(&origin), &state.transfers, &app)
         .await
         .map_err(err)
 }
@@ -2545,6 +2546,7 @@ pub async fn sync_execute(
 pub(crate) async fn execute_sync_plan(
     session: Arc<Session>,
     plan: SyncPlan,
+    origin: Option<&sync::SyncOrigin>,
     transfers: &Arc<crate::transfer::TransferManager>,
     app: &AppHandle,
 ) -> anyhow::Result<Vec<String>> {
@@ -2576,8 +2578,8 @@ pub(crate) async fn execute_sync_plan(
                 root: recovery_root.clone(), batch: crate::sync::recovery::new_batch(),
                 relative: copy.relative.clone(), expected: previous.clone(), size: copy.size,
             };
-            ids.push(transfers.start_sync_replacement(session.clone(), copy.source_path, plan.direction,
-                stage, copy.destination_path, app.clone()).await?);
+            ids.push(transfers.start_sync_replacement(session.clone(), copy, plan.direction,
+                stage, origin, app.clone()).await?);
             continue;
         } else {
             crate::sync::recovery::check_missing(destination_fs, &recovery_root, &copy.relative).await?;
