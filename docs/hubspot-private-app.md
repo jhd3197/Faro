@@ -94,3 +94,5 @@ site.
 - **"The credential is valid, but it has none of the scopes Faro uses"** — none of the three scopes above are enabled.
 - **"… was not changed: …"** — a HubDB CSV or page JSON failed its check;
   the message names the row, column or property. Nothing was sent.
+- **Design files show no size** — HubSpot reports none for them. Faro compares
+  their content hash instead when it looks for changes.

@@ -1,6 +1,7 @@
 use crate::profiles::ConnectionProfile;
 use crate::session::http_throttle::{send_retried, HttpThrottle};
 use anyhow::{anyhow, Context, Result};
+use futures::{StreamExt, TryStreamExt};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -23,8 +24,7 @@ const API_BASE: &str = "https://api.hubapi.com";
 /// everything at ≈10 req/s).
 const MIN_INTERVAL: Duration = Duration::from_millis(100);
 
-/// How long a folder's metadata listing stays fresh (the `children` array is
-/// the whole directory listing, so fetch once per folder and reuse briefly).
+/// How long one path's metadata stays fresh.
 const METADATA_TTL: Duration = Duration::from_secs(30);
 
 /// Where a personal access key is traded for an access token — the call the
@@ -82,17 +82,44 @@ fn check_upload(path: &str) -> Result<()> {
 }
 
 /// One file/folder in the Design Manager tree, from
-/// `GET /cms/v3/source-code/{env}/metadata/{path}`. Folders carry their
-/// immediate children unpaginated — the tree is shallow.
+/// `GET /cms/v3/source-code/{env}/metadata/{path}`. HubSpot reports no size.
 #[derive(Debug, Clone)]
 pub struct NodeMeta {
     pub name: String,
     pub folder: bool,
-    pub size: u64,
     pub updated_at: Option<i64>,
-    /// Immediate children when `folder`.
-    pub children: Vec<NodeMeta>,
+    /// Content hash, on files.
+    pub hash: Option<String>,
+    /// Names of the immediate children when `folder` — names only, so
+    /// [`HubSpotSession::design_list`] finds out what each one is.
+    pub children: Vec<String>,
 }
+
+/// Whether a child is a folder going by its name alone: the Design Manager
+/// takes no extensionless files, and `.module` / `.functions` are folders.
+/// `None` when only its metadata can tell (`main.css`, but also `v1.2`).
+fn folder_by_name(name: &str) -> Option<bool> {
+    match name.rsplit_once('.') {
+        None | Some((_, "module" | "functions")) => Some(true),
+        Some(_) => None,
+    }
+}
+
+/// Where to read a design environment's root, in order. The Source Code API
+/// takes it as "%252F", the double-encoded "/" (a single-encoded %2F or an
+/// empty segment gets a bare 404 at HubSpot's edge), but 404s that too on some
+/// portals. The File Mapper API the `hs` CLI lists with answers there.
+fn design_root_paths(env: &str) -> [String; 2] {
+    let draft = env == "draft";
+    [
+        format!("/cms/v3/source-code/{env}/metadata/%252F"),
+        format!("/content/filemapper/v1/meta/%2F?environmentId=1&buffer={draft}"),
+    ]
+}
+
+/// Child lookups in flight at once while listing a folder; the session's
+/// throttle still spaces them out.
+const LOOKUPS: usize = 8;
 
 /// The default access level for File Manager uploads. Hardcoded: the profile
 /// has no per-connection settings hook yet. `PUBLIC_NOT_INDEXABLE` serves the
@@ -437,47 +464,91 @@ impl HubSpotSession {
         Ok(self.label.clone())
     }
 
-    /// Metadata for `{env}:{path}` (file or folder), cached for ~30s — a
-    /// folder's `children` array *is* the directory listing.
+    /// Metadata for `{env}:{path}` (file or folder), cached for ~30s.
     pub async fn metadata(&self, env: &str, path: &str) -> Result<NodeMeta> {
+        self.find(env, path)
+            .await?
+            .ok_or_else(|| anyhow!("hubspot {env}/{path}: not found"))
+    }
+
+    /// A design folder's children with their type, time and hash. Any failed
+    /// lookup fails the listing: a partial one would make a mirror sync delete
+    /// the files it is missing.
+    pub async fn design_list(&self, env: &str, path: &str) -> Result<Vec<NodeMeta>> {
+        let node = self.metadata(env, path).await?;
+        if !node.folder {
+            return Err(anyhow!("hubspot {env}/{path} is a file, not a directory"));
+        }
+        let lookups = node.children.into_iter().map(|name| {
+            let child = if path.is_empty() {
+                name.clone()
+            } else {
+                format!("{path}/{name}")
+            };
+            async move {
+                let by_name = folder_by_name(&name);
+                // Listed but gone (404): keep the entry, going by its name.
+                let found = match by_name {
+                    Some(_) => None,
+                    None => self.find(env, &child).await?,
+                };
+                Ok::<_, anyhow::Error>(NodeMeta {
+                    folder: found.as_ref().map_or(by_name == Some(true), |n| n.folder),
+                    updated_at: found.as_ref().and_then(|n| n.updated_at),
+                    hash: found.and_then(|n| n.hash),
+                    children: Vec::new(),
+                    name,
+                })
+            }
+        });
+        futures::stream::iter(lookups)
+            .buffered(LOOKUPS)
+            .try_collect()
+            .await
+    }
+
+    /// [`Self::metadata`], with `None` for a path HubSpot 404s.
+    async fn find(&self, env: &str, path: &str) -> Result<Option<NodeMeta>> {
         let key = (env.to_string(), path.to_string());
         {
             if let Some((fetched, node)) = self.metadata.lock().unwrap().get(&key) {
                 if fetched.elapsed() < METADATA_TTL {
-                    return Ok(node.as_ref().clone());
+                    return Ok(Some(node.as_ref().clone()));
                 }
             }
         }
-        // The root's path parameter is "/" — but a single-encoded %2F is
-        // rejected at HubSpot's edge (bare Jetty 404, before auth), and an
-        // empty segment 404s the same way. Double-encoded %252F survives the
-        // edge and resolves to the design root after the API's own decode.
-        let api_path = if path.is_empty() {
-            format!("/cms/v3/source-code/{env}/metadata/%252F")
+        let api_paths = if path.is_empty() {
+            design_root_paths(env).to_vec()
         } else {
-            format!("/cms/v3/source-code/{env}/metadata/{}", urlenc_path(path))
+            vec![format!(
+                "/cms/v3/source-code/{env}/metadata/{}",
+                urlenc_path(path)
+            )]
         };
-        let resp = self.send(Method::GET, &api_path, None).await?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if status == StatusCode::NOT_FOUND {
-            return Err(anyhow!("hubspot {env}/{path}: not found"));
+        for api_path in api_paths {
+            let resp = self.send(Method::GET, &api_path, None).await?;
+            let status = resp.status();
+            if status == StatusCode::NOT_FOUND {
+                continue;
+            }
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(anyhow!(
+                    "hubspot {api_path} failed ({}): {text}",
+                    status.as_u16()
+                ));
+            }
+            let v: Value =
+                serde_json::from_str(&text).with_context(|| format!("parse hubspot {api_path}"))?;
+            let node = node_from_json(&v)
+                .ok_or_else(|| anyhow!("hubspot {env}/{path}: malformed metadata"))?;
+            self.metadata
+                .lock()
+                .unwrap()
+                .insert(key, (Instant::now(), Arc::new(node.clone())));
+            return Ok(Some(node));
         }
-        if !status.is_success() {
-            return Err(anyhow!(
-                "hubspot {api_path} failed ({}): {text}",
-                status.as_u16()
-            ));
-        }
-        let v: Value =
-            serde_json::from_str(&text).with_context(|| format!("parse hubspot {api_path}"))?;
-        let node = node_from_json(&v)
-            .ok_or_else(|| anyhow!("hubspot {env}/{path}: malformed metadata"))?;
-        self.metadata
-            .lock()
-            .unwrap()
-            .insert(key, (Instant::now(), Arc::new(node.clone())));
-        Ok(node)
+        Ok(None)
     }
 
     /// Drop cached metadata for an environment after a mutation so the next
@@ -1276,11 +1347,13 @@ pub(crate) async fn connect_with_secret(
         }
     }
 
-    // Surface detection: one scope per root. The design root's path parameter
-    // is "%252F" — the double-encoded "/" (the plain `metadata/` form and
-    // single-encoded %2F are rejected at HubSpot's edge with a bare 404).
+    // Surface detection: one scope per root.
+    let mut design = false;
+    for path in design_root_paths("draft") {
+        design = design || probe_surface(&session, &path).await?;
+    }
     session.surfaces = Surfaces {
-        design: probe_surface(&session, "/cms/v3/source-code/draft/metadata/%252F").await?,
+        design,
         files: probe_surface(&session, "/files/v3/files/search?limit=1").await?,
         hubdb: probe_surface(&session, "/cms/v3/hubdb/tables?limit=1").await?,
         pages: probe_surface(&session, "/cms/v3/pages/site-pages?limit=1").await?,
@@ -1312,23 +1385,26 @@ async fn probe_surface(session: &HubSpotSession, path: &str) -> Result<bool> {
 }
 
 /// Parse one metadata object from the Source Code API's JSON. A folder's
-/// children come as an array of metadata objects.
+/// children come as an array of names; a file inside a module has no times (0).
 pub fn node_from_json(v: &Value) -> Option<NodeMeta> {
     let name = v.get("name").and_then(|x| x.as_str())?.to_string();
     let folder = v.get("folder").and_then(|x| x.as_bool()).unwrap_or(false);
-    let mut children = Vec::new();
-    if let Some(arr) = v.get("children").and_then(|c| c.as_array()) {
-        for c in arr {
-            if let Some(n) = node_from_json(c) {
-                children.push(n);
-            }
-        }
-    }
+    // Anything but names would list as an empty folder: refuse it instead.
+    let children = match v.get("children").and_then(|c| c.as_array()) {
+        Some(names) => names
+            .iter()
+            .map(|c| c.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()?,
+        None => Vec::new(),
+    };
     Some(NodeMeta {
         name,
         folder,
-        size: v.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
-        updated_at: v.get("updatedAt").and_then(parse_timestamp),
+        updated_at: v
+            .get("updatedAt")
+            .and_then(parse_timestamp)
+            .filter(|t| *t > 0),
+        hash: v.get("hash").and_then(|h| h.as_str()).map(str::to_string),
         children,
     })
 }
@@ -1764,6 +1840,16 @@ fn urlenc_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_that_settle_the_type() {
+        for folder in ["templates", "P7 2019 - Global", "hero.module", "api.functions"] {
+            assert_eq!(folder_by_name(folder), Some(true), "{folder}");
+        }
+        for unsure in ["main.css", "EP Modular.template.json", "v1.2"] {
+            assert_eq!(folder_by_name(unsure), None, "{unsure}");
+        }
+    }
 
     #[test]
     fn exchanged_token_lifetime_is_bounded() {

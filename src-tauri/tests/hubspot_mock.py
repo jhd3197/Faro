@@ -23,6 +23,9 @@ Run:  python src-tauri/tests/hubspot_mock.py <port>
 Endpoints (Source Code API):
   GET    /account-info/v3/details                       portal label probe
   GET    /cms/v3/source-code/{env}/metadata/{path}      file/folder metadata
+                                                        (404 for the root)
+  GET    /content/filemapper/v1/meta/%2F?buffer=        design root listing
+                                                        (buffer=true: draft)
   GET    /cms/v3/source-code/{env}/content/{path}       octet-stream download
   PUT    /cms/v3/source-code/{env}/content/{path}       multipart `file` field
   DELETE /cms/v3/source-code/{env}/content/{path}
@@ -71,6 +74,7 @@ paths are unauthenticated (they are the CDN, not the API).
 429 hook: the first PUT whose path contains "rl429" fails once with
 `429 + Retry-After: 0.1`, then succeeds on the client's retry.
 """
+import hashlib
 import json
 import re
 import sys
@@ -98,6 +102,9 @@ FILES = {
         "themes/example/main.css": b"body{}",
         "themes/example/theme.json": b"{}",
         "themes/example/templates/index.html": b"<html>draft</html>",
+        "themes/example/hero.module/module.html": b"<h1>hero</h1>",
+        "themes/example/v1.2/notes.md": b"a folder with a dot in its name",
+        "stale/real.css": b"a{}",
     },
     "published": {
         "themes/example/main.css": b"body{color:red}",
@@ -107,6 +114,9 @@ FILES = {
 
 # environment -> {path: updated-ms}
 MTIMES = {env: {p: NOW_MS for p in files} for env, files in FILES.items()}
+
+# Names a folder still lists although their own metadata 404s, as seen live.
+STALE = {("draft", "stale"): ["gone.css"]}
 
 RL429_SEEN = set()  # paths that already burned their one 429
 
@@ -306,50 +316,35 @@ def folders(files):
 
 def metadata(env, path):
     """Source Code API metadata for `path`, or None when it doesn't exist.
-    A folder's `children` array lists its immediate files + folders."""
+    A folder's `children` are bare names, no entry has a size, and a file
+    inside a module has no times — all as the live API answers."""
     files = FILES[env]
     mtimes = MTIMES[env]
     if path in files:
         return {
+            "id": f"/{path}",
             "name": path.rsplit("/", 1)[-1],
             "folder": False,
-            "size": len(files[path]),
-            "createdAt": NOW_MS,
-            "updatedAt": mtimes.get(path, NOW_MS),
+            "children": None,
+            "createdAt": 0,
+            "updatedAt": 0 if ".module/" in path else mtimes.get(path, NOW_MS),
+            "archivedAt": None,
+            "hash": hashlib.md5(files[path]).hexdigest(),
         }
     if path != "" and path not in folders(files):
         return None
     prefix = f"{path}/" if path else ""
-    children = []
-    seen_dirs = set()
-    for p in sorted(files):
-        if not p.startswith(prefix):
-            continue
-        rest = p[len(prefix):]
-        head, _, tail = rest.partition("/")
-        if tail:  # nested deeper: a folder child
-            if head not in seen_dirs:
-                seen_dirs.add(head)
-                children.append({
-                    "name": head,
-                    "folder": True,
-                    "createdAt": NOW_MS,
-                    "updatedAt": NOW_MS,
-                })
-        else:
-            children.append({
-                "name": head,
-                "folder": False,
-                "size": len(files[p]),
-                "createdAt": NOW_MS,
-                "updatedAt": mtimes.get(p, NOW_MS),
-            })
+    names = [p[len(prefix):].split("/")[0] for p in sorted(files)
+             if p.startswith(prefix)]
     return {
-        "name": path.rsplit("/", 1)[-1] if path else "",
+        "id": f"/{path}",
+        "name": path.rsplit("/", 1)[-1],
         "folder": True,
+        "children": list(dict.fromkeys(names)) + STALE.get((env, path), []),
         "createdAt": NOW_MS,
         "updatedAt": NOW_MS,
-        "children": children,
+        "archivedAt": None,
+        "hash": None,
     }
 
 
@@ -400,12 +395,16 @@ class Handler(BaseHTTPRequestHandler):
         if not m:
             return None
         env, kind, path = m.group(1), m.group(2), unquote(m.group(3) or "")
-        # The design root arrives double-encoded as %252F (the live edge
-        # rejects single-encoded %2F and empty segments with a bare 404);
-        # one unquote above leaves "%2F", which is the root.
-        if path == "%2F":
-            path = ""
-        return env, kind, path.rstrip("/")
+        # The design root can't be read here: %2F and an empty segment die at
+        # the live edge, and %252F 404s on some portals. See _root_route.
+        return env, kind, path.rstrip("/") or "%2F"
+
+    def _root_route(self):
+        """The File Mapper's design-root listing: its environment, or None."""
+        u = urlparse(self.path)
+        if u.path != "/content/filemapper/v1/meta/%2F":
+            return None
+        return "draft" if "buffer=true" in u.query else "published"
 
     def _parse_multipart_all(self):
         """Split a multipart/form-data body into (text fields, file part)."""
@@ -823,6 +822,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._fm_task_status(parts[2])
                 return self._send(404, {"status": "error", "message": "Not Found"})
             return self._send(404, {"status": "error", "message": "Not Found"})
+        root_env = self._root_route()
+        if root_env is not None:
+            if not self._authed() or self._scope_blocked():
+                return
+            return self._send(200, metadata(root_env, ""))
         route = self._route()
         if route is None:
             return self._send(404, {"status": "error", "message": "Not Found"})
