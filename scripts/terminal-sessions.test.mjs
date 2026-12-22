@@ -29,6 +29,23 @@ async function load(rel) {
 
 const hl = await load("src/lib/terminalHighlight.ts");
 const bc = await load("src/lib/terminalBroadcast.ts");
+const directory = await load("src/lib/terminalDirectory.ts");
+
+test("remote folder commands quote one path and reject terminal control characters", () => {
+  const { directoryCommand, oscDirectory } = directory;
+  assert.equal(directoryCommand("/srv/A B/it's $(pwd)"), "cd -- '/srv/A B/it'\\''s $(pwd)'\r");
+  assert.equal(directoryCommand("./logs"), null);
+  assert.equal(directoryCommand("./logs", true), "cd -- './logs'\r");
+  for (const path of ["/foo\nbar", "/foo\rbar", "/foo\tbar", "/foo\x1b", "/foo\x7f"]) {
+    assert.equal(directoryCommand(path), null);
+    assert.equal(directoryCommand(path, true), null);
+  }
+  assert.equal(oscDirectory("file://host/srv/a%20b/%23%25/%E2%98%83"), "/srv/a b/#%/☃");
+  assert.equal(oscDirectory("file:///"), "/");
+  for (const data of ["file:///a%0Db", "/srv", "file://host", "file:///x%ZZ", "https://host/srv"]) {
+    assert.equal(oscDirectory(data), null, data);
+  }
+});
 
 test("highlight rules match whole words, case-insensitively, without overlap", () => {
   const { compiled, errors } = hl.compileRules(hl.DEFAULT_HIGHLIGHT_RULES);
@@ -541,6 +558,160 @@ test("terminal sessions in the app", { timeout: 300_000, skip: !CHROME && "no Ch
       demo(() => window.__demo.terminalCalls.filter((c) => c.cmd === "open_terminal").map((c) => c.args));
     const closes = () =>
       demo(() => window.__demo.terminalCalls.filter((c) => c.cmd === "close_terminal").map((c) => c.args));
+
+    const remote = '[data-file-pane="remote"]';
+    const follow = 'button[aria-label="Follow terminal"]';
+    const api = "/var/www/api";
+    const uploads = `${api}/uploads`;
+    const waitForPrompt = (folder) =>
+      page.waitForFunction((folder) => {
+        const { useTerminals, terminal } = window.__demo;
+        const { tabs, activeId } = useTerminals.getState();
+        const tab = tabs.find((t) => t.id === activeId);
+        return tab && terminal.paneText(tab.activePaneId)?.trimEnd().endsWith(`:${folder}#`);
+      }, { timeout: 5000 }, folder);
+    const writes = () =>
+      demo(() => window.__demo.terminalCalls.filter((c) => c.cmd === "terminal_write").map((c) => c.args.data));
+
+    await t.test("Open terminal here on blank space opens the displayed folder with the dock closed", async () => {
+      await demo(() => {
+        const { useLayout, useTerminals, useSettings, terminalCalls } = window.__demo;
+        useLayout.getState().setTerminalOpen(false);
+        const s = useTerminals.getState();
+        s.closeTabs(s.tabs.map(t => t.id));
+        useSettings.getState().setBrowserLayout("dual");
+        useSettings.getState().setPaneViewMode("grid");
+        terminalCalls.length = 0;
+      });
+      try {
+        const row = `${remote} [data-path="${uploads}"]`;
+        await page.waitForSelector(row);
+        await page.click(row);
+        const bounds = await page.$eval(remote, pane => {
+          const r = pane.getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.bottom - 90 };
+        });
+        await page.mouse.click(bounds.x, bounds.y, { button: "right" });
+        await page.waitForSelector('[role="menuitem"]');
+        const labels = await page.$$eval('[role="menuitem"]', items => {
+          const labels = items.map(el => el.textContent.trim());
+          items[labels.indexOf("Open terminal here")]?.click();
+          return labels;
+        });
+        assert.ok(labels.includes("Open terminal here"), labels.join(" | "));
+        assert.ok(!labels.includes("Change terminal to this folder"));
+        await page.waitForSelector(STRIP, { visible: true });
+        await waitForPrompt(api);
+        assert.equal((await opens()).length, 1);
+        assert.deepEqual(await writes(), [directory.directoryCommand(api)]);
+      } finally {
+        await demo(() => {
+          const settings = window.__demo.useSettings.getState();
+          settings.setPaneViewMode("details");
+          settings.setBrowserLayout("single");
+        });
+      }
+    });
+
+    await t.test("a right-click changes the existing terminal once, with following off", async () => {
+      const changeDirectory = async () => {
+        await page.waitForSelector('[role="menuitem"]');
+        return page.$$eval('[role="menuitem"]', (items) => {
+          const labels = items.map((el) => el.textContent.trim());
+          items[labels.indexOf("Change terminal to this folder")]?.click();
+          return labels;
+        });
+      };
+      await reset();
+      await page.waitForSelector(`${remote} ${follow}[aria-pressed="false"]`);
+      await page.click(`${remote} [data-path="${uploads}"]`, { button: "right" });
+      const labels = await changeDirectory();
+      assert.ok(labels.includes("Open terminal here"));
+      assert.ok(labels.includes("Change terminal to this folder"), labels.join(" | "));
+      await waitForPrompt(uploads);
+      assert.equal(await page.$eval(remote, (el) => el.dataset.filePath), api, "file pane stays put");
+
+      // Right-clicking the background targets the current directory, even with the row selected.
+      await page.$eval(remote, (pane) => pane.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, button: 2 })));
+      assert.ok((await changeDirectory()).includes("Change terminal to this folder"));
+      await waitForPrompt(api);
+      assert.equal((await opens()).length, 1, "the same shell handles both changes");
+    });
+
+    await t.test("Follow terminal links SSH navigation and remote history without writing over input", async () => {
+      await reset();
+      await demo(() => {
+        window.__demo.useLayout.getState().setTerminalOpen(false);
+        window.__demo.useSettings.getState().setBrowserLayout("dual");
+      });
+      try {
+        await page.waitForSelector('[data-file-pane="local"]');
+        assert.equal((await page.$$(follow)).length, 1, "only the remote pane has the toggle");
+        await page.click(`${remote} ${follow}`);
+        await page.waitForSelector(`${follow}[aria-pressed="true"]`);
+        await page.waitForSelector(STRIP, { visible: true });
+        await focusShell();
+        await page.keyboard.type(`cd ${uploads}`);
+        await page.keyboard.press("Enter");
+        await page.waitForSelector(`${remote}[data-file-path="${uploads}"] [data-path="${uploads}/logo.png"]`);
+        assert.equal((await writes()).join(""), `cd ${uploads}\r`, "a shell change isn't sent back to the shell");
+
+        for (const [button, folder] of [["Back", api], ["Forward", uploads]]) {
+          await page.click(`${remote} button[title="${button}"]`);
+          await page.waitForSelector(`${remote}[data-file-path="${folder}"]`);
+          await waitForPrompt(folder);
+        }
+        assert.equal((await opens()).length, 1);
+
+        await focusShell();
+        await page.keyboard.type("echo unfinished");
+        const before = await writes();
+        assert.ok(before.join("").endsWith("echo unfinished"));
+        await page.click(`${remote} button[title="Back"]`);
+        await page.waitForSelector(`${remote}[data-file-path="${api}"] [data-path="${uploads}"]`);
+        await sleep(250);
+        assert.deepEqual(await writes(), before, "the partial command is untouched");
+      } finally {
+        if (await page.$(`${follow}[aria-pressed="true"]`)) await page.click(follow);
+        await demo(() => window.__demo.useSettings.getState().setBrowserLayout("single"));
+      }
+    });
+
+    await t.test("only the active SSH pane drives the browser and a busy shell gets no input", async () => {
+      await reset();
+      const first = await demo(() => window.__demo.useTerminals.getState().tabs[0].activePaneId);
+      const output = (id, data) => demo((id, data) => new Promise(done => {
+        window.__demo.terminal.getPane(id).term.write(data, done);
+      }), id, data);
+      await page.click(follow);
+      try {
+        await output(first, "\r\n\x1b]7;file://host/srv/a%20b\x07\x1b]133;A\x07server % ");
+        await page.waitForSelector(`${remote}[data-file-path="/srv/a b"]`);
+        await output(first, "\x1b]133;B\x07");
+        await page.waitForFunction(id => window.__demo.terminal.getPane(id).canChangeDirectory(), {}, first);
+        await output(first, "\x1b]133;C\x07\r\nRunning...");
+        await page.click(`${remote} button[title="Back"]`);
+        await page.waitForSelector(`${remote}[data-file-path="${api}"]`);
+        assert.deepEqual(await writes(), []);
+        await demo(() => {
+          const s = window.__demo.useTerminals.getState();
+          s.splitActivePane(s.activeId, "row");
+        });
+        await waitForPrompt(api);
+        await output(first, "\x1b]7;file://host/other\x07");
+        await sleep(150);
+        assert.equal(await page.$eval(remote, el => el.dataset.filePath), api);
+        await demo(id => {
+          const s = window.__demo.useTerminals.getState();
+          s.setPaneActive(s.activeId, id);
+        }, first);
+        await page.waitForSelector(`${remote}[data-file-path="/other"]`);
+        assert.deepEqual(await writes(), []);
+      } finally {
+        if (await page.$(`${follow}[aria-pressed="true"]`)) await page.click(follow);
+        await demo(path => window.__demo.useSites.getState().navigate("p-api", path), api);
+      }
+    });
 
     await t.test("persistent shells: each pane gets its own session; closing ends it, disconnecting does not", async () => {
       await demo(() => window.__demo.useSettings.setState({ terminalPersist: "on" }));

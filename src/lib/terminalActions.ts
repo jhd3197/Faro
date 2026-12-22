@@ -4,10 +4,26 @@
 
 import { save } from "@tauri-apps/plugin-dialog";
 import { ipc } from "./ipc";
+import { directoryCommand } from "./terminalDirectory";
+import { openLocalTerminal } from "./localTerminal";
+import { LOCAL_SESSION, type SessionId } from "./types";
+import { useLayout } from "@/stores/layoutStore";
 import { clearPane, paneText, selectAllInPane } from "./terminalRegistry";
 import { useTerminals, type TerminalTab } from "@/stores/terminalsStore";
 import { toast } from "@/stores/toastStore";
 import { toastError } from "./errors";
+
+/** Open a new tab, even when a different shell is following this folder. */
+export async function openTerminalHere(sessionId: SessionId, path: string): Promise<void> {
+  if (sessionId === LOCAL_SESSION) {
+    await openLocalTerminal({ cwd: path });
+    return;
+  }
+  const command = directoryCommand(path, true);
+  if (!command) throw new Error("This folder name can't be sent to the terminal.");
+  useLayout.getState().setTerminalOpen(true);
+  useTerminals.getState().openTab(sessionId, command);
+}
 
 export function activeTerminalTab(): TerminalTab | null {
   const t = useTerminals.getState();

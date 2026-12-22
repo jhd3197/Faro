@@ -16,8 +16,7 @@ type Args = Record<string, any>;
 // Each open_terminal call gets a distinct id so split panes each render their
 // own transcript (Plan 11). The registry opens one PTY per pane.
 let terminalCounter = 0;
-// Terminals that have received input (see terminal_write).
-const echoed = new Set<string>();
+const shells = new Map<string, { line: string; cwd: string }>();
 /** Files the built-in editor has opened or saved, by path. */
 const editorFiles = new Map<string, { text: string; stamp: FileStamp }>();
 // Adjacent nanosecond timestamps would collide if converted to JS numbers.
@@ -365,25 +364,39 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
     // ---- terminal ----
     case "open_terminal": {
       const id = `term-${++terminalCounter}`;
+      shells.set(id, { line: "", cwd: "/var/www/api" });
       terminalCalls.push({ cmd, args: { ...a, terminalId: id } });
       // Push the canned transcript once the xterm is listening.
-      setTimeout(
-        () => emit("terminal://data", { terminalId: id, data: data.TERMINAL_TRANSCRIPT }),
-        120
-      );
+      emit("terminal://data", { terminalId: id, data: data.TERMINAL_TRANSCRIPT });
       return id;
     }
     case "terminal_write": {
       terminalCalls.push({ cmd, args: { ...a } });
-      // Echo keystrokes like a real PTY so typed commands and inserted
-      // snippets show up. The first write backs over the transcript's
-      // painted cursor; Enter starts a fresh prompt.
-      let out = echoed.has(a.terminalId) ? "" : "\b";
-      echoed.add(a.terminalId);
+      // Echo keystrokes and redraw a realistic prompt for simple cd commands.
+      const shell = shells.get(a.terminalId);
+      if (!shell) return null;
+      let out = "";
       for (const ch of String(a.data)) {
-        if (ch === "\r") out += "\r\n" + data.TERMINAL_PROMPT;
-        else if (ch === "\x7f") out += "\b \b";
-        else if (ch >= " " || ch === "\t") out += ch;
+        if (ch === "\r" || ch === "\n") {
+          const cd = /^cd (?:-- )?(.+)$/.exec(shell.line);
+          if (cd) {
+            const path = cd[1].replace(/^'|'$/g, "").replaceAll("'\\''", "'");
+            const parts = path.startsWith("/") ? [] : shell.cwd.split("/").filter(Boolean);
+            for (const segment of path.split("/")) {
+              if (segment === "..") parts.pop();
+              else if (segment && segment !== ".") parts.push(segment);
+            }
+            shell.cwd = "/" + parts.join("/");
+          }
+          shell.line = "";
+          out += "\r\n" + data.terminalPrompt(shell.cwd);
+        } else if (ch === "\x7f") {
+          shell.line = shell.line.slice(0, -1);
+          out += "\b \b";
+        } else if (ch >= " " || ch === "\t") {
+          shell.line += ch;
+          out += ch;
+        }
       }
       emit("terminal://data", { terminalId: a.terminalId, data: out });
       return null;
@@ -438,6 +451,7 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
     case "terminal_resize":
       return null;
     case "close_terminal":
+      shells.delete(a.terminalId);
       terminalCalls.push({ cmd, args: { ...a } });
       return null;
 

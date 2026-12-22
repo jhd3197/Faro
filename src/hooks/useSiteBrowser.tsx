@@ -33,8 +33,8 @@ export function useSiteBrowser(profile: ConnectionProfile | null, localPath?: st
   return {
     site, path, setPath,
     saveSite,
-    toolbar: <>
-      {site && <button onClick={() => setPath(site.path)} title={`Site home: ${site.path}`} aria-label="Site home"
+    toolbar: (navigate: (path: string) => void) => <>
+      {site && <button onClick={() => navigate(site.path)} title={`Site home: ${site.path}`} aria-label="Site home"
         className="flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-text-muted hover:bg-bg-hover hover:text-text"><House size={12} /> Site home</button>}
       <button onClick={() => saveSite(path)} title="Save this folder as a site" aria-label="Save as site"
         className="rounded p-1 text-text-muted hover:bg-bg-hover hover:text-text"><BookmarkPlus size={13} /></button>

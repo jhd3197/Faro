@@ -1,4 +1,4 @@
-import { openLocalTerminal } from "./localTerminal";
+import { openTerminalHere } from "./terminalActions";
 import { imageMime as viewableImageMime, looksEditable } from "./editorLang";
 import { useViewer } from "@/stores/viewerStore";
 import {
@@ -11,7 +11,6 @@ import {
 } from "@faro/file-ui";
 import { ipc } from "./ipc";
 import { useEditor } from "@/stores/editorStore";
-import { useTerminals } from "@/stores/terminalsStore";
 import { useLayout } from "@/stores/layoutStore";
 import { useDiskScan } from "@/stores/diskScanStore";
 import { useDiff } from "@/stores/diffStore";
@@ -19,11 +18,6 @@ import { useDedupe } from "@/stores/dedupeStore";
 import { useSearch } from "@/stores/searchStore";
 import { useSettings } from "@/stores/settingsStore";
 import { useToasts } from "@/stores/toastStore";
-
-// POSIX single-quote a path so a `cd` survives spaces / shell metacharacters.
-function shQuote(p: string): string {
-  return `'${p.replace(/'/g, `'\\''`)}'`;
-}
 
 // ---- Remote image previews (Plan 13 Phase 1) ----------------------------------
 // Raster formats the Rust `image` decoder handles without system libs. SVG/AVIF
@@ -201,15 +195,7 @@ export const tauriFileSystem: FileSystemAdapter = {
   chown: (sessionId, path, owner, group, recursive) =>
     ipc.chownPath(sessionId, path, owner, group, recursive),
 
-  // Reveal the terminal dock and open a fresh shell already cd'd into `path`.
-  openTerminal: async (sessionId, path) => {
-    if (sessionId === LOCAL_SESSION) {
-      await openLocalTerminal({ cwd: path });
-      return;
-    }
-    useLayout.getState().setTerminalOpen(true);
-    useTerminals.getState().openTab(sessionId, `cd ${shQuote(path)}\n`);
-  },
+  openTerminal: openTerminalHere,
 
   // Open the Disk Usage explorer and kick off a scan of `path`. The store owns
   // the scan lifecycle (progress events, cancel, drill-down); this just triggers it.
