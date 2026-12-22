@@ -17,7 +17,7 @@ cases = [
     ("onedrive", "FARO_ONEDRIVE_MOCK_URL", ["live_onedrive_roundtrip"]),
     ("box", "FARO_BOX_MOCK_URL", ["live_box_roundtrip"]),
     ("shopify", "FARO_SHOPIFY_MOCK_URL", ["live_shopify_roundtrip"]),
-    ("hubspot", "FARO_HUBSPOT_MOCK_URL", ["live_hubspot_roundtrip", "hubspot_missing_scope_degrades"]),
+    ("hubspot", "FARO_HUBSPOT_MOCK_URL", ["live_hubspot_roundtrip", "hubspot_missing_scope_degrades", "hubspot_personal_access_key"]),
     ("dynamics", "FARO_DYNAMICS_MOCK_URL", ["live_dynamics_roundtrip"]),
     ("http", "FARO_HTTP_URL", ["live_http_source"]),
     ("webdav", "FARO_WEBDAV_URL", ["live_webdav_roundtrip"]),

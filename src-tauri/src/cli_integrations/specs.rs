@@ -64,7 +64,8 @@ pub fn sign_in_args(id: &str, account: Option<&str>) -> Option<Vec<String>> {
         "doctl" => a(&["auth", "init"]),
         "hcloud" => a(&["context", "create", "faro"]),
         "render" => a(&["login"]),
-        "hs" => a(&["init"]),
+        // `hs init` is deprecated: it writes a config into the current folder.
+        "hs" => a(&["account", "auth"]),
         _ => None,
     }
 }

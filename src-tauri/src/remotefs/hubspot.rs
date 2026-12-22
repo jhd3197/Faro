@@ -1673,4 +1673,50 @@ mod tests {
         crate::credentials::delete_secret(&credential_key(&pid));
         eprintln!("hubspot_missing_scope_degrades: OK");
     }
+
+    /// A personal access key (what `hs account auth` asks for) connects
+    /// through the key exchange, survives its access token being revoked, and
+    /// a key HubSpot refuses fails with a message naming both credentials.
+    /// Same mock run as `live_hubspot_roundtrip` (`FARO_HUBSPOT_MOCK_URL`).
+    #[tokio::test]
+    #[ignore = "requires the HubSpot mock (FARO_HUBSPOT_MOCK_URL)"]
+    async fn hubspot_personal_access_key() {
+        use crate::profiles::ConnectionProfile;
+        use crate::session::hubspot::connect_with_secret;
+
+        let Ok(mock) = std::env::var("FARO_HUBSPOT_MOCK_URL") else {
+            eprintln!("skip: FARO_HUBSPOT_MOCK_URL unset");
+            return;
+        };
+        std::env::set_var("FARO_HUBSPOT_API_BASE", &mock);
+        let profile: ConnectionProfile = serde_json::from_value(serde_json::json!({
+            "id": "hubspot-personal-key-test", "name": "portal", "protocol": "hubspot",
+            "host": "", "port": 443, "username": "", "auth": { "kind": "password", "password": "" }
+        }))
+        .expect("profile");
+
+        // Pasted with a stray newline, as copied from a terminal.
+        let session = connect_with_secret(&profile, Some("personal-key\n".into()))
+            .await
+            .expect("connect");
+        let session = Arc::new(session);
+        assert_eq!(session.account_label().await.expect("label"), "HubSpot portal 987654321");
+        assert!(session.surfaces.files && session.surfaces.hubdb && session.surfaces.pages);
+
+        // Revoked mid-session: a read and an upload each get a fresh token.
+        let expire = || reqwest::Client::new().post(format!("{mock}/__expire")).send();
+        expire().await.expect("expire");
+        let fs = HubSpotFs::new(session.clone());
+        assert!(!fs.list_dir("/hubdb").await.expect("list after revoke").is_empty());
+        expire().await.expect("expire");
+        let css = "/design (draft)/themes/example/personal-key.css";
+        write_file(&session, css, b"a{}").await.expect("upload after revoke");
+        fs.delete(css, false).await.expect("clean up");
+
+        let Err(err) = connect_with_secret(&profile, Some("not-a-key".into())).await else {
+            panic!("a refused key must not connect");
+        };
+        assert!(err.to_string().contains("personal access key"), "{err}");
+        assert!(!err.to_string().contains("not-a-key"), "{err}");
+    }
 }

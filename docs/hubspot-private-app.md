@@ -6,6 +6,12 @@ granted the scopes for the surfaces you want to browse. Each scope unlocks
 its roots in Faro; any single one is enough to connect, and roots without
 their scope simply stay hidden.
 
+A **personal access key** — the one `hs account auth` asks for — works too.
+Get it at <https://app.hubspot.com/l/personal-access-key>, pick the same
+scopes when you generate it, and paste it in the same field. It acts as your
+HubSpot user. Faro doesn't read the HubSpot CLI's config, so signing in with
+the CLI alone doesn't fill it in.
+
 ## Setup
 
 1. In the HubSpot portal: **Settings → Integrations → Private Apps**.
@@ -79,12 +85,12 @@ site.
 
 ## Troubleshooting
 
-- **"HubSpot rejected the token (401)"** — the pasted value isn't a valid
-  private-app token. Private-app tokens start with `pat-`; old HubSpot API
-  keys (`hapikey`) were retired in November 2022 and no longer work.
+- **"HubSpot rejected the credential (401)"** — the pasted value is neither a
+  valid private-app token (they start with `pat-`) nor a valid personal access
+  key. Old HubSpot API keys (`hapikey`) were retired in November 2022 and no
+  longer work.
 - **A root is missing after connect, or entering it says it "needs the
   `…` scope"** — the app lacks that scope; enable it and reconnect.
-- **"The token is valid, but the private app has none of the scopes Faro
-  uses"** — none of the three scopes above are enabled.
+- **"The credential is valid, but it has none of the scopes Faro uses"** — none of the three scopes above are enabled.
 - **"… was not changed: …"** — a HubDB CSV or page JSON failed its check;
   the message names the row, column or property. Nothing was sent.

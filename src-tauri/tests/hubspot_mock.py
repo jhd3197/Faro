@@ -59,7 +59,13 @@ Endpoints (CMS Pages API v3; {c} = site-pages | landing-pages):
   POST   /cms/v3/pages/{c}/{id}/draft/push-live         400 unless published
 Test hooks (no auth): GET /__calls returns the HubDB batch bodies and page
 PATCH bodies received; POST /__reset restores the HubDB and pages state.
-Auth: API calls need `Authorization: Bearer pat-test`, else 401. The /cdn
+Auth: API calls need `Authorization: Bearer pat-test`, else 401.
+  POST   /localdevauth/v1/auth/refresh   trades the personal access key
+                                         `personal-key` for an access token;
+                                         any other key 401s. The key itself
+                                         is no bearer token (401).
+  POST   /__expire                       hook: revoke the tokens issued so far
+The /cdn
 paths are unauthenticated (they are the CDN, not the API).
 400 hook: PUT with a non-whitelisted extension fails with 400.
 429 hook: the first PUT whose path contains "rl429" fails once with
@@ -76,6 +82,10 @@ VALID_TOKEN = "pat-test"
 # A valid token whose private app lacks the `content` scope: every Source
 # Code API call 403s the way HubSpot's MISSING_SCOPES does.
 NO_CONTENT_TOKEN = "pat-no-content"
+# A personal access key only works through the exchange endpoint.
+PERSONAL_KEY = "personal-key"
+ISSUED = []  # access tokens the exchange handed out and /__expire hasn't revoked
+EXCHANGES = [0]
 
 ALLOWED_EXTS = ("css", "js", "json", "html", "txt", "md", "jpg", "jpeg", "png",
                 "gif", "map", "svg", "ttf", "woff", "woff2", "zip")
@@ -367,7 +377,7 @@ class Handler(BaseHTTPRequestHandler):
         return auth[len("Bearer "):] if auth.startswith("Bearer ") else ""
 
     def _authed(self):
-        if self._token() not in (VALID_TOKEN, NO_CONTENT_TOKEN):
+        if self._token() not in (VALID_TOKEN, NO_CONTENT_TOKEN, *ISSUED):
             self._send(401, {"status": "error", "message": "Unauthorized"})
             return False
         return True
@@ -835,6 +845,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/__reset":
             reset_state()
             return self._send(204)
+        if self.path == "/__expire":
+            ISSUED.clear()
+            return self._send(204)
+        if self.path == "/localdevauth/v1/auth/refresh":
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if json.loads(raw).get("encodedOAuthRefreshToken") != PERSONAL_KEY:
+                return self._send(401, {"status": "error",
+                                        "category": "INVALID_AUTHENTICATION"})
+            EXCHANGES[0] += 1
+            ISSUED.append(f"access-{EXCHANGES[0]}")
+            return self._send(200, {
+                "oauthAccessToken": ISSUED[-1], "hubId": 987654321,
+                "expiresAtMillis": int(time.time() * 1000) + 1800000})
         proute = self._pages_route()
         if proute is not None:
             if not self._authed() or self._scope_blocked():

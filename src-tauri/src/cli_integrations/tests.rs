@@ -224,6 +224,23 @@ fn hs_portal_table() {
     assert_eq!(parse::hs_accounts(&ran(true, "No accounts\n", "")).state, Some(CliState::SignedOut));
 }
 
+/// `hs accounts list` from 8.21.0: no borders, default named above the table.
+#[test]
+fn hs_portal_table_v8() {
+    let table = "Default Account\n  Source: C:\\Users\\me\\.hscli\\config.yml\n  Account: acme-sandbox [standard sandbox] (87654321)\n\nAccounts:\n  Name                               Account ID    Auth Type\n  Acme Prod [standard]               12345678      personalaccesskey\n  ↳ acme-sandbox [standard sandbox]  87654321      personalaccesskey\n  2026                               11112222      personalaccesskey\n";
+    assert_eq!(
+        parse::hs_portals(table),
+        vec![
+            ("12345678".into(), "Acme Prod [standard]".into(), false),
+            ("87654321".into(), "acme-sandbox [standard sandbox]".into(), true),
+            ("11112222".into(), "2026".into(), false),
+        ]
+    );
+    let c = parse::hs_accounts(&ran(true, table, ""));
+    assert_eq!(c.state, Some(CliState::Ready));
+    assert_eq!(c.accounts.iter().filter(|a| a.active).count(), 1);
+}
+
 #[test]
 fn version_parsers() {
     assert_eq!(specs::slash_version("aws-cli/2.15.30 Python/3.11.8 Windows/10 exe/AMD64").as_deref(), Some("2.15.30"));

@@ -5,12 +5,13 @@ use reqwest::{Client, Method, StatusCode};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// Keychain purpose prefix for a profile's HubSpot credential
-/// (`hubspot:{profile_id}` via `credentials.rs`) — a static private-app access
-/// token (`pat-…`). Never stored in `profiles.json`.
+/// (`hubspot:{profile_id}` via `credentials.rs`) — a private-app access token
+/// (`pat-…`) or a personal access key (what `hs account auth` asks for). Never
+/// stored in `profiles.json`.
 pub const HUBSPOT_SERVICE: &str = "hubspot";
 
 /// The fixed HubSpot API base (no `host` field on the profile — the portal
@@ -25,6 +26,14 @@ const MIN_INTERVAL: Duration = Duration::from_millis(100);
 /// How long a folder's metadata listing stays fresh (the `children` array is
 /// the whole directory listing, so fetch once per folder and reuse briefly).
 const METADATA_TTL: Duration = Duration::from_secs(30);
+
+/// Where a personal access key is traded for an access token — the call the
+/// `hs` CLI makes. The key itself is not a bearer token: HubSpot 401s it.
+const KEY_EXCHANGE_PATH: &str = "/localdevauth/v1/auth/refresh";
+
+/// Exchanged tokens last ~30 minutes; replace one this long before it expires.
+const TOKEN_MARGIN: Duration = Duration::from_secs(300);
+const TOKEN_MAX_LIFE: Duration = Duration::from_secs(30 * 60);
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key)
@@ -197,16 +206,41 @@ pub struct Surfaces {
     pub pages: bool,
 }
 
+/// How a session gets its bearer token.
+enum Auth {
+    /// A private-app access token (`pat-…`), sent as is.
+    Token(String),
+    /// A personal access key, traded for a short-lived access token. The lock
+    /// is held across the exchange so parallel requests share one.
+    PersonalKey {
+        key: String,
+        cache: tokio::sync::Mutex<Option<(String, Instant)>>,
+    },
+}
+
+/// An exchange response's access token and how long to keep it. The lifetime
+/// is bounded both ways, so a wrong local clock can neither keep a dead token
+/// nor force an exchange per request.
+fn exchanged_token(v: &Value, now_ms: i64) -> Option<(String, Duration)> {
+    let token = v.get("oauthAccessToken")?.as_str()?.to_string();
+    let left = v
+        .get("expiresAtMillis")
+        .and_then(|e| e.as_i64())
+        .map(|e| Duration::from_millis(e.saturating_sub(now_ms).max(0) as u64))
+        .unwrap_or(TOKEN_MAX_LIFE);
+    let life = left.clamp(TOKEN_MARGIN + Duration::from_secs(60), TOKEN_MAX_LIFE);
+    Some((token, life))
+}
+
 /// A live HubSpot connection. Stateless HTTP like the other cloud backends —
-/// every op is an independent request carrying the private-app token, paced by
+/// every op is an independent request carrying a bearer token, paced by
 /// a tiny throttle because HubSpot rate-limits hard (429 + `Retry-After`).
 pub struct HubSpotSession {
     pub id: String,
     pub profile: ConnectionProfile,
     pub client: Client,
     pub api_base: String,
-    /// Static private-app access token (`pat-…`), no OAuth dance.
-    token: String,
+    auth: Auth,
     /// Pacing: a token bucket of one refilled every 100 ms.
     throttle: HttpThrottle,
     /// The connection label, resolved at connect (portal id when fetchable).
@@ -225,10 +259,81 @@ pub struct HubSpotSession {
 }
 
 impl HubSpotSession {
+    /// The bearer token for one request.
+    async fn token(&self) -> Result<String> {
+        let (key, cache) = match &self.auth {
+            Auth::Token(t) => return Ok(t.clone()),
+            Auth::PersonalKey { key, cache } => (key, cache),
+        };
+        let mut cached = cache.lock().await;
+        if let Some((token, expires)) = cached.as_ref() {
+            if Instant::now() + TOKEN_MARGIN < *expires {
+                return Ok(token.clone());
+            }
+        }
+        let (token, life) = self.exchange_key(key).await?.ok_or_else(|| {
+            anyhow!(
+                "HubSpot no longer accepts this personal access key. Generate a new one at \
+                 app.hubspot.com/l/personal-access-key and paste it in the connection editor."
+            )
+        })?;
+        *cached = Some((token.clone(), Instant::now() + life));
+        Ok(token)
+    }
+
+    /// Trade a personal access key for an access token; `None` when HubSpot
+    /// refuses the key.
+    async fn exchange_key(&self, key: &str) -> Result<Option<(String, Duration)>> {
+        let url = format!("{}{KEY_EXCHANGE_PATH}", self.api_base);
+        let body = serde_json::json!({ "encodedOAuthRefreshToken": key });
+        let resp = send_retried(&self.throttle, "hubspot key exchange", || {
+            let request = self.client.post(&url).json(&body);
+            async move { Ok(request) }
+        })
+        .await?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 400 | 401 | 403) {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(anyhow!("hubspot key exchange failed ({})", status.as_u16()));
+        }
+        let v: Value = resp.json().await.context("parse hubspot key exchange")?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        exchanged_token(&v, now_ms)
+            .map(Some)
+            .ok_or_else(|| anyhow!("hubspot key exchange returned no access token"))
+    }
+
+    /// After a 401: drop an exchanged token so the next request gets a fresh
+    /// one. False for a static token, where a retry can't help.
+    async fn drop_token(&self) -> bool {
+        match &self.auth {
+            Auth::Token(_) => false,
+            Auth::PersonalKey { cache, .. } => cache.lock().await.take().is_some(),
+        }
+    }
+
     /// Send a HubSpot API request (`Authorization: Bearer` auth), pacing every
-    /// call, honoring `Retry-After` on 429, and backing off on 5xx. `path` may
-    /// be an API path (`/cms/v3/…`) or an absolute URL.
+    /// call, honoring `Retry-After` on 429, and backing off on 5xx. An
+    /// exchanged token that 401s is replaced once. `path` may be an API path
+    /// (`/cms/v3/…`) or an absolute URL.
     pub async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<reqwest::Response> {
+        let resp = self.send_once(method.clone(), path, body).await?;
+        if resp.status() == StatusCode::UNAUTHORIZED && self.drop_token().await {
+            return self.send_once(method, path, body).await;
+        }
+        Ok(resp)
+    }
+
+    async fn send_once(
         &self,
         method: Method,
         path: &str,
@@ -245,7 +350,8 @@ impl HubSpotSession {
             let method = method.clone();
             let body = body.clone();
             async move {
-                let mut rb = self.client.request(method, &url).bearer_auth(&self.token);
+                let token = self.token().await?;
+                let mut rb = self.client.request(method, &url).bearer_auth(token);
                 if let Some(b) = &body {
                     rb = rb.json(b);
                 }
@@ -279,6 +385,25 @@ impl HubSpotSession {
         file_name: &str,
         data: &[u8],
     ) -> Result<reqwest::Response> {
+        let resp = self
+            .send_multipart_once(method.clone(), path, fields.clone(), file_name, data)
+            .await?;
+        if resp.status() == StatusCode::UNAUTHORIZED && self.drop_token().await {
+            return self
+                .send_multipart_once(method, path, fields, file_name, data)
+                .await;
+        }
+        Ok(resp)
+    }
+
+    async fn send_multipart_once(
+        &self,
+        method: Method,
+        path: &str,
+        fields: Vec<(String, String)>,
+        file_name: &str,
+        data: &[u8],
+    ) -> Result<reqwest::Response> {
         let url = format!("{}{path}", self.api_base);
         let file_name = file_name.to_string();
         let data = Arc::new(data.to_vec());
@@ -289,6 +414,7 @@ impl HubSpotSession {
             let file_name = file_name.clone();
             let data = data.clone();
             async move {
+                let token = self.token().await?;
                 let part =
                     reqwest::multipart::Part::bytes(data.as_ref().clone()).file_name(file_name);
                 let mut form = reqwest::multipart::Form::new().part("file", part);
@@ -298,7 +424,7 @@ impl HubSpotSession {
                 Ok(self
                     .client
                     .request(method, &url)
-                    .bearer_auth(&self.token)
+                    .bearer_auth(token)
                     .multipart(form))
             }
         })
@@ -1087,11 +1213,12 @@ pub(crate) async fn connect_with_secret(
     token: Option<String>,
 ) -> Result<HubSpotSession> {
     let token = token
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             anyhow!(
                 "This HubSpot connection has no saved credential. Open it in the connection \
-                 editor and paste a private-app access token (pat-…)."
+                 editor and paste a private-app token (pat-…) or a personal access key."
             )
         })?;
 
@@ -1107,7 +1234,7 @@ pub(crate) async fn connect_with_secret(
         profile: profile.clone(),
         client,
         api_base: env_or("FARO_HUBSPOT_API_BASE", API_BASE),
-        token,
+        auth: Auth::Token(token.clone()),
         throttle: HttpThrottle::new(MIN_INTERVAL),
         label: "HubSpot".to_string(),
         surfaces: Surfaces::default(),
@@ -1117,6 +1244,18 @@ pub(crate) async fn connect_with_secret(
         pages_listings: StdMutex::new(HashMap::new()),
     };
 
+    // Anything but a `pat-…` token should be a personal access key. One that
+    // HubSpot refuses to exchange stays a plain bearer token, and the probe
+    // below reports it.
+    if !token.starts_with("pat-") {
+        if let Some((access, life)) = session.exchange_key(&token).await? {
+            session.auth = Auth::PersonalKey {
+                key: token,
+                cache: tokio::sync::Mutex::new(Some((access, Instant::now() + life))),
+            };
+        }
+    }
+
     // Token validity + label in one call.
     let resp = session
         .send(Method::GET, "/account-info/v3/details", None)
@@ -1124,8 +1263,9 @@ pub(crate) async fn connect_with_secret(
     let status = resp.status();
     if status == StatusCode::UNAUTHORIZED {
         return Err(anyhow!(
-            "HubSpot rejected the token (401). Check the private-app access token (pat-…) — \
-             Settings → Integrations → Private Apps → your app → Show token."
+            "HubSpot rejected the credential (401). Paste a private-app token (pat-…, from \
+             Settings → Integrations → Private Apps → your app → Show token) or a personal \
+             access key (from app.hubspot.com/l/personal-access-key)."
         ));
     }
     if status.is_success() {
@@ -1148,9 +1288,9 @@ pub(crate) async fn connect_with_secret(
     let s = session.surfaces;
     if !s.design && !s.files && !s.hubdb && !s.pages {
         return Err(anyhow!(
-            "The token is valid, but the private app has none of the scopes Faro uses. Enable \
-             at least one in the app's settings — `content` (Design Manager files and pages), \
-             `files` (File Manager), or `hubdb` (HubDB tables) — then reconnect."
+            "The credential is valid, but it has none of the scopes Faro uses. Enable at least \
+             one on the private app or personal access key — `content` (Design Manager files \
+             and pages), `files` (File Manager), or `hubdb` (HubDB tables) — then reconnect."
         ));
     }
     Ok(session)
@@ -1164,7 +1304,8 @@ async fn probe_surface(session: &HubSpotSession, path: &str) -> Result<bool> {
     let status = resp.status();
     if status == StatusCode::UNAUTHORIZED {
         return Err(anyhow!(
-            "HubSpot rejected the token (401). Check the private-app access token (pat-…)."
+            "HubSpot rejected the credential (401). Check the private-app token or personal \
+             access key."
         ));
     }
     Ok(status.is_success())
@@ -1618,4 +1759,22 @@ fn urlenc_path(path: &str) -> String {
         .map(|seg| utf8_percent_encode(seg, NON_ALPHANUMERIC).to_string())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exchanged_token_lifetime_is_bounded() {
+        let at = |ms: i64| serde_json::json!({ "oauthAccessToken": "t", "expiresAtMillis": ms });
+        let now = 1_700_000_000_000;
+        let life = |ms: i64| exchanged_token(&at(ms), now).expect("token").1;
+
+        assert_eq!(life(now + 20 * 60_000), Duration::from_secs(20 * 60));
+        // A local clock hours off, either way, still leaves a usable token.
+        assert_eq!(life(now - 3_600_000), TOKEN_MARGIN + Duration::from_secs(60));
+        assert_eq!(life(now + 36_000_000), TOKEN_MAX_LIFE);
+        assert!(exchanged_token(&serde_json::json!({ "hubId": 1 }), now).is_none());
+    }
 }
