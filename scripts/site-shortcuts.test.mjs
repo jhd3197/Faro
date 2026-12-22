@@ -63,6 +63,7 @@ test('site shortcuts reuse connections and preserve independent navigation', { t
       await nameSite('Media library');
       const state = await snapshot();
       assert.deepEqual(state.sites.map(s => s.path), ['/var/www/api', '/var/www/api/uploads']);
+      assert.ok(state.sites.every(s => !s.initialLocalPath), 'single-pane saves do not capture a hidden local folder');
       assert.equal(state.sessions.length, 1);
       assert.equal(state.calls.length, 1);
     });
@@ -140,6 +141,61 @@ test('site shortcuts reuse connections and preserve independent navigation', { t
       await clickAria('Open site API website');
       await page.waitForSelector('[aria-label="API website directory listing"]');
       assert.equal((await snapshot()).sessions.length, 1);
+    });
+
+    await t.test('saving a split view restores both folders on the first visit after restart', async () => {
+      const local = '[data-file-pane="local"]';
+      const remote = '[data-file-pane="remote"]';
+      await page.evaluate(() => {
+        const { useSettings, useSites } = window.siteTest;
+        useSettings.getState().setBrowserLayout('dual');
+        const sites = useSites.getState();
+        sites.navigateLocal('p-api', sites.activeByProfile['p-api'], '/local/project');
+        sites.navigate('p-api', '/var/www/api/project');
+      });
+      await page.waitForSelector(local + '[data-file-path="/local/project"]');
+      await page.waitForSelector(remote + '[data-file-path="/var/www/api/project"]');
+      await clickAria('Save as site');
+      await page.waitForSelector('[role="dialog"] input:focus');
+      const text = await page.$eval('[role="dialog"]', e => e.textContent);
+      assert.ok(text.includes('/local/project') && text.includes('/var/www/api/project'));
+
+      // Navigation after opening the dialog must not replace either folder.
+      await page.evaluate(() => {
+        const sites = window.siteTest.useSites.getState();
+        sites.navigateLocal('p-api', sites.activeByProfile['p-api'], '/local/other');
+        sites.navigate('p-api', '/remote/other');
+        window.siteTest.failSave = true;
+      });
+      await clickText('Save site');
+      await page.waitForSelector('[role="dialog"] [role="alert"]');
+      assert.equal((await snapshot()).sites.length, 1);
+      await page.evaluate(() => { window.siteTest.failSave = false; });
+      await clickText('Save site');
+      await waitSite('project');
+      await page.evaluate(async () => {
+        const sites = window.siteTest.useSites.getState();
+        const { id, profileId, path } = sites.sites.find(s => s.name === 'project');
+        await sites.save({ id, profileId, path, name: 'Renamed project' });
+      });
+      await page.reload();
+      await waitSite('Renamed project');
+      await page.evaluate(() => {
+        const { useConnections, useSettings } = window.siteTest;
+        useConnections.setState(s => ({ profiles: s.profiles.map(p => ({ ...p, defaultLocalPath: '/local/default' })) }));
+        useSettings.getState().setBrowserLayout('dual');
+      });
+      await clickAria('Open site Renamed project');
+      await page.waitForSelector(remote + '[data-file-path="/var/www/api/project"]');
+      assert.equal(await page.$eval(local, el => el.dataset.filePath), '/local/project');
+      await page.evaluate(() => {
+        const sites = window.siteTest.useSites.getState();
+        sites.navigateLocal('p-api', sites.activeByProfile['p-api'], '/local/newer');
+      });
+      await clickAria('Open site API website');
+      await page.waitForSelector(local + '[data-file-path="/local/other"]');
+      await clickAria('Open site Renamed project');
+      await page.waitForSelector(local + '[data-file-path="/local/newer"]');
     });
 
     await t.test('collapsed rail exposes sites on hover and parent deletion removes shortcuts', async () => {

@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{mpsc, Mutex};
 
-use crate::sync::{SyncDirection, SyncPlan, SyncStrategy};
+use crate::sync::{SyncDirection, SyncOrigin, SyncPlan, SyncStrategy};
 use crate::transfer::TransferStatus;
 use crate::AppState;
 #[path = "foldersync_twoway.rs"]
@@ -164,6 +164,7 @@ pub struct PairView {
     #[serde(flatten)]
     pair: SyncPair,
     running: bool,
+    worker_id: Option<uuid::Uuid>,
     state: PairState,
     in_flight: u32,
     last_synced: Option<i64>,
@@ -174,6 +175,8 @@ pub struct PairView {
 // ---------- running task handle ----------
 
 struct Running {
+    /// New on every start, including edits and re-enabling a saved pair.
+    worker_id: uuid::Uuid,
     task: tauri::async_runtime::JoinHandle<()>,
     /// Manual/`notify` reconcile trigger. Dropping every clone ends the loop.
     trigger: mpsc::UnboundedSender<()>,
@@ -256,12 +259,13 @@ impl FolderSync {
         let running = self.running.lock().await;
         let mut out = Vec::with_capacity(pairs.len());
         for pair in pairs {
-            let (is_running, rt) = match running.get(&pair.id) {
-                Some(r) => (true, r.status.lock().await.clone()),
-                None => (false, RuntimeStatus::default()),
+            let (worker_id, rt) = match running.get(&pair.id) {
+                Some(r) => (Some(r.worker_id), r.status.lock().await.clone()),
+                None => (None, RuntimeStatus::default()),
             };
             out.push(PairView {
-                running: is_running,
+                running: worker_id.is_some(),
+                worker_id,
                 state: rt.state,
                 in_flight: rt.in_flight,
                 last_synced: rt.last_synced,
@@ -346,11 +350,16 @@ impl FolderSync {
     }
 
     /// Fire an immediate reconcile for a running pair.
-    pub async fn sync_now(&self, id: &str) -> Result<()> {
+    pub async fn sync_now(&self, id: &str, expected_worker: Option<uuid::Uuid>) -> Result<()> {
         let running = self.running.lock().await;
         match running.get(id) {
             Some(r) => {
-                let _ = r.trigger.send(());
+                // The pair can be edited after the queue offered Re-plan sync.
+                anyhow::ensure!(
+                    expected_worker.is_none_or(|worker| worker == r.worker_id),
+                    "This sync pair changed. Review its settings before syncing again."
+                );
+                r.trigger.send(()).context("sync worker has stopped")?;
                 Ok(())
             }
             None => anyhow::bail!("sync pair is not enabled"),
@@ -396,6 +405,8 @@ impl FolderSync {
 
         let task_app = app.clone();
         let task_pair = pair.clone();
+        let worker_id = uuid::Uuid::new_v4();
+        let origin = SyncOrigin::Pair { pair_id: pair.id.clone(), worker_id };
         let task_status = status.clone();
         let poll = Duration::from_secs(pair.poll_interval_secs.max(1));
         let task = tauri::async_runtime::spawn(async move {
@@ -420,13 +431,13 @@ impl FolderSync {
                     }
                 }
                 pending = false;
-                reconcile(&task_app, &task_pair, &task_status, &mut session_id).await;
+                reconcile(&task_app, &task_pair, &origin, &task_status, &mut session_id).await;
             }
         });
 
         running.insert(
             pair.id.clone(),
-            Running { task, trigger, _watcher: watcher, status },
+            Running { worker_id, task, trigger, _watcher: watcher, status },
         );
         Ok(())
     }
@@ -456,6 +467,7 @@ fn make_watcher(
 async fn reconcile(
     app: &AppHandle,
     pair: &SyncPair,
+    origin: &SyncOrigin,
     status: &Arc<Mutex<RuntimeStatus>>,
     session_id: &mut Option<String>,
 ) {
@@ -467,7 +479,7 @@ async fn reconcile(
         current.last_error = None;
     }
     let _ = app.emit("foldersync://changed", ());
-    let result = reconcile_inner(app, &state, pair, session_id, status).await;
+    let result = reconcile_inner(app, &state, pair, origin, session_id, status).await;
     if let Err(e) = &result {
         // Reconnect on the next pass. Keep the previous success time.
         *session_id = None;
@@ -503,6 +515,7 @@ async fn reconcile_inner(
     app: &AppHandle,
     state: &AppState,
     pair: &SyncPair,
+    origin: &SyncOrigin,
     session_id: &mut Option<String>,
     status: &Mutex<RuntimeStatus>,
 ) -> Result<Option<String>> {
@@ -525,7 +538,7 @@ async fn reconcile_inner(
     crate::sync::journal::recover(local_fs.as_ref(), "local", &pair.local_root).await?;
     crate::sync::journal::recover(remote_fs.as_ref(), &crate::sync::recovery::destination_key(session.profile(), false), &pair.remote_root).await?;
 
-    if pair.two_way { return twoway_runtime::reconcile(app, state, pair, session).await; }
+    if pair.two_way { return twoway_runtime::reconcile(app, state, pair, origin, session).await; }
 
     // The index tracks the *source* side (authoritative for one-way sync); its
     // change signal comes from that backend's capabilities.
@@ -565,7 +578,7 @@ async fn reconcile_inner(
     let copies: Vec<String> = plan.copies.iter().map(|c| c.relative.clone()).collect();
     status.lock().await.state = PairState::Syncing;
     let _ = app.emit("foldersync://changed", ());
-    let ids = crate::commands::execute_sync_plan(session, plan, &state.transfers, app)
+    let ids = crate::commands::execute_sync_plan(session, plan, Some(origin), &state.transfers, app)
         .await
         .context("executing sync")?;
 
@@ -879,6 +892,38 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    #[tokio::test]
+    async fn replan_cannot_trigger_a_reconfigured_pair_even_if_the_id_is_reused() {
+        let pair = pair(&[], 100);
+        let id = pair.id.clone();
+        let worker_id = uuid::Uuid::new_v4();
+        let (trigger, mut requests) = super::mpsc::unbounded_channel();
+        let worker = super::Running {
+            worker_id,
+            task: tauri::async_runtime::spawn(async {}),
+            trigger,
+            _watcher: None,
+            status: super::Arc::new(Mutex::new(RuntimeStatus::default())),
+        };
+        let sync = FolderSync {
+            settings_path: PathBuf::new(),
+            settings: Mutex::new(Settings { pairs: vec![pair] }),
+            running: Mutex::new(HashMap::from([(id.clone(), worker)])),
+        };
+        let view = sync.views().await.pop().unwrap();
+        assert_eq!(view.worker_id, Some(worker_id));
+        let origin = super::SyncOrigin::Pair { pair_id: id.clone(), worker_id };
+        assert_eq!(serde_json::to_value(origin).unwrap(),
+            serde_json::json!({ "kind": "pair", "pairId": id, "workerId": worker_id }));
+
+        assert!(sync.sync_now(&id, Some(uuid::Uuid::new_v4())).await.is_err());
+        assert!(requests.try_recv().is_err(), "a stale re-plan must not signal the new worker");
+        sync.sync_now(&id, Some(worker_id)).await.unwrap();
+        requests.try_recv().unwrap();
+        sync.sync_now(&id, None).await.unwrap();
+        requests.try_recv().unwrap();
+    }
+
     /// The setup form stays open when its save fails, so the second try must
     /// not find a pair the first one left behind.
     #[tokio::test]
@@ -1186,8 +1231,9 @@ pub async fn foldersync_set_enabled(
 #[tauri::command]
 pub async fn foldersync_sync_now(
     id: String,
+    worker_id: Option<uuid::Uuid>,
     state: State<'_, AppState>,
 ) -> Result<Vec<PairView>, String> {
-    state.foldersync.sync_now(&id).await.map_err(err)?;
+    state.foldersync.sync_now(&id, worker_id).await.map_err(err)?;
     Ok(state.foldersync.views().await)
 }

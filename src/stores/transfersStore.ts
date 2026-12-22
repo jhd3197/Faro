@@ -15,7 +15,7 @@ import { baseName } from "@/lib/format";
 import { messageOf } from "@/lib/errors";
 import { SETTINGS_ENTRY_POINTS } from "@/lib/settingsNav";
 import { expandTransferIds, handedOver } from "@/lib/transferSummary";
-import { uploadOutcome } from "@/lib/uploadOutcome";
+import { uploadResult } from "@/lib/uploadOutcome";
 import {
   LOCAL_SESSION,
   type SessionId,
@@ -49,10 +49,15 @@ export function toTransferItem(e: {
   };
 }
 
+type BatchItem = TransferItem & { fingerprint?: string; files?: number; directories?: number };
+
 export interface UploadReport {
   id: string;
   sessionId: string;
-  retryItems: TransferItem[];
+  /** Before preparation, the original selection. Afterward only the items
+   *  that could not start, with their original inventory fingerprints. */
+  retryItems: BatchItem[];
+  inventoryReady: boolean;
   publication?: { stagedPath: string; finalPath: string };
   directoryPaths: string[];
   validation: "waiting" | "checking" | "done" | "error";
@@ -64,6 +69,9 @@ export interface UploadReport {
   transferIds: string[];
   errors: string[];
   skipped: number;
+  skippedFolders?: number;
+  /** Keep the outcome, but no path, error text or retry action, after row dismissal. */
+  dismissed?: Record<string, Pick<Transfer, "status" | "transferred">>;
   canceled: boolean;
   preparing: boolean;
 }
@@ -72,6 +80,7 @@ interface TransfersState {
   uploadReports: UploadReport[];
   uploadReportsOpen: boolean;
   setUploadReportsOpen: (open: boolean) => void;
+  startPendingUploads: (reportId: string) => Promise<void>;
   validateUploads: () => Promise<void>;
   byId: Record<string, Transfer>;
   /** Why the last action on a row was refused, shown on that row. */
@@ -164,11 +173,11 @@ async function runBatch(
   destSessionId: SessionId,
   destDir: string,
   side: "local" | "remote",
-  items: TransferItem[],
-  start: (item: TransferItem, policy: OverwritePolicy) => Promise<unknown>
-): Promise<{ errors: string[]; skipped: number; canceled: boolean }> {
-  const outcome = { errors: [] as string[], skipped: 0, canceled: false };
-  const launch = async (item: TransferItem, policy: OverwritePolicy) => {
+  items: BatchItem[],
+  start: (item: BatchItem, policy: OverwritePolicy) => Promise<unknown>
+) {
+  const outcome = { errors: [] as string[], skipped: 0, skippedFolders: 0, canceled: false };
+  const launch = async (item: BatchItem, policy: OverwritePolicy) => {
     try { await start(item, policy); }
     catch (error) {
       const message = `${item.path}: ${String(error)}`;
@@ -244,7 +253,13 @@ async function runBatch(
         outcome.canceled = true;
         break;
       }
-      if (decision.action === "skip") { outcome.skipped++; continue; }
+      if (decision.action === "skip") {
+        // A folder skipped at the prompt never creates queue rows. Use the
+        // inventory for both counts, including folders with no files.
+        outcome.skipped += item.files ?? (item.kind === "file" ? 1 : 0);
+        outcome.skippedFolders += item.directories ?? (item.kind === "directory" ? 1 : 0);
+        continue;
+      }
       policy = actionToPolicy(decision.action);
     }
 
@@ -266,17 +281,32 @@ let batch = { key: 0, files: 0 };
 
 const isActive = (t: Transfer) => t.status === "transferring" || t.status === "queued";
 
+// The engine can emit a row before returning its ID, both at startup and
+// when a folder stream falls back to per-file transfers.
+function awaitingIds(report: UploadReport, byId: Record<string, Transfer>) {
+  return report.preparing || report.transferIds.some(id => {
+    const row = byId[id];
+    return row?.recovery === "perFile" && !row.replacedBy;
+  });
+}
+
 export const useTransfers = create<TransfersState>((set, get) => ({
   uploadReports: [],
   uploadReportsOpen: true,
   setUploadReportsOpen: (open) => set({ uploadReportsOpen: open }),
   validateUploads: async () => {
     for (const report of get().uploadReports) {
-      if (report.preparing || report.validation !== "waiting" || report.errors.length || report.canceled || report.skipped) continue;
-      const rows = expandTransferIds(report.transferIds, get().byId).map((id) => get().byId[id]);
+      if (!report.inventoryReady || report.preparing || report.retryItems.length || report.validation !== "waiting" ||
+          report.errors.length || report.canceled || report.skipped || report.skippedFolders) continue;
+      const ids = expandTransferIds(report.transferIds, get().byId);
+      if (report.dismissed && ids.some(id => report.dismissed?.[id])) continue;
+      const rows = ids.map(id => get().byId[id]);
       // A folder sent as one stream is a single row carrying many files.
       const carried = rows.reduce((n, t) => n + (t?.files ?? 1), 0);
       if (carried !== report.files || rows.some((t) => t?.status !== "done")) continue;
+      // A concurrent validation may have claimed another report while we
+      // awaited the preceding one. Never publish the same stage twice.
+      if (!get().uploadReports.includes(report)) continue;
       const update = (patch: Partial<UploadReport>) => set((s) => ({ uploadReports:
         s.uploadReports.map((r) => r.id === report.id ? { ...r, ...patch } : r) }));
       update({ validation: "checking" });
@@ -422,48 +452,67 @@ export const useTransfers = create<TransfersState>((set, get) => ({
   },
 
   enqueueUploads: async (sessionId, items, remoteDir, staged = false) => {
+    if (!items.length) return;
+    const id = crypto.randomUUID();
+    const parent = remoteDir.replace(/\/$/, "");
+    // Retain the publication intent even if inventory or mkdir fails.
+    const publication = staged ? { stagedPath: `${parent}/.faro-staging-${id}`, finalPath: `${parent}/release-${id}` } : undefined;
     const report: UploadReport = {
-      id: crypto.randomUUID(), sessionId, retryItems: [], directoryPaths: [], validation: "waiting",
-      destination: remoteDir, files: 0, directories: 0,
+      id, sessionId, retryItems: items, publication, directoryPaths: [], validation: "waiting",
+      destination: publication ? `${publication.stagedPath} → ${publication.finalPath}` : remoteDir,
+      files: 0, directories: 0,
       verifiedDirectories: 0, bytes: 0, transferIds: [], errors: [], skipped: 0,
-      canceled: false, preparing: true,
+      canceled: false, preparing: false, inventoryReady: false,
     };
-    const publish = () => set((s) => ({ uploadReports:
-      [...s.uploadReports.filter((r) => r.id !== report.id), { ...report,
-        transferIds: [...report.transferIds], errors: [...report.errors] }] }));
-    publish();
+    set((s) => ({ uploadReports: [...s.uploadReports, report] }));
     // Same rule as the queue: results open by themselves only when the setting
     // allows it, and what the user already opened or hid stays that way.
     if (useSettings.getState().autoOpenTransferPanel) set({ panelOpen: true, uploadReportsOpen: true });
     else if (!get().panelOpen) set({ uploadReportsOpen: false });
+    await get().startPendingUploads(id);
+  },
+
+  startPendingUploads: async (id) => {
+    const previous = get().uploadReports.find((r) => r.id === id);
+    if (!previous?.retryItems.length || previous.preparing || previous.validation !== "waiting") return;
+    const { sessionId, publication, retryItems: items } = previous;
+    const remoteDir = publication?.stagedPath ?? previous.destination;
+    const report: UploadReport = {
+      ...previous, preparing: true, retryItems: [], errors: [], transferIds: [...previous.transferIds],
+    };
+    const publish = () => set((s) => ({ uploadReports: s.uploadReports.map((r) => r.id !== id ? r : {
+      ...report, dismissed: r.dismissed, transferIds: [...report.transferIds],
+      retryItems: [...report.retryItems], errors: [...report.errors],
+    }) }));
+    publish();
     try {
-      const inventory = await inspectUploadPaths(items.map((item) => item.path));
-      if (staged) {
-        const caps = await ipc.capabilities(sessionId);
-        if (!caps.hasDirectories || !caps.canRename) throw new Error("This server cannot publish a staged directory");
-        const parent = remoteDir.replace(/\/$/, "");
-        const stagedPath = `${parent}/.faro-staging-${report.id}`;
-        const finalPath = `${parent}/release-${report.id}`;
-        await ipc.createDirectory(sessionId, stagedPath);
-        report.publication = { stagedPath, finalPath };
-        remoteDir = stagedPath;
-        report.destination = `${stagedPath} → ${finalPath}`;
+      let pending = items;
+      if (!report.inventoryReady) {
+        const inventory = await inspectUploadPaths(items.map((item) => item.path));
+        if (publication) {
+          const caps = await ipc.capabilities(sessionId);
+          if (!caps.hasDirectories || !caps.canRename) throw new Error("This server cannot publish a staged directory");
+          await ipc.createDirectory(sessionId, publication.stagedPath);
+        }
+        report.files = inventory.reduce((n, i) => n + i.files, 0);
+        report.directories = inventory.reduce((n, i) => n + i.directories, 0);
+        report.directoryPaths = inventory.flatMap((i) => i.directoryPaths.map((relative) =>
+          `${remoteDir.replace(/\/$/, "")}/${relative}`));
+        report.bytes = inventory.reduce((n, i) => n + i.size, 0);
+        report.inventoryReady = true;
+        pending = inventory;
+        publish();
       }
-      report.files = inventory.reduce((n, i) => n + i.files, 0);
-      report.directories = inventory.reduce((n, i) => n + i.directories, 0);
-      report.directoryPaths = inventory.flatMap((i) => i.directoryPaths.map((relative) =>
-        `${remoteDir.replace(/\/$/, "")}/${relative}`));
-      report.bytes = inventory.reduce((n, i) => n + i.size, 0);
-      publish();
-      const result = await runBatch(sessionId, remoteDir, "remote", inventory, async (item, policy) => {
+      // Continue the same batch. Already queued files still count toward its
+      // full validation, and the backend checks each retry's fingerprint.
+      const result = await runBatch(sessionId, remoteDir, "remote", pending, async (item, policy) => {
         try {
-          const fingerprint = inventory.find((entry) => entry.path === item.path)!.fingerprint;
           if (item.kind === "directory") {
-            const ids = await ipc.startDirectoryUpload(sessionId, item.path, remoteDir, policy, fingerprint);
+            const ids = await ipc.startDirectoryUpload(sessionId, item.path, remoteDir, policy, item.fingerprint);
             report.transferIds.push(...ids);
             // Final directory counts are validated after every file is done.
           } else {
-            report.transferIds.push(await ipc.startUpload(sessionId, item.path, remoteDir, policy, fingerprint));
+            report.transferIds.push(await ipc.startUpload(sessionId, item.path, remoteDir, policy, item.fingerprint));
           }
           publish();
         } catch (error) {
@@ -472,10 +521,11 @@ export const useTransfers = create<TransfersState>((set, get) => ({
         }
       });
       report.errors.push(...result.errors);
-      report.skipped = result.skipped;
-      report.canceled = result.canceled;
+      report.skipped += result.skipped;
+      report.skippedFolders = (report.skippedFolders ?? 0) + result.skippedFolders;
+      report.canceled ||= result.canceled;
     } catch (error) {
-      if (!report.transferIds.length) report.retryItems = items;
+      if (!report.inventoryReady) report.retryItems = items;
       report.errors.push(String(error));
       toast.error("Upload incomplete", String(error), undefined, { id: `upload:${report.id}`, detail: String(error) });
     } finally {
@@ -512,17 +562,37 @@ export const useTransfers = create<TransfersState>((set, get) => ({
     // A result goes together with its rows, and only once nothing in it needs
     // attention: a report missing some of its rows could never settle.
     const uploadReports = s.uploadReports.filter((r) => {
-      const o = uploadOutcome(r, expandTransferIds(r.transferIds, s.byId).map((id) => s.byId[id]));
-      return o.pending || o.failed > 0 || r.errors.length > 0;
+      const { pending, rows } = uploadResult(r, s.byId);
+      return pending || rows.some(t => t?.status === "error") || r.errors.length > 0;
     });
     const needed = new Set(uploadReports.flatMap((r) => [...r.transferIds, ...expandTransferIds(r.transferIds, s.byId)]));
+    // Keep unassigned upload rows until all in-flight start calls return.
+    if (uploadReports.some(r => awaitingIds(r, s.byId))) {
+      const assigned = new Set(s.uploadReports.flatMap(r => [...r.transferIds, ...expandTransferIds(r.transferIds, s.byId)]));
+      for (const t of Object.values(s.byId)) {
+        if (t.kind === "upload" && !assigned.has(t.id)) needed.add(t.id);
+      }
+    }
     // Paused rows are still in flight, and a failure waits for a decision.
     forgetRows((t) => !needed.has(t.id) &&
       (["done", "skipped", "canceled"].includes(t.status) || handedOver(t)));
     set({ uploadReports });
   },
 
-  dismiss: (id) => forgetRows((t) => t.id === id && (t.status === "error" || t.status === "canceled")),
+  dismiss: (id) => {
+    const { byId, uploadReports } = get();
+    const row = byId[id];
+    if (!row || (row.status !== "error" && row.status !== "canceled") || row.recovery === "perFile") return;
+    if (row.kind === "upload") {
+      const result = { status: row.status, transferred: row.transferred };
+      set({ uploadReports: uploadReports.map(report => {
+        // Only IDs that end up in this report will contribute to its tally.
+        if (!awaitingIds(report, byId) && !expandTransferIds(report.transferIds, byId).includes(id)) return report;
+        return { ...report, dismissed: { ...report.dismissed, [id]: result } };
+      }) });
+    }
+    forgetRows(t => t.id === id);
+  },
 
   dismissReport: (id) => {
     const s = get();

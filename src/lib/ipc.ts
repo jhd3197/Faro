@@ -935,8 +935,8 @@ export const ipc = {
     invoke<PairView[]>("foldersync_remove", { id }),
   folderSyncSetEnabled: (id: string, enabled: boolean) =>
     invoke<PairView[]>("foldersync_set_enabled", { id, enabled }),
-  folderSyncSyncNow: (id: string) =>
-    invoke<PairView[]>("foldersync_sync_now", { id }),
+  folderSyncSyncNow: (id: string, workerId?: string) =>
+    invoke<PairView[]>("foldersync_sync_now", { id, workerId }),
 
   // ---- Copy to… between connections (Plan 34) ----
   /** Scan and plan without copying. `sourceSessionId` may be the local pane. */

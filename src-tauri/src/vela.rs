@@ -235,7 +235,7 @@ async fn action(app: &AppHandle, id: &str) -> Result<String, String> {
                 return Err("No folder sync is running.".into());
             }
             for pair in &ids {
-                let _ = state.foldersync.sync_now(pair).await;
+                let _ = state.foldersync.sync_now(pair, None).await;
             }
             Ok(if ids.len() == 1 {
                 "Syncing 1 folder.".into()

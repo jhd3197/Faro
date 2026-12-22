@@ -5,7 +5,7 @@ fn read<T: serde::de::DeserializeOwned + Default>(db: &crate::db::Db, key: &str)
     match db.sync_reconcile_get(key)? { Some(value) => Ok(serde_json::from_str(&value)?), None => Ok(T::default()) }
 }
 
-pub(super) async fn reconcile(app: &AppHandle, state: &AppState, pair: &SyncPair, session: Arc<crate::session::Session>) -> Result<Option<String>> {
+pub(super) async fn reconcile(app: &AppHandle, state: &AppState, pair: &SyncPair, origin: &SyncOrigin, session: Arc<crate::session::Session>) -> Result<Option<String>> {
     let local = crate::remotefs::local::LocalFs;
     let remote = crate::commands::fs_for_session(&session);
     let identity = serde_json::to_string(&(&pair.local_root, &pair.remote_root, crate::sync::recovery::destination_key(session.profile(), false)))?;
@@ -71,7 +71,7 @@ pub(super) async fn reconcile(app: &AppHandle, state: &AppState, pair: &SyncPair
             plan.directories = parents;
         }
         let created = plan.directories.clone();
-        let ids = crate::commands::execute_sync_plan(session.clone(), plan, &state.transfers, app).await?;
+        let ids = crate::commands::execute_sync_plan(session.clone(), plan, Some(origin), &state.transfers, app).await?;
         anyhow::ensure!(wait_for_transfers(state, &ids).await.is_empty(), "Two-way sync has incomplete transfers; resolve them before continuing");
         let (root, tree) = if local_wins { (&pair.remote_root, &mut right) } else { (&pair.local_root, &mut left) };
         for directory in created { tree.directories.insert(crate::scan::relative_of(root, &directory)); }

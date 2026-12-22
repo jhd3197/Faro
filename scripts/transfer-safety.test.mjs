@@ -118,6 +118,83 @@ test("transfer and sync safety in the mock app", { timeout: 90000 }, async (t) =
       assert.equal(await page.evaluate(() => window.startedPlans.length), 2);
       await click("Cancel");
     });
+    await t.test("Re-plan sync follows the original run, never a saved parent in the opposite direction", async () => {
+      await page.evaluate(async () => {
+        const { ipc } = await import("/src/lib/ipc.ts");
+        const { useSync } = await import("/src/stores/syncStore.ts");
+        const { useConnections, useTransfers } = window.__demo;
+        const { activeProfileId: profileId } = useConnections.getState();
+        const parent = {
+          id: "parent", workerId: "worker-1", name: "Parent", profileId, running: true, enabled: true,
+          localRoot: "C:/site", remoteRoot: "/www", direction: "remoteToLocal", strategy: "mirror",
+        };
+        useSync.setState({ pairs: [parent] });
+        window.syncActions = [];
+        ipc.folderSyncSyncNow = async (id, workerId) => {
+          window.syncActions.push([id, workerId]);
+          return [parent];
+        };
+        const plan = ipc.syncPlan;
+        ipc.syncPlan = async (id, ...args) => {
+          window.syncActions.push(args);
+          return plan(id, ...args);
+        };
+        window.stoppedSync = (syncOrigin, download = false) => {
+          const local = "C:/site/blog/a.txt", remote = "/www/blog/a.txt";
+          useTransfers.setState({ panelOpen: true, byId: {
+            stopped: { id: "stopped", status: "error", kind: download ? "download" : "upload", size: 4,
+              transferred: 0, profileId, source: download ? remote : local, destination: download ? local : remote,
+              recovery: "replan", syncOrigin },
+          } });
+        };
+        window.stoppedSync({ kind: "manual", localPath: "C:/site/blog", remotePath: "/www/blog",
+          direction: "localToRemote", strategy: "additive" });
+      });
+      const replan = async () => {
+        const button = await page.waitForFunction(() =>
+          [...document.querySelectorAll("button")].find(b => b.textContent === "Re-plan sync"));
+        await button.evaluate(b => b.click());
+      };
+      await replan();
+      await page.waitForSelector(dialog);
+      assert.deepEqual(await page.evaluate(() => window.syncActions), [], "manual recovery only opens a preview");
+      await click("Plan");
+      await page.waitForSelector('input[aria-label="Copy dist/app.js"]');
+      assert.deepEqual(await page.evaluate(() => window.syncActions), [["C:/site/blog", "/www/blog", "localToRemote", "additive"]]);
+      await click("Cancel");
+      await page.waitForSelector(dialog, { hidden: true });
+
+      await page.evaluate(async () => {
+        const { ipc } = await import("/src/lib/ipc.ts");
+        const original = ipc.capabilities;
+        window.restoreCapabilities = () => { ipc.capabilities = original; };
+        ipc.capabilities = async (...args) => ({ ...await original(...args), readOnly: true });
+      });
+      try {
+        await replan();
+        await page.waitForFunction(() => document.querySelector('[role="dialog"] [role="alert"]')?.textContent.includes("read-only"));
+        assert.equal(await page.$$eval(dialog + " button", buttons =>
+          buttons.find(b => b.textContent.trim() === "Plan")?.disabled), true);
+        assert.equal(await page.evaluate(() => window.syncActions.length), 1);
+        await click("Cancel");
+        await page.waitForSelector(dialog, { hidden: true });
+      } finally {
+        await page.evaluate(() => window.restoreCapabilities());
+      }
+
+      await page.evaluate(() => window.stoppedSync());
+      await page.waitForSelector("[data-transfer-next]");
+      await page.evaluate(() => window.stoppedSync({ kind: "pair", pairId: "parent", workerId: "worker-1" }, true));
+      await replan();
+      assert.deepEqual(await page.evaluate(() => window.syncActions.at(-1)), ["parent", "worker-1"]);
+      await page.evaluate(async () => {
+        const { useSync } = await import("/src/stores/syncStore.ts");
+        useSync.setState(s => ({ pairs: [{ ...s.pairs[0], workerId: "worker-2" }] }));
+      });
+      await page.waitForSelector("[data-transfer-next]");
+      assert.equal(await page.evaluate(() => document.body.innerText.includes("Re-plan sync")), false);
+      await page.evaluate(() => window.__demo.useTransfers.setState({ byId: {}, panelOpen: false }));
+    });
     await t.test("Folder Sync shows unfinished paths and clears the error after retry", async () => {
       await page.evaluate(async () => {
         const { ipc } = await import("/src/lib/ipc.ts");

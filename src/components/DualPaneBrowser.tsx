@@ -90,7 +90,7 @@ export function DualPaneBrowser() {
   const enqueueDownloads = useTransfers((s) => s.enqueueDownloads);
 
   const [localPath, setLocalPath] = useRememberedLocalPath(profile, activeSessionId);
-  const siteBrowser = useSiteBrowser(profile);
+  const siteBrowser = useSiteBrowser(profile, localPath);
   const [syncOpen, setSyncOpen] = useState(false);
   const sync = useSyncedPanes({
     profileId: profile?.id,
