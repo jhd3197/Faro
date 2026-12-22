@@ -456,7 +456,7 @@ pub fn hs(ran: &Ran) -> Vec<ProfilePreview> {
                     "group": "HubSpot", "notes": format!("Portal {id}"),
                     "cliSource": source("hs", &id, &format!("portal:{id}")),
                 }),
-                format!("HubSpot portal {id} · paste a private-app token after import"),
+                format!("HubSpot portal {id} · paste a private-app token or personal access key after import"),
                 &["token"],
             )
         })

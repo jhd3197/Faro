@@ -1,16 +1,18 @@
 use crate::profiles::ConnectionProfile;
 use crate::session::http_throttle::{send_retried, HttpThrottle};
 use anyhow::{anyhow, Context, Result};
+use futures::{StreamExt, TryStreamExt};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 /// Keychain purpose prefix for a profile's HubSpot credential
-/// (`hubspot:{profile_id}` via `credentials.rs`) — a static private-app access
-/// token (`pat-…`). Never stored in `profiles.json`.
+/// (`hubspot:{profile_id}` via `credentials.rs`) — a private-app access token
+/// (`pat-…`) or a personal access key (what `hs account auth` asks for). Never
+/// stored in `profiles.json`.
 pub const HUBSPOT_SERVICE: &str = "hubspot";
 
 /// The fixed HubSpot API base (no `host` field on the profile — the portal
@@ -22,9 +24,16 @@ const API_BASE: &str = "https://api.hubapi.com";
 /// everything at ≈10 req/s).
 const MIN_INTERVAL: Duration = Duration::from_millis(100);
 
-/// How long a folder's metadata listing stays fresh (the `children` array is
-/// the whole directory listing, so fetch once per folder and reuse briefly).
+/// How long one path's metadata stays fresh.
 const METADATA_TTL: Duration = Duration::from_secs(30);
+
+/// Where a personal access key is traded for an access token — the call the
+/// `hs` CLI makes. The key itself is not a bearer token: HubSpot 401s it.
+const KEY_EXCHANGE_PATH: &str = "/localdevauth/v1/auth/refresh";
+
+/// Exchanged tokens last ~30 minutes; replace one this long before it expires.
+const TOKEN_MARGIN: Duration = Duration::from_secs(300);
+const TOKEN_MAX_LIFE: Duration = Duration::from_secs(30 * 60);
 
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key)
@@ -73,17 +82,44 @@ fn check_upload(path: &str) -> Result<()> {
 }
 
 /// One file/folder in the Design Manager tree, from
-/// `GET /cms/v3/source-code/{env}/metadata/{path}`. Folders carry their
-/// immediate children unpaginated — the tree is shallow.
+/// `GET /cms/v3/source-code/{env}/metadata/{path}`. HubSpot reports no size.
 #[derive(Debug, Clone)]
 pub struct NodeMeta {
     pub name: String,
     pub folder: bool,
-    pub size: u64,
     pub updated_at: Option<i64>,
-    /// Immediate children when `folder`.
-    pub children: Vec<NodeMeta>,
+    /// Content hash, on files.
+    pub hash: Option<String>,
+    /// Names of the immediate children when `folder` — names only, so
+    /// [`HubSpotSession::design_list`] finds out what each one is.
+    pub children: Vec<String>,
 }
+
+/// Whether a child is a folder going by its name alone: the Design Manager
+/// takes no extensionless files, and `.module` / `.functions` are folders.
+/// `None` when only its metadata can tell (`main.css`, but also `v1.2`).
+fn folder_by_name(name: &str) -> Option<bool> {
+    match name.rsplit_once('.') {
+        None | Some((_, "module" | "functions")) => Some(true),
+        Some(_) => None,
+    }
+}
+
+/// Where to read a design environment's root, in order. The Source Code API
+/// takes it as "%252F", the double-encoded "/" (a single-encoded %2F or an
+/// empty segment gets a bare 404 at HubSpot's edge), but 404s that too on some
+/// portals. The File Mapper API the `hs` CLI lists with answers there.
+fn design_root_paths(env: &str) -> [String; 2] {
+    let draft = env == "draft";
+    [
+        format!("/cms/v3/source-code/{env}/metadata/%252F"),
+        format!("/content/filemapper/v1/meta/%2F?environmentId=1&buffer={draft}"),
+    ]
+}
+
+/// Child lookups in flight at once while listing a folder; the session's
+/// throttle still spaces them out.
+const LOOKUPS: usize = 8;
 
 /// The default access level for File Manager uploads. Hardcoded: the profile
 /// has no per-connection settings hook yet. `PUBLIC_NOT_INDEXABLE` serves the
@@ -197,16 +233,41 @@ pub struct Surfaces {
     pub pages: bool,
 }
 
+/// How a session gets its bearer token.
+enum Auth {
+    /// A private-app access token (`pat-…`), sent as is.
+    Token(String),
+    /// A personal access key, traded for a short-lived access token. The lock
+    /// is held across the exchange so parallel requests share one.
+    PersonalKey {
+        key: String,
+        cache: tokio::sync::Mutex<Option<(String, Instant)>>,
+    },
+}
+
+/// An exchange response's access token and how long to keep it. The lifetime
+/// is bounded both ways, so a wrong local clock can neither keep a dead token
+/// nor force an exchange per request.
+fn exchanged_token(v: &Value, now_ms: i64) -> Option<(String, Duration)> {
+    let token = v.get("oauthAccessToken")?.as_str()?.to_string();
+    let left = v
+        .get("expiresAtMillis")
+        .and_then(|e| e.as_i64())
+        .map(|e| Duration::from_millis(e.saturating_sub(now_ms).max(0) as u64))
+        .unwrap_or(TOKEN_MAX_LIFE);
+    let life = left.clamp(TOKEN_MARGIN + Duration::from_secs(60), TOKEN_MAX_LIFE);
+    Some((token, life))
+}
+
 /// A live HubSpot connection. Stateless HTTP like the other cloud backends —
-/// every op is an independent request carrying the private-app token, paced by
+/// every op is an independent request carrying a bearer token, paced by
 /// a tiny throttle because HubSpot rate-limits hard (429 + `Retry-After`).
 pub struct HubSpotSession {
     pub id: String,
     pub profile: ConnectionProfile,
     pub client: Client,
     pub api_base: String,
-    /// Static private-app access token (`pat-…`), no OAuth dance.
-    token: String,
+    auth: Auth,
     /// Pacing: a token bucket of one refilled every 100 ms.
     throttle: HttpThrottle,
     /// The connection label, resolved at connect (portal id when fetchable).
@@ -225,10 +286,81 @@ pub struct HubSpotSession {
 }
 
 impl HubSpotSession {
+    /// The bearer token for one request.
+    async fn token(&self) -> Result<String> {
+        let (key, cache) = match &self.auth {
+            Auth::Token(t) => return Ok(t.clone()),
+            Auth::PersonalKey { key, cache } => (key, cache),
+        };
+        let mut cached = cache.lock().await;
+        if let Some((token, expires)) = cached.as_ref() {
+            if Instant::now() + TOKEN_MARGIN < *expires {
+                return Ok(token.clone());
+            }
+        }
+        let (token, life) = self.exchange_key(key).await?.ok_or_else(|| {
+            anyhow!(
+                "HubSpot no longer accepts this personal access key. Generate a new one at \
+                 app.hubspot.com/l/personal-access-key and paste it in the connection editor."
+            )
+        })?;
+        *cached = Some((token.clone(), Instant::now() + life));
+        Ok(token)
+    }
+
+    /// Trade a personal access key for an access token; `None` when HubSpot
+    /// refuses the key.
+    async fn exchange_key(&self, key: &str) -> Result<Option<(String, Duration)>> {
+        let url = format!("{}{KEY_EXCHANGE_PATH}", self.api_base);
+        let body = serde_json::json!({ "encodedOAuthRefreshToken": key });
+        let resp = send_retried(&self.throttle, "hubspot key exchange", || {
+            let request = self.client.post(&url).json(&body);
+            async move { Ok(request) }
+        })
+        .await?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 400 | 401 | 403) {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(anyhow!("hubspot key exchange failed ({})", status.as_u16()));
+        }
+        let v: Value = resp.json().await.context("parse hubspot key exchange")?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        exchanged_token(&v, now_ms)
+            .map(Some)
+            .ok_or_else(|| anyhow!("hubspot key exchange returned no access token"))
+    }
+
+    /// After a 401: drop an exchanged token so the next request gets a fresh
+    /// one. False for a static token, where a retry can't help.
+    async fn drop_token(&self) -> bool {
+        match &self.auth {
+            Auth::Token(_) => false,
+            Auth::PersonalKey { cache, .. } => cache.lock().await.take().is_some(),
+        }
+    }
+
     /// Send a HubSpot API request (`Authorization: Bearer` auth), pacing every
-    /// call, honoring `Retry-After` on 429, and backing off on 5xx. `path` may
-    /// be an API path (`/cms/v3/…`) or an absolute URL.
+    /// call, honoring `Retry-After` on 429, and backing off on 5xx. An
+    /// exchanged token that 401s is replaced once. `path` may be an API path
+    /// (`/cms/v3/…`) or an absolute URL.
     pub async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<reqwest::Response> {
+        let resp = self.send_once(method.clone(), path, body).await?;
+        if resp.status() == StatusCode::UNAUTHORIZED && self.drop_token().await {
+            return self.send_once(method, path, body).await;
+        }
+        Ok(resp)
+    }
+
+    async fn send_once(
         &self,
         method: Method,
         path: &str,
@@ -245,7 +377,8 @@ impl HubSpotSession {
             let method = method.clone();
             let body = body.clone();
             async move {
-                let mut rb = self.client.request(method, &url).bearer_auth(&self.token);
+                let token = self.token().await?;
+                let mut rb = self.client.request(method, &url).bearer_auth(token);
                 if let Some(b) = &body {
                     rb = rb.json(b);
                 }
@@ -279,6 +412,25 @@ impl HubSpotSession {
         file_name: &str,
         data: &[u8],
     ) -> Result<reqwest::Response> {
+        let resp = self
+            .send_multipart_once(method.clone(), path, fields.clone(), file_name, data)
+            .await?;
+        if resp.status() == StatusCode::UNAUTHORIZED && self.drop_token().await {
+            return self
+                .send_multipart_once(method, path, fields, file_name, data)
+                .await;
+        }
+        Ok(resp)
+    }
+
+    async fn send_multipart_once(
+        &self,
+        method: Method,
+        path: &str,
+        fields: Vec<(String, String)>,
+        file_name: &str,
+        data: &[u8],
+    ) -> Result<reqwest::Response> {
         let url = format!("{}{path}", self.api_base);
         let file_name = file_name.to_string();
         let data = Arc::new(data.to_vec());
@@ -289,6 +441,7 @@ impl HubSpotSession {
             let file_name = file_name.clone();
             let data = data.clone();
             async move {
+                let token = self.token().await?;
                 let part =
                     reqwest::multipart::Part::bytes(data.as_ref().clone()).file_name(file_name);
                 let mut form = reqwest::multipart::Form::new().part("file", part);
@@ -298,7 +451,7 @@ impl HubSpotSession {
                 Ok(self
                     .client
                     .request(method, &url)
-                    .bearer_auth(&self.token)
+                    .bearer_auth(token)
                     .multipart(form))
             }
         })
@@ -311,47 +464,91 @@ impl HubSpotSession {
         Ok(self.label.clone())
     }
 
-    /// Metadata for `{env}:{path}` (file or folder), cached for ~30s — a
-    /// folder's `children` array *is* the directory listing.
+    /// Metadata for `{env}:{path}` (file or folder), cached for ~30s.
     pub async fn metadata(&self, env: &str, path: &str) -> Result<NodeMeta> {
+        self.find(env, path)
+            .await?
+            .ok_or_else(|| anyhow!("hubspot {env}/{path}: not found"))
+    }
+
+    /// A design folder's children with their type, time and hash. Any failed
+    /// lookup fails the listing: a partial one would make a mirror sync delete
+    /// the files it is missing.
+    pub async fn design_list(&self, env: &str, path: &str) -> Result<Vec<NodeMeta>> {
+        let node = self.metadata(env, path).await?;
+        if !node.folder {
+            return Err(anyhow!("hubspot {env}/{path} is a file, not a directory"));
+        }
+        let lookups = node.children.into_iter().map(|name| {
+            let child = if path.is_empty() {
+                name.clone()
+            } else {
+                format!("{path}/{name}")
+            };
+            async move {
+                let by_name = folder_by_name(&name);
+                // Listed but gone (404): keep the entry, going by its name.
+                let found = match by_name {
+                    Some(_) => None,
+                    None => self.find(env, &child).await?,
+                };
+                Ok::<_, anyhow::Error>(NodeMeta {
+                    folder: found.as_ref().map_or(by_name == Some(true), |n| n.folder),
+                    updated_at: found.as_ref().and_then(|n| n.updated_at),
+                    hash: found.and_then(|n| n.hash),
+                    children: Vec::new(),
+                    name,
+                })
+            }
+        });
+        futures::stream::iter(lookups)
+            .buffered(LOOKUPS)
+            .try_collect()
+            .await
+    }
+
+    /// [`Self::metadata`], with `None` for a path HubSpot 404s.
+    async fn find(&self, env: &str, path: &str) -> Result<Option<NodeMeta>> {
         let key = (env.to_string(), path.to_string());
         {
             if let Some((fetched, node)) = self.metadata.lock().unwrap().get(&key) {
                 if fetched.elapsed() < METADATA_TTL {
-                    return Ok(node.as_ref().clone());
+                    return Ok(Some(node.as_ref().clone()));
                 }
             }
         }
-        // The root's path parameter is "/" — but a single-encoded %2F is
-        // rejected at HubSpot's edge (bare Jetty 404, before auth), and an
-        // empty segment 404s the same way. Double-encoded %252F survives the
-        // edge and resolves to the design root after the API's own decode.
-        let api_path = if path.is_empty() {
-            format!("/cms/v3/source-code/{env}/metadata/%252F")
+        let api_paths = if path.is_empty() {
+            design_root_paths(env).to_vec()
         } else {
-            format!("/cms/v3/source-code/{env}/metadata/{}", urlenc_path(path))
+            vec![format!(
+                "/cms/v3/source-code/{env}/metadata/{}",
+                urlenc_path(path)
+            )]
         };
-        let resp = self.send(Method::GET, &api_path, None).await?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if status == StatusCode::NOT_FOUND {
-            return Err(anyhow!("hubspot {env}/{path}: not found"));
+        for api_path in api_paths {
+            let resp = self.send(Method::GET, &api_path, None).await?;
+            let status = resp.status();
+            if status == StatusCode::NOT_FOUND {
+                continue;
+            }
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(anyhow!(
+                    "hubspot {api_path} failed ({}): {text}",
+                    status.as_u16()
+                ));
+            }
+            let v: Value =
+                serde_json::from_str(&text).with_context(|| format!("parse hubspot {api_path}"))?;
+            let node = node_from_json(&v)
+                .ok_or_else(|| anyhow!("hubspot {env}/{path}: malformed metadata"))?;
+            self.metadata
+                .lock()
+                .unwrap()
+                .insert(key, (Instant::now(), Arc::new(node.clone())));
+            return Ok(Some(node));
         }
-        if !status.is_success() {
-            return Err(anyhow!(
-                "hubspot {api_path} failed ({}): {text}",
-                status.as_u16()
-            ));
-        }
-        let v: Value =
-            serde_json::from_str(&text).with_context(|| format!("parse hubspot {api_path}"))?;
-        let node = node_from_json(&v)
-            .ok_or_else(|| anyhow!("hubspot {env}/{path}: malformed metadata"))?;
-        self.metadata
-            .lock()
-            .unwrap()
-            .insert(key, (Instant::now(), Arc::new(node.clone())));
-        Ok(node)
+        Ok(None)
     }
 
     /// Drop cached metadata for an environment after a mutation so the next
@@ -1087,11 +1284,12 @@ pub(crate) async fn connect_with_secret(
     token: Option<String>,
 ) -> Result<HubSpotSession> {
     let token = token
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             anyhow!(
                 "This HubSpot connection has no saved credential. Open it in the connection \
-                 editor and paste a private-app access token (pat-…)."
+                 editor and paste a private-app token (pat-…) or a personal access key."
             )
         })?;
 
@@ -1107,7 +1305,7 @@ pub(crate) async fn connect_with_secret(
         profile: profile.clone(),
         client,
         api_base: env_or("FARO_HUBSPOT_API_BASE", API_BASE),
-        token,
+        auth: Auth::Token(token.clone()),
         throttle: HttpThrottle::new(MIN_INTERVAL),
         label: "HubSpot".to_string(),
         surfaces: Surfaces::default(),
@@ -1117,6 +1315,18 @@ pub(crate) async fn connect_with_secret(
         pages_listings: StdMutex::new(HashMap::new()),
     };
 
+    // Anything but a `pat-…` token should be a personal access key. One that
+    // HubSpot refuses to exchange stays a plain bearer token, and the probe
+    // below reports it.
+    if !token.starts_with("pat-") {
+        if let Some((access, life)) = session.exchange_key(&token).await? {
+            session.auth = Auth::PersonalKey {
+                key: token,
+                cache: tokio::sync::Mutex::new(Some((access, Instant::now() + life))),
+            };
+        }
+    }
+
     // Token validity + label in one call.
     let resp = session
         .send(Method::GET, "/account-info/v3/details", None)
@@ -1124,8 +1334,9 @@ pub(crate) async fn connect_with_secret(
     let status = resp.status();
     if status == StatusCode::UNAUTHORIZED {
         return Err(anyhow!(
-            "HubSpot rejected the token (401). Check the private-app access token (pat-…) — \
-             Settings → Integrations → Private Apps → your app → Show token."
+            "HubSpot rejected the credential (401). Paste a private-app token (pat-…, from \
+             Settings → Integrations → Private Apps → your app → Show token) or a personal \
+             access key (from app.hubspot.com/l/personal-access-key)."
         ));
     }
     if status.is_success() {
@@ -1136,11 +1347,13 @@ pub(crate) async fn connect_with_secret(
         }
     }
 
-    // Surface detection: one scope per root. The design root's path parameter
-    // is "%252F" — the double-encoded "/" (the plain `metadata/` form and
-    // single-encoded %2F are rejected at HubSpot's edge with a bare 404).
+    // Surface detection: one scope per root.
+    let mut design = false;
+    for path in design_root_paths("draft") {
+        design = design || probe_surface(&session, &path).await?;
+    }
     session.surfaces = Surfaces {
-        design: probe_surface(&session, "/cms/v3/source-code/draft/metadata/%252F").await?,
+        design,
         files: probe_surface(&session, "/files/v3/files/search?limit=1").await?,
         hubdb: probe_surface(&session, "/cms/v3/hubdb/tables?limit=1").await?,
         pages: probe_surface(&session, "/cms/v3/pages/site-pages?limit=1").await?,
@@ -1148,9 +1361,9 @@ pub(crate) async fn connect_with_secret(
     let s = session.surfaces;
     if !s.design && !s.files && !s.hubdb && !s.pages {
         return Err(anyhow!(
-            "The token is valid, but the private app has none of the scopes Faro uses. Enable \
-             at least one in the app's settings — `content` (Design Manager files and pages), \
-             `files` (File Manager), or `hubdb` (HubDB tables) — then reconnect."
+            "The credential is valid, but it has none of the scopes Faro uses. Enable at least \
+             one on the private app or personal access key — `content` (Design Manager files \
+             and pages), `files` (File Manager), or `hubdb` (HubDB tables) — then reconnect."
         ));
     }
     Ok(session)
@@ -1164,30 +1377,34 @@ async fn probe_surface(session: &HubSpotSession, path: &str) -> Result<bool> {
     let status = resp.status();
     if status == StatusCode::UNAUTHORIZED {
         return Err(anyhow!(
-            "HubSpot rejected the token (401). Check the private-app access token (pat-…)."
+            "HubSpot rejected the credential (401). Check the private-app token or personal \
+             access key."
         ));
     }
     Ok(status.is_success())
 }
 
 /// Parse one metadata object from the Source Code API's JSON. A folder's
-/// children come as an array of metadata objects.
+/// children come as an array of names; a file inside a module has no times (0).
 pub fn node_from_json(v: &Value) -> Option<NodeMeta> {
     let name = v.get("name").and_then(|x| x.as_str())?.to_string();
     let folder = v.get("folder").and_then(|x| x.as_bool()).unwrap_or(false);
-    let mut children = Vec::new();
-    if let Some(arr) = v.get("children").and_then(|c| c.as_array()) {
-        for c in arr {
-            if let Some(n) = node_from_json(c) {
-                children.push(n);
-            }
-        }
-    }
+    // Anything but names would list as an empty folder: refuse it instead.
+    let children = match v.get("children").and_then(|c| c.as_array()) {
+        Some(names) => names
+            .iter()
+            .map(|c| c.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()?,
+        None => Vec::new(),
+    };
     Some(NodeMeta {
         name,
         folder,
-        size: v.get("size").and_then(|s| s.as_u64()).unwrap_or(0),
-        updated_at: v.get("updatedAt").and_then(parse_timestamp),
+        updated_at: v
+            .get("updatedAt")
+            .and_then(parse_timestamp)
+            .filter(|t| *t > 0),
+        hash: v.get("hash").and_then(|h| h.as_str()).map(str::to_string),
         children,
     })
 }
@@ -1618,4 +1835,32 @@ fn urlenc_path(path: &str) -> String {
         .map(|seg| utf8_percent_encode(seg, NON_ALPHANUMERIC).to_string())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_that_settle_the_type() {
+        for folder in ["templates", "P7 2019 - Global", "hero.module", "api.functions"] {
+            assert_eq!(folder_by_name(folder), Some(true), "{folder}");
+        }
+        for unsure in ["main.css", "EP Modular.template.json", "v1.2"] {
+            assert_eq!(folder_by_name(unsure), None, "{unsure}");
+        }
+    }
+
+    #[test]
+    fn exchanged_token_lifetime_is_bounded() {
+        let at = |ms: i64| serde_json::json!({ "oauthAccessToken": "t", "expiresAtMillis": ms });
+        let now = 1_700_000_000_000;
+        let life = |ms: i64| exchanged_token(&at(ms), now).expect("token").1;
+
+        assert_eq!(life(now + 20 * 60_000), Duration::from_secs(20 * 60));
+        // A local clock hours off, either way, still leaves a usable token.
+        assert_eq!(life(now - 3_600_000), TOKEN_MARGIN + Duration::from_secs(60));
+        assert_eq!(life(now + 36_000_000), TOKEN_MAX_LIFE);
+        assert!(exchanged_token(&serde_json::json!({ "hubId": 1 }), now).is_none());
+    }
 }
