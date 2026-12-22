@@ -16,6 +16,7 @@ import { toast } from "@/stores/toastStore";
 import { SETTINGS_ENTRY_POINTS } from "@/lib/settingsNav";
 import { LOCAL_SESSION, type DirEntry } from "@/lib/types";
 import { useSiteBrowser } from "@/hooks/useSiteBrowser";
+import { useTerminalFollow } from "@/hooks/useTerminalFollow";
 import { useRememberedLocalPath } from "@/hooks/useRememberedLocalPath";
 import { useReadOnly } from "@/hooks/useReadOnly";
 import { useTransferReload } from "@/hooks/useTransferReload";
@@ -53,6 +54,11 @@ export function FileBrowser() {
 
   const serverSid = activeSessionId;
   const serverRemotePath = siteBrowser.path;
+  const terminal = useTerminalFollow(
+    !browseLocal && profile?.protocol === "sftp" ? serverSid : null,
+    serverRemotePath,
+    siteBrowser.setPath
+  );
 
   // Honour a "reveal in browser" request from the Disk Usage explorer: point the
   // pane at the target directory on the matching session, then clear the signal.
@@ -90,7 +96,7 @@ export function FileBrowser() {
   const path = browseLocal ? localPath : serverRemotePath;
   const setPath = (p: string) => {
     if (browseLocal) setLocalPath(p);
-    else if (serverSid) siteBrowser.setPath(p);
+    else if (serverSid) terminal.onNavigate(p);
   };
   // A finished transfer into this folder shows up without a manual refresh.
   const reloadToken = useTransferReload(path, browseLocal ? null : serverSid ? profile?.id : undefined);
@@ -203,6 +209,7 @@ export function FileBrowser() {
         sessionId={target}
         path={path}
         onPathChange={setPath}
+        onChangeTerminalDirectory={terminal.changeDirectory}
         onTransfer={onTransfer}
         onUpload={browseLocal ? undefined : onUpload}
         transferLabel={browseLocal ? "Upload" : "Download"}
@@ -222,7 +229,8 @@ export function FileBrowser() {
         toolbarActions={
           <>
             {previewToggle}
-            {!browseLocal && serverSid && siteBrowser.toolbar}
+            {!browseLocal && serverSid && siteBrowser.toolbar(terminal.onNavigate)}
+            {terminal.toolbar}
           </>
         }
         onSelectionChange={(sel) =>

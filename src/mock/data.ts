@@ -471,8 +471,8 @@ export const diskScanSnapshot: ScanSnapshot = {
 };
 
 // The shell prompt, reused by terminal_write echo in core.ts.
-export const TERMINAL_PROMPT =
-  "\x1b[1;32mroot@api-prod\x1b[0m:\x1b[1;34m/var/www/api\x1b[0m# ";
+export const terminalPrompt = (path: string) =>
+  `\x1b[1;32mroot@api-prod\x1b[0m:\x1b[1;34m${path}\x1b[0m# `;
 
 // A short colored shell transcript emitted when a mock terminal opens.
 export const TERMINAL_TRANSCRIPT =
@@ -487,4 +487,4 @@ export const TERMINAL_TRANSCRIPT =
   "-rw-r--r--  1 root root   9233 Jun 29 13:54 server.js\r\n" +
   "\x1b[1;32mroot@api-prod\x1b[0m:\x1b[1;34m/var/www/api\x1b[0m# uptime\r\n" +
   " 14:02:51 up 37 days,  2:14,  1 user,  load average: 0.08, 0.12, 0.09\r\n" +
-  "\x1b[1;32mroot@api-prod\x1b[0m:\x1b[1;34m/var/www/api\x1b[0m# \x1b[5m▋\x1b[0m";
+  terminalPrompt("/var/www/api");

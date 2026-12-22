@@ -16,6 +16,7 @@ import { LOCAL_SESSION } from "@/lib/types";
 import type { DirEntry } from "@/lib/types";
 import { ArrowRightLeft } from "lucide-react";
 import { useSiteBrowser } from "@/hooks/useSiteBrowser";
+import { useTerminalFollow } from "@/hooks/useTerminalFollow";
 import { useRememberedLocalPath } from "@/hooks/useRememberedLocalPath";
 import { useSyncedPanes } from "@/hooks/useSyncedPanes";
 import { useReadOnly } from "@/hooks/useReadOnly";
@@ -103,6 +104,11 @@ export function DualPaneBrowser() {
   });
 
   const remotePath = siteBrowser.path;
+  const terminal = useTerminalFollow(
+    profile?.protocol === "sftp" ? activeSessionId : null,
+    remotePath,
+    sync.onRemoteNavigate
+  );
 
   // "Reveal in browser" from the Disk Usage explorer. Local targets go to the
   // local pane; a matching server target updates that session's remote pane.
@@ -255,7 +261,8 @@ export function DualPaneBrowser() {
           }}
           sessionId={activeSessionId}
           path={remotePath}
-          onPathChange={sync.onRemoteNavigate}
+          onPathChange={terminal.onNavigate}
+          onChangeTerminalDirectory={terminal.changeDirectory}
           onTransfer={downloadAll}
           onDrop={uploadAll}
           transferLabel="Download"
@@ -271,7 +278,7 @@ export function DualPaneBrowser() {
           onIndexFolder={activeSessionId ? (p) => void useIndex.getState().indexFolder(activeSessionId, p) : undefined}
           onEditTags={activeSessionId ? (entries) => { const pid = useConnections.getState().sessions.find((x) => x.sessionId === activeSessionId)?.profileId; if (pid) useIndex.getState().openTags({ connectionId: pid, paths: entries.map((e) => e.path) }); } : undefined}
           onMountFolder={activeSessionId && useMounts.getState().supported ? (p) => { const pid = useConnections.getState().sessions.find((x) => x.sessionId === activeSessionId)?.profileId; if (pid) useMounts.getState().open({ profileId: pid, remoteRoot: p }); } : undefined}
-          toolbarActions={activeSessionId ? siteBrowser.toolbar : undefined}
+          toolbarActions={<>{siteBrowser.toolbar(terminal.onNavigate)}{terminal.toolbar}</>}
         />}
         </div>
       </div>

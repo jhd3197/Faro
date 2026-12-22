@@ -25,6 +25,7 @@ import {
   ShieldCheck,
   ServerOff,
   ExternalLink,
+  Terminal,
   TerminalSquare,
   PieChart,
   GitCompareArrows,
@@ -209,6 +210,8 @@ interface Props {
   reloadToken?: number;
   /** Host-provided shortcuts for a remote folder; absent in generic/local panes. */
   onSaveSite?: (path: string) => void;
+  /** Change the working directory of an existing SSH terminal. */
+  onChangeTerminalDirectory?: (path: string) => void;
   /** "Copy to…" another connection (host-provided; absent hides the item). */
   onCopyTo?: (entries: DirEntry[]) => void;
   /** "Mount as folder…" for a remote folder (host-provided). */
@@ -296,6 +299,7 @@ export function FilePane({
   transferBlocked,
   reloadToken,
   onSaveSite,
+  onChangeTerminalDirectory,
   onCopyTo,
   onMountFolder,
   onIndexFolder,
@@ -863,7 +867,7 @@ export function FilePane({
       el.removeEventListener("focusin", onFocusIn);
       window.removeEventListener("keydown", onWindowKey);
     };
-  }, [visible, visibleSelection, selected, filter, anchor, anchorEntry, comboToAction, caps, path, sessionId]);
+  }, [visible, visibleSelection, selected, filter, anchor, anchorEntry, comboToAction, caps, path, sessionId, onChangeTerminalDirectory, onPathChange]);
 
   // Tell the app which row has keyboard focus here, so commands such as
   // "Open terminal here" can act on it.
@@ -1288,6 +1292,24 @@ export function FilePane({
     setMenu(null);
   };
 
+  const addTerminalItems = (items: MenuItem[], folder: string) => {
+    if (!sessionId || sessionId === LOCAL_SESSION || !caps?.hasShell || readOnly) return;
+    if (fs.openTerminal) {
+      items.push({
+        label: "Open terminal here",
+        icon: <TerminalSquare size={12} />,
+        onClick: () => fs.openTerminal!(sessionId, folder).catch(e => setError(errorText(e))),
+      });
+    }
+    if (onChangeTerminalDirectory) {
+      items.push({
+        label: "Change terminal to this folder",
+        icon: <Terminal size={12} />,
+        onClick: () => onChangeTerminalDirectory(folder),
+      });
+    }
+  };
+
   const showRowMenu = (entry: DirEntry, x: number, y: number) => {
     if (!selected.has(entry.path)) {
       setSelected(new Set([entry.path]));
@@ -1418,22 +1440,7 @@ export function FilePane({
       }
       if (extractItem) items.push(extractItem);
       if (compressItem) items.push(compressItem);
-      // Open an SSH terminal already cd'd into this folder.
-      if (
-        single.kind === "directory" &&
-        isRemote &&
-        caps?.hasShell &&
-        fs.openTerminal
-      ) {
-        items.push({
-          label: "Open terminal here",
-          icon: <TerminalSquare size={12} />,
-          onClick: () =>
-            fs
-              .openTerminal!(sessionId!, single.path)
-              .catch((e) => setError(errorText(e))),
-        });
-      }
+      if (opensAsFolder(single)) addTerminalItems(items, single.path);
       // Analyze disk usage under this folder (treemap + size breakdown). Works
       // on every backend — no shell needed, the scan falls back to a walk.
       if (single.kind === "directory" && fs.analyzeDiskUsage) {
@@ -1636,6 +1643,7 @@ export function FilePane({
         separatorAfter: true,
       });
     }
+    addTerminalItems(items, path);
     if (sessionId !== LOCAL_SESSION && onSaveSite) {
       items.push({ label: "Save as site…", icon: <BookmarkPlus size={12} />, onClick: () => onSaveSite(path), separatorAfter: true });
     }

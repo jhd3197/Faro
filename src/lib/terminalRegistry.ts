@@ -13,6 +13,7 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SerializeAddon } from "@xterm/addon-serialize";
+import { create } from "zustand";
 import { ipc, onTerminalData, onTerminalExit } from "./ipc";
 import { openExternal } from "./openExternal";
 import { attachSuggestions, type SuggestHandle } from "./termSuggest";
@@ -20,6 +21,7 @@ import { registerTerminalPane } from "./termInput";
 import { isTerminalChord } from "./terminalChords";
 import { attachHighlighter, isDarkHex } from "./terminalHighlight";
 import { broadcastTargets, isTerminalReply } from "./terminalBroadcast";
+import { watchDirectory } from "./terminalDirectory";
 import {
   MAX_PASTE_BYTES,
   blobToBase64,
@@ -31,7 +33,7 @@ import { toastError } from "./errors";
 import { toast } from "@/stores/toastStore";
 import { useSettings, TERMINAL_THEMES, type PersistedSettings } from "@/stores/settingsStore";
 import { useConnections } from "@/stores/connectionsStore";
-import type { SessionId } from "./types";
+import { LOCAL_SESSION, type SessionId } from "./types";
 
 export type TermStatus = "opening" | "ready" | "exited";
 
@@ -65,6 +67,7 @@ export interface PaneEntry {
   setHandedOff(v: boolean): void;
   /** Write to this pane's PTY. A no-op until the shell is open. */
   send(data: string): void;
+  canChangeDirectory(): boolean;
 }
 
 interface InternalEntry extends PaneEntry {
@@ -82,6 +85,15 @@ interface InternalEntry extends PaneEntry {
 }
 
 const panes = new Map<string, InternalEntry>();
+
+// Only publish folder changes, not every keystroke or redraw. Like the PTY,
+// this state belongs to a leaf, including while its tab isn't on screen.
+export const usePaneDirectories = create<Record<string, string>>(() => ({}));
+
+function forgetDirectory(paneId: string) {
+  const { [paneId]: removed, ...rest } = usePaneDirectories.getState();
+  if (removed !== undefined) usePaneDirectories.setState(rest, true);
+}
 
 /** The xterm options that follow Settings › Terminal. One function so new
  *  panes, live panes and popped-out windows can't drift apart. */
@@ -177,6 +189,11 @@ export function acquirePane(
   element.className = "h-full w-full";
   term.open(element);
 
+  const directory = sessionId === LOCAL_SESSION ? null : watchDirectory(term, path => {
+    if (entry.state.status === "ready" && usePaneDirectories.getState()[paneId] !== path) {
+      usePaneDirectories.setState({ [paneId]: path });
+    }
+  });
   const entry: InternalEntry = {
     paneId,
     sessionId,
@@ -191,9 +208,15 @@ export function acquirePane(
     unregisterInput: () => {},
     unlistenData: null,
     unlistenExit: null,
-    disposables: [],
+    disposables: directory ? [directory] : [],
     onWindowResize: () => {},
-    send: () => {},
+    send: (data) => {
+      if (!entry.terminalId) return;
+      if (directory && !isTerminalReply(data)) directory.input(data);
+      ipc.terminalWrite(entry.terminalId, data).catch(() => {});
+    },
+    canChangeDirectory: () =>
+      !entry.disposed && entry.state.status === "ready" && !!directory?.canChange(),
     getTerminalId: () => entry.terminalId,
     serialize: () => serialize.serialize({ scrollback: 2000 }),
     attach: (container) => {
@@ -232,23 +255,16 @@ export function acquirePane(
       .sessions.find((x) => x.sessionId === sessionId)?.profileId ?? sessionId;
   entry.suggest = attachSuggestions(term, {
     historyKey,
-    send: (data) => {
-      if (entry.terminalId) ipc.terminalWrite(entry.terminalId, data).catch(() => {});
-    },
+    send: entry.send,
     swallowKey: isTerminalChord,
   });
 
   entry.unregisterInput = registerTerminalPane(paneId, {
-    write: (data) => {
-      if (entry.terminalId) ipc.terminalWrite(entry.terminalId, data).catch(() => {});
-    },
+    write: entry.send,
     focus: () => term.focus(),
   });
 
-  const send = (data: string) => {
-    if (entry.terminalId) ipc.terminalWrite(entry.terminalId, data).catch(() => {});
-  };
-  entry.send = send;
+  const { send } = entry;
   entry.disposables.push(
     term.onData((data) => {
       send(data);
@@ -348,6 +364,7 @@ export function acquirePane(
       });
       entry.unlistenExit = await onTerminalExit((e) => {
         if (e.terminalId === entry.terminalId) {
+          forgetDirectory(paneId);
           setState({
             status: "exited",
             exitCode: e.code ?? null,
@@ -375,7 +392,7 @@ export function acquirePane(
       setState({ status: "ready" });
       term.focus();
       // "Open terminal here" seeds a cd; run it once the shell is live.
-      if (initialCommand) ipc.terminalWrite(id, initialCommand).catch(() => {});
+      if (initialCommand) send(initialCommand);
     } catch (e) {
       setState({ status: "exited", error: String(e) });
     }
@@ -413,6 +430,7 @@ export function disposePane(paneId: string, opts?: { detach?: boolean }): void {
   const entry = panes.get(paneId);
   if (!entry) return;
   panes.delete(paneId);
+  forgetDirectory(paneId);
   entry.disposed = true;
   window.removeEventListener("resize", entry.onWindowResize);
   entry.unregisterInput();

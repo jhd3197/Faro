@@ -74,6 +74,9 @@ export const CLOSED_TAB_LIMIT = 20;
 interface TerminalsState {
   tabs: TerminalTab[];
   activeId: string | null;
+  /** Opt-in for the lifetime of this SSH connection only. */
+  following: SessionId[];
+  toggleFollow: (sessionId: SessionId) => void;
   /** Recently closed tabs, newest last. */
   closed: ClosedTab[];
 
@@ -209,6 +212,12 @@ export function dockTabsOf(tabs: TerminalTab[], sessionId: SessionId | null): Te
 export const useTerminals = create<TerminalsState>((set, get) => ({
   tabs: [],
   activeId: null,
+  following: [],
+  toggleFollow: (sessionId) => set(s => ({
+    following: s.following.includes(sessionId)
+      ? s.following.filter(id => id !== sessionId)
+      : [...s.following, sessionId],
+  })),
   closed: [],
 
   openTab: (sessionId, initialCommand, opts) => {
@@ -385,7 +394,10 @@ export const useTerminals = create<TerminalsState>((set, get) => ({
     }
     const tabs = s.tabs.filter((t) => t.sessionId !== sessionId);
     const activeStillThere = tabs.some((t) => t.id === s.activeId);
-    set({ tabs, activeId: activeStillThere ? s.activeId : tabs[0]?.id ?? null });
+    set({
+      tabs, activeId: activeStillThere ? s.activeId : tabs[0]?.id ?? null,
+      following: s.following.filter(id => id !== sessionId),
+    });
   },
 
   splitActivePane: (tabId, dir) =>

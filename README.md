@@ -126,6 +126,12 @@ Keep servers in the connection rail, drag files between panes, and save frequent
 
 Deleted and replaced sync files are kept in `.faro-sync-recovery`. Use **Sync → Recover files** to restore a version without replacing the current file. See [sync recovery](docs/sync-recovery.md).
 
+### Follow the SSH terminal
+
+On an SFTP connection, turn on **Follow terminal** in the remote toolbar. Run `cd` in the active shell to open that folder in Faro. Opening a folder in Faro or using Back and Forward also moves the shell when its prompt is empty. Following starts off for each connection and pauses while the SSH terminal is hidden.
+
+For a single change, right-click a folder or empty space and choose **Change terminal to this folder**. **Open terminal here** starts a new tab. Faro recognizes standard `user@host:/path$` prompts and OSC 7 directory reports. Custom prompts may need OSC 133 prompt markers for navigation from Faro to the shell.
+
 ## Transfers
 
 Queue uploads and downloads, pause work, retry failures, and set bandwidth limits. Faro uses pipelined SFTP reads and parallel download ranges on supported sources.

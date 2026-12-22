@@ -69,6 +69,7 @@ import { useViewer } from "@/stores/viewerStore";
 import {
   clearTerminal,
   copyTerminalOutput,
+  openTerminalHere,
   saveTerminalOutput,
   selectAllTerminal,
   toggleBroadcast,
@@ -343,13 +344,8 @@ export function useCommands(): Command[] {
       enabled: !!focusedShell,
       run: () => {
         if (focused?.kind !== "file" || !focused.isDir) return;
-        if (focused.sessionId === LOCAL_SESSION) {
-          void openLocalTerminal({ cwd: focused.path });
-          return;
-        }
-        useLayout.getState().setTerminalOpen(true);
-        const quoted = "'" + focused.path.replace(/'/g, "'\\''") + "'";
-        useTerminals.getState().openTab(focused.sessionId, `cd ${quoted}\n`);
+        void openTerminalHere(focused.sessionId, focused.path)
+          .catch(e => toast.error("Couldn't open terminal", String(e)));
       },
     },
     {
