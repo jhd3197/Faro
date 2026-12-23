@@ -37,6 +37,22 @@ test("import results", { timeout: 90000 }, (t) => withMockApp(puppeteer, async (
     assert.ok(await page.$("[data-import-results]"));
   });
 
+  await t.test("Escape as the editor opens closes the editor, not the results under it", async () => {
+    const key = await result("needs-key");
+    // Focus reaches a new dialog a frame after it opens; press Escape before.
+    const early = await page.evaluate(async (key) => {
+      const editor = () => [...document.querySelectorAll('[role="dialog"]')].find((d) => !d.querySelector("[data-import-results]"));
+      [...document.querySelectorAll(`[data-import-result="${key}"] button`)].find((b) => b.textContent.trim() === "Edit").click();
+      for (let i = 0; i < 100 && !editor(); i++) await Promise.resolve();
+      const early = !!editor() && !editor().contains(document.activeElement);
+      document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      return early;
+    }, key);
+    assert.ok(early, "Escape was pressed before focus moved");
+    await page.waitForFunction(() => document.querySelectorAll('[role="dialog"]').length < 2);
+    assert.ok(await page.$("[data-import-results]"), "the results are still open");
+  });
+
   await t.test("finishing one in the editor updates the list, and Connect works from it", async () => {
     const key = await result("needs-key");
     await clickButton(`[data-import-result="${key}"]`, "Edit");

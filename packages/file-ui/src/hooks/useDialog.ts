@@ -22,6 +22,10 @@ interface Options {
   enabled?: boolean;
 }
 
+// Dialogs that are open but don't have focus yet: it arrives a frame later, and
+// until then Escape still lands on the dialog underneath.
+const awaitingFocus = new Set<{ node: HTMLElement; close: () => void }>();
+
 // The accessible-dialog behaviors every modal needs, in one place:
 //   • moves focus into the dialog on open (the safe action, if given)
 //   • traps Tab / Shift+Tab inside it
@@ -52,12 +56,19 @@ export function useDialog(
     if (initial === node && !node.hasAttribute("tabindex")) {
       node.setAttribute("tabindex", "-1");
     }
-    const raf = requestAnimationFrame(() => initial.focus());
+    const self = { node, close: () => onCloseRef.current?.() };
+    awaitingFocus.add(self);
+    const raf = requestAnimationFrame(() => {
+      awaitingFocus.delete(self);
+      initial.focus();
+    });
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
-        onCloseRef.current?.();
+        // Meant for a dialog that just opened over this one, if there is one.
+        const opening = [...awaitingFocus].filter((d) => !d.node.contains(node)).pop();
+        (opening ?? self).close();
         return;
       }
       if (e.key !== "Tab") return;
@@ -82,6 +93,7 @@ export function useDialog(
     node.addEventListener("keydown", onKeyDown);
     return () => {
       cancelAnimationFrame(raf);
+      awaitingFocus.delete(self);
       node.removeEventListener("keydown", onKeyDown);
       // Return focus to the opener if it's still around.
       if (previouslyFocused && document.contains(previouslyFocused)) {
