@@ -54,7 +54,7 @@ function initial(): Record<string, MockCli> {
     doctl: { name: "DigitalOcean CLI", roles: ["discover"], installed: true, version: "1.117.0", hasAccount: true, accounts: [acct("me@acme.dev", "me@acme.dev", true)], signIn: "doctl auth init" },
     hcloud: { name: "Hetzner Cloud CLI", roles: ["discover"], installed: false, hasAccount: true, accounts: [], installUrl: "https://github.com/hetznercloud/cli/releases" },
     render: { name: "Render CLI", roles: ["discover"], installed: true, version: "2.28.0", hasAccount: true, accounts: [acct("me@acme.dev", "me@acme.dev", true)], signIn: "render login" },
-    hs: { name: "HubSpot CLI", roles: ["discover"], installed: true, version: "7.2.0", hasAccount: true, accounts: [acct("12345678", "Acme Prod (12345678)", true), acct("87654321", "Acme Sandbox (87654321)")], signIn: "hs init" },
+    hs: { name: "HubSpot CLI", roles: ["discover"], installed: true, version: "7.2.0", hasAccount: true, accounts: [acct("12345678", "Acme Prod (12345678)", true), acct("87654321", "Acme Sandbox (87654321)")], signIn: "hs account auth" },
     shopify: { name: "Shopify CLI", roles: [], installed: true, version: "3.70.0", hasAccount: false, accounts: [] },
   };
 }

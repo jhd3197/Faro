@@ -310,26 +310,13 @@ pub async fn write_file(session: &HubSpotSession, faro_path: &str, data: &[u8]) 
 /// Metadata size for transfer planning (0 when unknown).
 pub async fn file_size(session: &HubSpotSession, faro_path: &str) -> u64 {
     let norm = normalize(faro_path);
-    if hubdb_target(&norm).is_some() || pages_target(&norm).is_some() {
-        // The CSV / JSON byte size is unknown without fetching the content —
-        // the honest answer is 0, like any other unknown size.
-        return 0;
-    }
-    if let Some(inner) = files_inner(&norm) {
-        if inner.is_empty() {
-            return 0;
-        }
-        return session
+    // Only the File Manager reports sizes. Design files, HubDB CSVs and page
+    // JSON have none until their content is fetched.
+    match files_inner(&norm) {
+        Some(inner) if !inner.is_empty() => session
             .files_stat(&inner)
             .await
             .map(|e| if e.folder { 0 } else { e.size })
-            .unwrap_or(0);
-    }
-    match split_path(faro_path) {
-        Ok((env, path)) if !path.is_empty() => session
-            .stat(env, &path)
-            .await
-            .map(|n| if n.folder { 0 } else { n.size })
             .unwrap_or(0),
         _ => 0,
     }
@@ -373,8 +360,7 @@ async fn collect_files(session: &HubSpotSession, env: &str, root: &str) -> Resul
     let mut out = Vec::new();
     let mut stack = vec![root.to_string()];
     while let Some(dir) = stack.pop() {
-        let node = session.metadata(env, &dir).await?;
-        for child in &node.children {
+        for child in session.design_list(env, &dir).await? {
             let path = format!("{dir}/{}", child.name);
             if child.folder {
                 stack.push(path);
@@ -474,11 +460,8 @@ impl RemoteFs for HubSpotFs {
         if !self.session.surfaces.design {
             return Err(missing_scope("the design roots", "content"));
         }
-        let node = self.session.metadata(env, &inner).await?;
-        if !node.folder {
-            return Err(anyhow!("{path} is a file, not a directory"));
-        }
-        Ok(children(norm.trim_end_matches('/'), &node.children))
+        let nodes = self.session.design_list(env, &inner).await?;
+        Ok(children(norm.trim_end_matches('/'), &nodes))
     }
 
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
@@ -527,13 +510,17 @@ impl RemoteFs for HubSpotFs {
                 })?;
             return Ok(());
         }
-        // Directory rename: every file under the folder, recursively.
+        // Directory rename: every file under the folder, recursively. All of
+        // them are copied before any is deleted, so a refused file leaves the
+        // original folder whole.
         let files = collect_files(&self.session, env, &from_path).await?;
-        for f in files {
-            let data = self.session.content_get(env, &f).await?;
+        for f in &files {
+            let data = self.session.content_get(env, f).await?;
             let new_path = format!("{to_path}/{}", &f[from_path.len() + 1..]);
             self.session.content_put(env, &new_path, &data).await?;
-            self.session.content_delete(env, &f).await?;
+        }
+        for f in &files {
+            self.session.content_delete(env, f).await?;
         }
         Ok(())
     }
@@ -603,7 +590,10 @@ impl RemoteFs for HubSpotFs {
             has_shell: false,
             has_commands: false,
             read_only: false,
-            change_signal: ChangeSignal::MtimeSize,
+            // Design files carry a content hash but no size, and files inside
+            // a module no time either. The other roots have no token and fall
+            // back to size + time.
+            change_signal: ChangeSignal::Etag,
         }
     }
 }
@@ -623,10 +613,10 @@ fn children(base: &str, nodes: &[NodeMeta]) -> Vec<DirEntry> {
             } else {
                 FileKind::File
             },
-            size: if n.folder { 0 } else { n.size },
+            size: 0,
             modified: n.updated_at,
             mode: None,
-            etag: None,
+            etag: n.hash.clone().filter(|_| !n.folder),
         })
         .collect()
 }
@@ -1058,24 +1048,36 @@ mod tests {
             "folder": true,
             "createdAt": 1721035800000i64,
             "updatedAt": 1721035800000i64,
-            "children": [
-                {"name": "example", "folder": true, "updatedAt": 1721035800000i64, "children": []},
-                {"name": "main.css", "folder": false, "size": 12, "updatedAt": 1721035800000i64}
-            ]
+            "children": ["example", "main.css"]
         });
         let node = node_from_json(&v).expect("parse");
         assert!(node.folder);
         assert_eq!(node.name, "themes");
-        assert_eq!(node.children.len(), 2);
+        assert_eq!(node.children, ["example", "main.css"]);
+        // A shape Faro can't read is an error, never an empty folder.
+        assert!(node_from_json(&serde_json::json!({
+            "name": "themes", "folder": true, "children": [{"name": "main.css"}]
+        }))
+        .is_none());
 
-        let entries = children("/design (draft)", &node.children);
+        let file = |name: &str, ms: i64| {
+            node_from_json(&serde_json::json!({
+                "name": name, "folder": false, "children": null, "updatedAt": ms, "hash": "abc"
+            }))
+            .expect("file")
+        };
+        // Files inside a module report no time.
+        assert_eq!(file("module.html", 0).updated_at, None);
+
+        let folder = NodeMeta { name: "example".into(), children: Vec::new(), ..node };
+        let entries = children("/design (draft)", &[folder, file("main.css", 1_721_035_800_000)]);
         assert_eq!(entries.len(), 2);
         let dir = entries.iter().find(|e| e.name == "example").expect("dir");
         assert_eq!(dir.kind, FileKind::Directory);
         assert_eq!(dir.path, "/design (draft)/example");
         let css = entries.iter().find(|e| e.name == "main.css").expect("css");
         assert_eq!(css.kind, FileKind::File);
-        assert_eq!(css.size, 12);
+        assert_eq!(css.etag.as_deref(), Some("abc"));
         assert_eq!(css.path, "/design (draft)/main.css");
         // Epoch-millis timestamps land in seconds.
         assert_eq!(css.modified, Some(1_721_035_800));
@@ -1091,16 +1093,10 @@ mod tests {
 
     #[test]
     fn keep_placeholder_filtered() {
-        let v = serde_json::json!({
-            "name": "newdir",
-            "folder": true,
-            "children": [
-                {"name": KEEP_NAME, "folder": false, "size": 57},
-                {"name": "real.css", "folder": false, "size": 4}
-            ]
+        let nodes = [KEEP_NAME, "real.css"].map(|name| {
+            node_from_json(&serde_json::json!({ "name": name, "folder": false })).expect("parse")
         });
-        let node = node_from_json(&v).expect("parse");
-        let entries = children("/design (draft)/newdir", &node.children);
+        let entries = children("/design (draft)/newdir", &nodes);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "real.css");
     }
@@ -1216,6 +1212,38 @@ mod tests {
             .iter()
             .any(|e| e.name == "main.css" && e.kind == FileKind::File));
 
+        // Children arrive as bare names: what each one is comes from the name
+        // or its own metadata, along with the content hash and time.
+        let kind = |entries: &[DirEntry], name: &str| {
+            entries.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("{name}")).kind
+        };
+        assert_eq!(kind(&theme, "hero.module"), FileKind::Directory);
+        assert_eq!(kind(&theme, "v1.2"), FileKind::Directory);
+        let css = theme.iter().find(|e| e.name == "main.css").expect("main.css");
+        assert!(css.etag.is_some() && css.modified == Some(1_721_035_800));
+        let module = fs
+            .list_dir("/design (draft)/themes/example/hero.module")
+            .await
+            .expect("module");
+        assert_eq!(module.len(), 1);
+        assert!(module[0].kind == FileKind::File && module[0].modified.is_none());
+        // Listed but gone: still shown, so a mirror sync can't read it as deleted.
+        let stale = fs.list_dir("/design (draft)/stale").await.expect("stale");
+        assert_eq!(kind(&stale, "gone.css"), FileKind::File);
+        // The published root only has what was published.
+        let live = fs.list_dir("/design (published)").await.expect("published root");
+        assert_eq!(live.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["themes"]);
+
+        // A folder rename moves every file under it.
+        let (old, new) = ("/design (draft)/move me", "/design (draft)/moved");
+        write_file(&session, &format!("{old}/a.css"), b"a").await.expect("a");
+        write_file(&session, &format!("{old}/sub/b.js"), b"b").await.expect("b");
+        fs.rename(old, new).await.expect("rename folder");
+        assert_eq!(read_file(&session, &format!("{new}/sub/b.js")).await.expect("b"), b"b");
+        assert!(!file_exists(&session, &format!("{old}/a.css")).await);
+        fs.delete(new, true).await.expect("delete folder");
+        assert!(!file_exists(&session, &format!("{new}/a.css")).await);
+
         // Upload through the 429-injection hook (first PUT 429s, retry wins).
         let js = "/design (draft)/themes/example/assets/rl429.js";
         write_file(&session, js, b"console.log(1);")
@@ -1223,7 +1251,8 @@ mod tests {
             .expect("put");
         let data = read_file(&session, js).await.expect("get");
         assert_eq!(data, b"console.log(1);");
-        assert_eq!(file_size(&session, js).await, 15);
+        // HubSpot reports no size for design files.
+        assert_eq!(file_size(&session, js).await, 0);
 
         // The extension whitelist rejects client-side before any PUT.
         assert!(write_file(&session, "/design (draft)/evil.exe", b"x")
@@ -1672,5 +1701,51 @@ mod tests {
 
         crate::credentials::delete_secret(&credential_key(&pid));
         eprintln!("hubspot_missing_scope_degrades: OK");
+    }
+
+    /// A personal access key (what `hs account auth` asks for) connects
+    /// through the key exchange, survives its access token being revoked, and
+    /// a key HubSpot refuses fails with a message naming both credentials.
+    /// Same mock run as `live_hubspot_roundtrip` (`FARO_HUBSPOT_MOCK_URL`).
+    #[tokio::test]
+    #[ignore = "requires the HubSpot mock (FARO_HUBSPOT_MOCK_URL)"]
+    async fn hubspot_personal_access_key() {
+        use crate::profiles::ConnectionProfile;
+        use crate::session::hubspot::connect_with_secret;
+
+        let Ok(mock) = std::env::var("FARO_HUBSPOT_MOCK_URL") else {
+            eprintln!("skip: FARO_HUBSPOT_MOCK_URL unset");
+            return;
+        };
+        std::env::set_var("FARO_HUBSPOT_API_BASE", &mock);
+        let profile: ConnectionProfile = serde_json::from_value(serde_json::json!({
+            "id": "hubspot-personal-key-test", "name": "portal", "protocol": "hubspot",
+            "host": "", "port": 443, "username": "", "auth": { "kind": "password", "password": "" }
+        }))
+        .expect("profile");
+
+        // Pasted with a stray newline, as copied from a terminal.
+        let session = connect_with_secret(&profile, Some("personal-key\n".into()))
+            .await
+            .expect("connect");
+        let session = Arc::new(session);
+        assert_eq!(session.account_label().await.expect("label"), "HubSpot portal 987654321");
+        assert!(session.surfaces.files && session.surfaces.hubdb && session.surfaces.pages);
+
+        // Revoked mid-session: a read and an upload each get a fresh token.
+        let expire = || reqwest::Client::new().post(format!("{mock}/__expire")).send();
+        expire().await.expect("expire");
+        let fs = HubSpotFs::new(session.clone());
+        assert!(!fs.list_dir("/hubdb").await.expect("list after revoke").is_empty());
+        expire().await.expect("expire");
+        let css = "/design (draft)/themes/example/personal-key.css";
+        write_file(&session, css, b"a{}").await.expect("upload after revoke");
+        fs.delete(css, false).await.expect("clean up");
+
+        let Err(err) = connect_with_secret(&profile, Some("not-a-key".into())).await else {
+            panic!("a refused key must not connect");
+        };
+        assert!(err.to_string().contains("personal access key"), "{err}");
+        assert!(!err.to_string().contains("not-a-key"), "{err}");
     }
 }

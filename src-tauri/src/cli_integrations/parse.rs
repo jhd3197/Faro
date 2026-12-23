@@ -278,18 +278,31 @@ pub fn render_whoami(ran: &Ran) -> Checked {
 // ---- hs -------------------------------------------------------------------------------
 
 /// HubSpot portals from `hs accounts list` (a text table): rows whose cells
-/// hold a numeric portal id. `(default)` marks the default portal.
+/// hold a numeric portal id. Older CLIs draw borders and mark the default
+/// portal `(default)`; v8 aligns the columns with spaces and names the default
+/// above the table, as `Account: name (id)`.
 pub fn hs_portals(text: &str) -> Vec<(String, String, bool)> {
+    let is_id = |c: &str| c.len() >= 3 && c.len() <= 20 && c.chars().all(|ch| ch.is_ascii_digit());
     let mut out = Vec::new();
+    let mut default_id = None;
     for line in text.lines() {
-        let cells: Vec<&str> = line.split(['│', '|', '║']).map(str::trim).filter(|c| !c.is_empty()).collect();
-        let Some(id_at) = cells.iter().position(|c| c.len() >= 3 && c.len() <= 20 && c.chars().all(|ch| ch.is_ascii_digit())) else {
+        if let Some(named) = line.trim().strip_prefix("Account:") {
+            let id = named.trim_end().strip_suffix(')').and_then(|n| n.rsplit_once('(')).map(|(_, id)| id);
+            default_id = default_id.or(id.filter(|i| is_id(i)));
+            continue;
+        }
+        let bordered = line.contains(['│', '|', '║']);
+        let cells: Vec<&str> = if bordered { line.split(['│', '|', '║']).collect() } else { line.split("  ").collect() };
+        let cells: Vec<&str> = cells.into_iter().map(str::trim).filter(|c| !c.is_empty()).collect();
+        // The last one: a portal can have an all-digit name.
+        let Some(id_at) = cells.iter().rposition(|c| is_id(c)) else {
             continue;
         };
         let id = cells[id_at].to_string();
         let raw_name = if id_at > 0 { cells[0] } else { cells.get(1).copied().unwrap_or("") };
-        let default = line.contains("(default)");
-        let name = raw_name.replace("(default)", "").trim().to_string();
+        let default = line.contains("(default)") || default_id == Some(id.as_str());
+        // v8 nests a sandbox under its parent as `↳ name`.
+        let name = raw_name.replace("(default)", "").trim().trim_start_matches('↳').trim().to_string();
         if !out.iter().any(|(i, _, _): &(String, String, bool)| *i == id) {
             out.push((id, if name.is_empty() { "HubSpot portal".into() } else { name }, default));
         }
@@ -304,7 +317,7 @@ pub fn hs_accounts(ran: &Ran) -> Checked {
     }
     let portals = hs_portals(&ran.stdout);
     if portals.is_empty() {
-        return Checked { state: Some(CliState::SignedOut), accounts: Vec::new(), detail: Some("The HubSpot CLI has no portals yet. Click Sign in (runs `hs init`).".into()) };
+        return Checked { state: Some(CliState::SignedOut), accounts: Vec::new(), detail: Some("The HubSpot CLI has no portals yet. Click Sign in (runs `hs account auth`).".into()) };
     }
     let accounts = portals.iter().map(|(id, name, d)| account(id, &format!("{name} ({id})"), CliState::Ready, *d)).collect();
     Checked { state: Some(CliState::Ready), accounts, detail: None }

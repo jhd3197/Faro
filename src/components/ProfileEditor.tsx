@@ -453,7 +453,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
       ? !!shopifyToken.trim()
       : !!shopifyClientId.trim() && !!shopifyClientSecret.trim());
 
-  // HubSpot: the private-app access token (`pat-…`) lives in the OS keychain
+  // HubSpot: the private-app token or personal access key lives in the OS keychain
   // (`hubspot:{profile_id}`) — never in profiles.json. The editor only ever
   // sets it (one-way) and asks whether one already exists.
   const [hubspotToken, setHubspotToken] = useState("");
@@ -468,10 +468,11 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
   }, [protocol, id]);
 
   const hubspotSecretOk = hubspotSecretSaved || !!hubspotToken.trim();
-  /// HubSpot private-app tokens start with `pat-`; anything else is almost
-  /// certainly the wrong credential pasted in — warn, don't block.
+  /// Private-app tokens start with `pat-`; personal access keys are long
+  /// base64. Anything else is almost certainly the wrong credential pasted in —
+  /// warn, don't block.
   const hubspotPatWarn =
-    !!hubspotToken.trim() && !hubspotToken.trim().startsWith("pat-");
+    !!hubspotToken.trim() && !/^(pat-|[\w+/=-]{60,}$)/.test(hubspotToken.trim());
 
   // Dynamics 365: two auth modes. Client credentials: the app-registration
   // credential lives in the OS keychain (`dynamics:{profile_id}`,
@@ -931,7 +932,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
                     !shopifySecretOk && "API credential",
                   ]
                 : isHubSpot
-                  ? [!hubspotSecretOk && "private-app token"]
+                  ? [!hubspotSecretOk && "token or access key"]
                   : isDynamics
                     ? [
                         !dynamicsUrlOk && "environment URL",
@@ -3332,14 +3333,15 @@ function HubSpotSection({
 }) {
   return (
     <>
-      <Field label="Private app access token">
-        <PasswordInput value={token} onChange={setToken} />
+      <Field label="Private app token or personal access key">
+        <PasswordInput value={token} onChange={setToken} generate={false} />
       </Field>
 
       <Hint label="HubSpot connection help">
         No URL needed — the token identifies your portal; the API base
-        (api.hubapi.com) is fixed. Create a private app in your HubSpot portal
-        (Settings → Integrations → Private Apps). Each scope unlocks a root:{" "}
+        (api.hubapi.com) is fixed. Paste a private-app token (Settings →
+        Integrations → Private Apps) or the personal access key you use with{" "}
+        <code>hs account auth</code>. Each scope unlocks a root:{" "}
         <code>content</code> for the design roots, <code>files</code> for the
         File Manager, <code>hubdb</code> for HubDB tables — any one is enough
         to connect; roots without their scope stay hidden.
@@ -3351,8 +3353,8 @@ function HubSpotSection({
 
       {patWarn && (
         <Hint tone="warn">
-          Private-app tokens start with <code>pat-</code> — double-check that
-          you pasted the right credential.
+          This doesn't look like a private-app token (<code>pat-…</code>) or a
+          personal access key — double-check that you pasted the right credential.
         </Hint>
       )}
 
