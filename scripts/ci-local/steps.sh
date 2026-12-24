@@ -24,7 +24,7 @@ step() {
   NAMES+=("$name ($((SECONDS - t0))s)")
 }
 
-step "actionlint" actionlint -shellcheck= .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/release-notes.yml
+step "actionlint" actionlint -shellcheck= .github/workflows/*.yml
 step "npm ci" npm ci --cache /cache/npm --no-audit --no-fund
 step "unit tests" npm run test:unit
 step "typescript + vite build" npm run build
