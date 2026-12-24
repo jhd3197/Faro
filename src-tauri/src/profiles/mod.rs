@@ -727,6 +727,31 @@ fn for_disk(profiles: &[ConnectionProfile], keychain: bool) -> Vec<ConnectionPro
         .collect()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Organization {
+    pub id: String,
+    pub group: Option<String>,
+    pub sort_order: Option<u32>,
+}
+impl From<&ConnectionProfile> for Organization {
+    fn from(p: &ConnectionProfile) -> Self { Self { id: p.id.clone(), group: p.group.clone(), sort_order: p.sort_order } }
+}
+
+fn inherit_gateway(mut p: ConnectionProfile, groups: &std::collections::BTreeMap<String, String>) -> ConnectionProfile {
+    if !matches!(p.protocol.as_str(), "sftp" | "ssh" | "") || p.jump_profile.is_some() || p.jump_host.is_some() || p.proxy.is_some() || p.proxy_command.is_some() { return p; }
+    let mut group = p.group.as_deref().unwrap_or("");
+    while !group.is_empty() {
+        if let Some(id) = groups.get(group) {
+            // The gateway itself may live in the group it serves.
+            if id != &p.id { p.jump_profile = Some(id.clone()); }
+            break;
+        }
+        group = group.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
+    }
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1011,29 +1036,4 @@ mod tests {
 
         credentials::delete_secret(&pp_purpose);
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Organization {
-    pub id: String,
-    pub group: Option<String>,
-    pub sort_order: Option<u32>,
-}
-impl From<&ConnectionProfile> for Organization {
-    fn from(p: &ConnectionProfile) -> Self { Self { id: p.id.clone(), group: p.group.clone(), sort_order: p.sort_order } }
-}
-
-fn inherit_gateway(mut p: ConnectionProfile, groups: &std::collections::BTreeMap<String, String>) -> ConnectionProfile {
-    if !matches!(p.protocol.as_str(), "sftp" | "ssh" | "") || p.jump_profile.is_some() || p.jump_host.is_some() || p.proxy.is_some() || p.proxy_command.is_some() { return p; }
-    let mut group = p.group.as_deref().unwrap_or("");
-    while !group.is_empty() {
-        if let Some(id) = groups.get(group) {
-            // The gateway itself may live in the group it serves.
-            if id != &p.id { p.jump_profile = Some(id.clone()); }
-            break;
-        }
-        group = group.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
-    }
-    p
 }
