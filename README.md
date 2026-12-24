@@ -25,7 +25,8 @@
   <a href="#mount-a-server-as-a-folder">Mount as a folder</a> ·
   <a href="#transfers">Transfers</a> ·
   <a href="#agent-bridge">Agent Bridge</a> ·
-  <a href="#develop">Build from source</a>
+  <a href="#develop">Build from source</a> ·
+  <a href="#sponsors">Sponsors</a>
 </p>
 
 <p align="center">
@@ -274,10 +275,27 @@ Planned work includes SMB/CIFS support, bidirectional sync with conflict resolut
 
 Contributions to backends, transfer reliability, UI, tests, and documentation are welcome. [Open an issue](https://github.com/jhd3197/faro/issues) to discuss a larger change, or submit a pull request with a description and verification steps.
 
-<a name="-support-faro"></a>
-## Support Faro
+## Sponsors
 
-Faro is free and open source. Support development through [GitHub Sponsors](https://github.com/sponsors/jhd3197) or [Buy Me a Coffee](https://buymeacoffee.com/jhd3197), or [star the repository](https://github.com/jhd3197/faro).
+<p align="center">Thanks to everyone who helps keep Faro free and open source.</p>
+
+<!-- sponsors:start -->
+<p align="center">
+  <a href="https://github.com/PechkinWork"><img src="docs/images/sponsors/PechkinWork.svg" alt="@PechkinWork" /></a>
+</p>
+<!-- sponsors:end -->
+
+<a name="-support-faro"></a>
+### Support Faro
+
+**Want your name here?** Give **US$10 in total** and I’ll add your GitHub name and avatar to all four READMEs. At **US$5 a month or more**, you get a larger avatar for as long as you sponsor.
+
+<p align="center">
+  <a href="https://github.com/sponsors/jhd3197?frequency=one-time"><img src="docs/images/sponsors/once-en.svg" alt="Make a one-time donation on GitHub Sponsors" /></a>
+  <a href="https://github.com/sponsors/jhd3197?frequency=recurring"><img src="docs/images/sponsors/monthly-en.svg" alt="Sponsor Faro monthly on GitHub Sponsors" /></a>
+</p>
+
+To be listed, choose public visibility on GitHub Sponsors or include your GitHub username in a public [Buy Me a Coffee](https://buymeacoffee.com/jhd3197) message. Private donations stay private. You can also [star Faro](https://github.com/jhd3197/faro).
 
 <details>
 <summary><strong>Cryptocurrency donations</strong></summary>

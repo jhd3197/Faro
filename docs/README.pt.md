@@ -15,7 +15,7 @@
   <a href="https://discord.gg/ZKk6tkCQfG"><img src="https://img.shields.io/badge/Discord-Faro-e9bd69?style=flat-square&amp;labelColor=181e28" alt="Entrar no Discord" /></a>
 </p>
 
-<p align="center"><a href="https://github.com/jhd3197/faro/releases/latest">Baixar Faro</a> · <a href="https://www.youtube.com/watch?v=nL9r3c9-5Kc">Ver a demonstração</a> · <a href="#screenshots">Capturas</a> · <a href="#transfers">Transferências</a> · <a href="#agent-bridge">Agent Bridge</a> · <a href="#develop">Compilar</a></p>
+<p align="center"><a href="https://github.com/jhd3197/faro/releases/latest">Baixar Faro</a> · <a href="https://www.youtube.com/watch?v=nL9r3c9-5Kc">Ver a demonstração</a> · <a href="#screenshots">Capturas</a> · <a href="#transfers">Transferências</a> · <a href="#agent-bridge">Agent Bridge</a> · <a href="#develop">Compilar</a> · <a href="#sponsors">Patrocinadores</a></p>
 
 <p align="center"><a href="../README.md">English</a> · <a href="README.es.md">Español</a> · <a href="README.zh-CN.md">中文版</a> · Português</p>
 
@@ -250,9 +250,27 @@ O trabalho planejado inclui SMB/CIFS, sincronização bidirecional com resoluç�
 
 Contribuições para tipos de conexão, confiabilidade das transferências, interface, testes e documentação são bem-vindas. [Abra uma issue](https://github.com/jhd3197/faro/issues) para discutir uma mudança maior ou envie um pull request com uma descrição e os passos de verificação.
 
-## Apoie o Faro
+<a name="sponsors"></a>
+## Patrocinadores
 
-O Faro é gratuito e de código aberto. Apoie o desenvolvimento pelo [GitHub Sponsors](https://github.com/sponsors/jhd3197) ou [Buy Me a Coffee](https://buymeacoffee.com/jhd3197), ou [dê uma estrela ao repositório](https://github.com/jhd3197/faro).
+<p align="center">Obrigado a todos que ajudam a manter o Faro gratuito e de código aberto.</p>
+
+<!-- sponsors:start -->
+<p align="center">
+  <a href="https://github.com/PechkinWork"><img src="images/sponsors/PechkinWork.svg" alt="@PechkinWork" /></a>
+</p>
+<!-- sponsors:end -->
+
+### Apoie o Faro
+
+**Quer ver seu nome aqui?** Quando suas contribuições somarem **US$ 10**, vou incluir seu nome de usuário e seu avatar do GitHub nos quatro READMEs. Quem contribui com **US$ 5 por mês ou mais** ganha um avatar maior enquanto o patrocínio mensal estiver ativo.
+
+<p align="center">
+  <a href="https://github.com/sponsors/jhd3197?frequency=one-time"><img src="images/sponsors/once-pt.svg" alt="Fazer uma doação única pelo GitHub Sponsors" /></a>
+  <a href="https://github.com/sponsors/jhd3197?frequency=recurring"><img src="images/sponsors/monthly-pt.svg" alt="Patrocinar o Faro mensalmente pelo GitHub Sponsors" /></a>
+</p>
+
+Escolha um patrocínio público no GitHub ou inclua seu usuário do GitHub em uma mensagem pública no [Buy Me a Coffee](https://buymeacoffee.com/jhd3197). Doações privadas não são divulgadas. Você também pode [dar uma estrela ao Faro](https://github.com/jhd3197/faro).
 
 <details>
 <summary><strong>Doações em criptomoedas</strong></summary>
