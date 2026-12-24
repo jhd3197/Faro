@@ -168,7 +168,9 @@ export function UpdateChip() {
         {cliShown && cli.status && (
           <div className="space-y-2.5 p-3">
             <p className="text-sm text-text">
-              faro-cli v{cli.status.cliVersion} is older than Faro v{cli.status.appVersion}.
+              {cli.status.cliVersion
+                ? `faro-cli v${cli.status.cliVersion} is older than Faro v${cli.status.appVersion}.`
+                : "Your faro-cli doesn't start. Updating replaces it."}
             </p>
             <div className="flex flex-wrap items-center gap-1.5">
               <Btn size="sm" variant={appShown ? "default" : "primary"} busy={cli.busy} onClick={() => void cli.update()}>

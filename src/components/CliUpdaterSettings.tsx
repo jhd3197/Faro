@@ -57,7 +57,7 @@ export function CliUpdaterSettings() {
           ) : missing ? (
             <Status tone="off">Not installed</Status>
           ) : status.stale ? (
-            <Status tone="warn">Older than Faro v{status.appVersion}</Status>
+            <Status tone="warn">{status.cliVersion ? `Older than Faro v${status.appVersion}` : "Doesn't start"}</Status>
           ) : (
             <Status tone="ok">Up to date</Status>
           )}

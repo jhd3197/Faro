@@ -107,6 +107,19 @@ pub async fn reorder_profiles(
     state.profiles.reorder(&ids).await.map_err(err)
 }
 
+/// The keychain purpose of the credential a storefront or CMS connection keeps
+/// outside its profile, so deleting the connection can delete it too.
+fn site_credential_key(protocol: &str, profile_id: &str) -> Option<String> {
+    use crate::session::{dynamics, hubspot, shopify, wordpress};
+    match protocol {
+        "shopify" => Some(shopify::credential_key(profile_id)),
+        "hubspot" => Some(hubspot::credential_key(profile_id)),
+        "wordpress" => Some(wordpress::credential_key(profile_id)),
+        "dynamics" => Some(dynamics::credential_key(profile_id)),
+        _ => None,
+    }
+}
+
 #[tauri::command]
 pub async fn delete_profile(
     id: String,
@@ -125,15 +138,17 @@ pub async fn delete_profile(
                 crate::oauth::delete_tokens(crate::session::gdrive::GDRIVE_SERVICE, &id)
             }
             "box" => crate::oauth::delete_tokens(crate::session::boxdrive::BOX_SERVICE, &id),
-            "shopify" => {
-                // Keychain-stored Admin credential (never in profiles.json).
-                let key = crate::session::shopify::credential_key(&id);
-                crate::credentials::delete_secret(&key);
-                let _ = state
-                    .db
-                    .forget_keychain(crate::credentials::SERVICE, &key);
+            "dynamics" => {
+                crate::oauth::delete_tokens(crate::session::dynamics::DYNAMICS_TOKEN_SERVICE, &id)
             }
             _ => {}
+        }
+        // Keychain-stored site credential (never in profiles.json).
+        if let Some(key) = site_credential_key(&p.protocol, &id) {
+            crate::credentials::delete_secret(&key);
+            let _ = state
+                .db
+                .forget_keychain(crate::credentials::SERVICE, &key);
         }
         if matches!(p.protocol.as_str(), "dropbox" | "onedrive" | "gdrive" | "box") {
             let purpose = crate::oauth::app_secret_purpose(&id);
@@ -3378,4 +3393,18 @@ pub async fn sync_recovery_purge(session_id: String, root: String, local: bool, 
     let session = state.sessions.get(&session_id).await.ok_or("Session not found")?;
     let fs: Box<dyn RemoteFs> = if local { Box::new(crate::remotefs::local::LocalFs) } else { fs_for_session(&session) };
     crate::sync::recovery::purge(fs.as_ref(), &root, staging, days, &entries).await.map_err(err)
+}
+
+#[cfg(test)]
+mod site_credential_tests {
+    use super::site_credential_key;
+
+    // These must match the purposes the connection editor saves under.
+    #[test]
+    fn deleting_a_site_connection_finds_its_credential() {
+        for protocol in ["shopify", "hubspot", "wordpress", "dynamics"] {
+            assert_eq!(site_credential_key(protocol, "p1"), Some(format!("{protocol}:p1")));
+        }
+        assert_eq!(site_credential_key("sftp", "p1"), None);
+    }
 }

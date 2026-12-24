@@ -1,0 +1,69 @@
+name: Sync README sponsors
+
+# Set SPONSORS_READ_TOKEN to a classic read:user token owned by jhd3197.
+# Manual public acknowledgements for other platforms live in scripts/github-sponsors.mjs.
+on:
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Check sponsor changes without pushing
+        type: boolean
+        default: true
+
+concurrency:
+  group: readme-sponsors
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: github.repository == 'jhd3197/Faro' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Read public sponsorships
+        env:
+          SPONSORS_READ_TOKEN: ${{ secrets.SPONSORS_READ_TOKEN }}
+        run: node scripts/github-sponsors.mjs > "$RUNNER_TEMP/public-sponsors.json"
+
+      - name: Refresh the four READMEs on each branch
+        shell: bash
+        env:
+          PREVIEW: ${{ inputs.preview || false }}
+        run: |
+          set -euo pipefail
+          # Run the same main-branch renderer on both independent trees.
+          cp scripts/generate-readme-sponsors.mjs "$RUNNER_TEMP/render.mjs"
+          git fetch --no-tags --depth=1 origin refs/heads/dev:refs/remotes/origin/dev
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          refs=()
+          for branch in main dev; do
+            base="$GITHUB_SHA"
+            if [[ "$branch" == dev ]]; then base=origin/dev; fi
+            git checkout --quiet --detach "$base"
+            node "$RUNNER_TEMP/render.mjs" --sync "$RUNNER_TEMP/public-sponsors.json"
+            git add -A -- README.md docs/README.es.md docs/README.pt.md docs/README.zh-CN.md docs/images/sponsors
+            if git diff --cached --quiet; then
+              echo "$branch sponsors are current."
+              continue
+            fi
+            git diff --cached --check
+            git diff --cached --shortstat
+            git commit --quiet -m 'Refresh public Faro sponsors [skip ci]'
+            refs+=("$(git rev-parse HEAD):refs/heads/$branch")
+          done
+          # Never merge branches or overwrite a newer tip. If either moved,
+          # Git rejects the whole push and the next run recomputes both.
+          if [[ "$PREVIEW" != true && ${#refs[@]} -gt 0 ]]; then
+            git push --atomic --no-follow-tags origin "${refs[@]}"
+          fi

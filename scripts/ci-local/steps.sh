@@ -6,8 +6,16 @@ set -u
 export CARGO_TARGET_DIR=/cache/target CHROME_PATH=/usr/bin/google-chrome CARGO_TERM_COLOR=never NO_COLOR=1
 
 # CI's dtolnay/rust-toolchain@stable always takes the newest stable; so do we,
-# or a lint added in a new release only shows up after the push.
-rustup update stable --no-self-update >/dev/null 2>&1
+# or a lint added in a new release only shows up after the push. The toolchain
+# lives on the cache volume: rustup can't replace files from an image layer
+# ("Invalid cross-device link"), so updating the image's own copy always fails.
+export RUSTUP_HOME=/cache/rustup
+if ! { rustup toolchain install stable --profile minimal --component clippy --no-self-update \
+       && rustup default stable; } >/logs/rustup.log 2>&1; then
+  tail -20 /logs/rustup.log
+  echo "Could not install the newest stable Rust, so this run would not match CI."
+  exit 1
+fi
 echo "rustc: $(rustc --version)"
 
 find /w -mindepth 1 -delete 2>/dev/null; mkdir -p /w
@@ -24,7 +32,7 @@ step() {
   NAMES+=("$name ($((SECONDS - t0))s)")
 }
 
-step "actionlint" actionlint -shellcheck= .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/release-notes.yml
+step "actionlint" actionlint -shellcheck= .github/workflows/*.yml
 step "npm ci" npm ci --cache /cache/npm --no-audit --no-fund
 step "unit tests" npm run test:unit
 step "typescript + vite build" npm run build
