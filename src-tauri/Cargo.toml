@@ -115,6 +115,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dirs = "5"
 sha2 = "0.10"
+# Checks the release signature on a downloaded faro-cli. Same crate and key as
+# the Tauri updater.
+minisign-verify = "0.3"
 # MD5 for S3 ETag checks of uploads (Plan 24, the `transferVerify` setting).
 md-5 = "0.10"
 base64 = "0.22"

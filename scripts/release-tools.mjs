@@ -49,7 +49,13 @@ export function verifyAssets(release, version) {
     names.add(asset.name);
     if (!Number.isSafeInteger(asset.size) || asset.size <= 0) throw new Error(`Empty or invalid release asset: ${asset.name}`);
   }
-  const missing = requiredAssets(version).filter(name => !names.has(name));
+  // latest.json means the signing key was available, so the CLI must be signed
+  // too: Faro and `faro-cli self-update` refuse one without a signature.
+  const required = requiredAssets(version);
+  if (names.has('latest.json')) {
+    required.push(...required.filter(name => name.startsWith('faro-cli-')).map(name => `${name}.sig`));
+  }
+  const missing = required.filter(name => !names.has(name));
   if (missing.length) throw new Error(`Release is incomplete: ${missing.join(', ')}`);
 }
 

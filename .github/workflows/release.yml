@@ -353,6 +353,12 @@ jobs:
             cp "src-tauri/target/${{ matrix.target }}/release/faro-cli" "dist/${{ matrix.asset }}"
           fi
 
+      # The Windows CLI in 1.4.28 to 1.4.33 built fine but never started.
+      - name: Check that it starts
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: ./dist/${{ matrix.asset }} --version
+
       - name: Save binary for publication
         uses: actions/upload-artifact@v4
         with:
@@ -440,6 +446,28 @@ jobs:
           path: binaries
           merge-multiple: true
 
+      # The app and `faro-cli self-update` only install a CLI that carries a
+      # signature from the updater key (docs/updater-key-custody.md). The key is
+      # given to the signing step alone, not to the npm install.
+      - name: Install the signing tool
+        run: npm ci --ignore-scripts
+
+      - name: Sign the CLI binaries
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY not set — faro-cli is unsigned, so Faro will refuse to install or update it."
+            exit 0
+          fi
+          for asset in binaries/faro-cli-*; do
+            npx --no-install tauri signer sign --password "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" "$asset" >/dev/null
+            test -s "$asset.sig"
+          done
+
       # A failed upload now requires rerunning only this job, not compiling again.
       - name: Upload binaries to the draft release
         env:
@@ -524,6 +552,7 @@ jobs:
             else hs="${size} B"; fi
             row="| [\`${name}\`](${base}/${name}) | ${hs} |"$'\n'
             case "$name" in
+              *.sig)                   ;;
               *.dmg|*.app.tar.gz)      mac="${mac}${row}" ;;
               *-setup.exe|*.msi|*-portable.zip) win="${win}${row}" ;;
               *.AppImage|*.deb|*.rpm)  lin="${lin}${row}" ;;
