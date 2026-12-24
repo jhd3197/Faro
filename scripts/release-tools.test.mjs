@@ -62,6 +62,18 @@ for (const missing of requiredAssets(version)) {
   });
 }
 
+test('a release with signed updates must sign every CLI download too', () => {
+  const release = complete();
+  release.assets.push({ name: 'latest.json', size: 123 });
+  const signatures = requiredAssets(version).filter(name => name.startsWith('faro-cli-')).map(name => `${name}.sig`);
+  assert.equal(signatures.length, 4);
+  assert.throws(() => verifyAssets(release, version), /faro-cli-windows-x86_64\.exe\.sig/);
+  release.assets.push(...signatures.slice(1).map(name => ({ name, size: 123 })));
+  assert.throws(() => verifyAssets(release, version), /faro-cli-macos-arm64\.sig/);
+  release.assets.push({ name: signatures[0], size: 123 });
+  verifyAssets(release, version);
+});
+
 test('wrong versions, empty assets, duplicates and malformed listings are rejected', () => {
   assert.throws(() => verifyAssets(complete(), '1.2.4'), /tag/);
   assert.throws(() => requiredAssets('../invalid'), /version/);

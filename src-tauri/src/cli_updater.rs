@@ -12,6 +12,7 @@
 
 use crate::proc::NoConsoleWindow;
 use anyhow::{Context, Result};
+use minisign_verify::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -58,7 +59,7 @@ pub struct CliStatus {
     pub cli_path: Option<String>,
     pub cli_version: Option<String>,
     pub app_version: String,
-    /// installed && cli_version < app_version.
+    /// Installed, and older than the app or unable to start (no `cli_version`).
     pub stale: bool,
     /// A one-line result of the last action (update/install), for the UI.
     pub message: Option<String>,
@@ -117,10 +118,7 @@ impl CliUpdater {
         let app_version = env!("CARGO_PKG_VERSION").to_string();
         let cli_path = locate_cli();
         let cli_version = cli_path.as_ref().and_then(|p| read_cli_version(p));
-        let stale = match (&cli_version, parse_semver(&app_version)) {
-            (Some(cv), Some(app)) => parse_semver(cv).map(|c| c < app).unwrap_or(false),
-            _ => false,
-        };
+        let stale = cli_path.is_some() && needs_update(cli_version.as_deref(), &app_version);
         let status = CliStatus {
             mode,
             installed: cli_path.is_some(),
@@ -134,13 +132,13 @@ impl CliUpdater {
         status
     }
 
-    /// Bring the CLI up to date: delegate to `faro-cli self-update` when the
-    /// binary exists (reusing its tested download+swap), otherwise download the
-    /// matching asset into an app-owned `bin/` dir. Re-checks and returns status.
+    /// Bring the CLI up to date: replace the installed binary, or put one in an
+    /// app-owned `bin/` dir when there is none. Either way the download must
+    /// carry a valid release signature. Re-checks and returns status.
     pub async fn update(&self, app: &AppHandle) -> Result<CliStatus, String> {
         let located = locate_cli();
         let message = match &located {
-            Some(path) => run_self_update(path).await,
+            Some(path) => update_installed(path).await,
             None => install_missing(app).await,
         };
         let mut status = self.check().await;
@@ -158,6 +156,16 @@ impl CliUpdater {
     async fn set_mode(&self, mode: CliUpdateMode) -> Result<()> {
         self.settings.lock().await.mode = mode;
         self.persist().await
+    }
+}
+
+/// Whether an installed CLI should be replaced. One that can't report a version
+/// doesn't start (the Windows CLI in 1.4.28 to 1.4.33), so it needs a new copy.
+fn needs_update(cli_version: Option<&str>, app_version: &str) -> bool {
+    match (cli_version, parse_semver(app_version)) {
+        (None, _) => true,
+        (Some(cli), Some(app)) => parse_semver(cli).is_some_and(|c| c < app),
+        _ => false,
     }
 }
 
@@ -191,28 +199,6 @@ fn locate_cli() -> Option<PathBuf> {
     crate::path_integration::which_faro_cli()
 }
 
-/// `<cli> self-update` — the CLI does the GitHub download + in-place swap.
-async fn run_self_update(path: &std::path::Path) -> Result<String, String> {
-    let out = tokio::process::Command::new(path)
-        .arg("self-update")
-        .no_console_window()
-        .output()
-        .await
-        .map_err(|e| format!("run {} self-update: {e}", path.display()))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if out.status.success() {
-        // The CLI prints "Updated faro-cli: vX → vY" (or "already up to date").
-        Ok(stdout
-            .lines()
-            .find(|l| l.starts_with("Updated") || l.contains("up to date"))
-            .unwrap_or("faro-cli updated")
-            .to_string())
-    } else {
-        Err(format!("faro-cli self-update failed: {}", stderr.trim()))
-    }
-}
-
 /// The release asset name matching this OS/arch (mirrors the release workflow).
 /// Shared with `faro-cli self-update`.
 pub fn target_asset_name() -> Result<&'static str, String> {
@@ -225,12 +211,82 @@ pub fn target_asset_name() -> Result<&'static str, String> {
     })
 }
 
-/// Download the matching release asset into an app-owned `bin/` directory when no
-/// CLI is on PATH. Not added to PATH (that's OS-specific and intrusive) — the UI
-/// reports the path so the user can wire it up.
-async fn install_missing(app: &AppHandle) -> Result<String, String> {
-    let asset = target_asset_name()?;
+/// Check that `bytes` is the release asset `asset`, signed with Faro's release
+/// key. `signature` is the content of the `.sig` file published beside it.
+/// Nothing downloaded may be written to disk as a program before this passes.
+pub fn verify_release_asset(bytes: &[u8], signature: &str, asset: &str) -> Result<(), String> {
+    verify_with_key(&release_public_key()?, bytes, signature, asset)
+}
+
+/// The updater's public key, read from `tauri.conf.json` so that rotating the
+/// key changes it in one place.
+fn release_public_key() -> Result<String, String> {
+    let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+        .map_err(|e| format!("read the built-in release key: {e}"))?;
+    conf.pointer("/plugins/updater/pubkey")
+        .and_then(|k| k.as_str())
+        .map(String::from)
+        .ok_or_else(|| "this build has no release key".to_string())
+}
+
+fn verify_with_key(key: &str, bytes: &[u8], signature: &str, asset: &str) -> Result<(), String> {
+    let refuse = |why: String| format!("{asset} was not installed: {why}");
+    let key = decode_base64_text(key)
+        .and_then(|k| PublicKey::decode(&k).map_err(err))
+        .map_err(|e| refuse(format!("the built-in release key is unreadable ({e})")))?;
+    let signature = decode_base64_text(signature)
+        .and_then(|s| Signature::decode(&s).map_err(err))
+        .map_err(|e| refuse(format!("its signature is unreadable ({e})")))?;
+    key.verify(bytes, &signature, false)
+        .map_err(|_| refuse("it does not match its release signature".into()))?;
+    // The signed comment names the file, so a genuine binary for another
+    // platform, or another program, can't stand in for this one.
+    let signed_name = signature
+        .trusted_comment()
+        .split('\t')
+        .find_map(|field| field.strip_prefix("file:"));
+    if signed_name != Some(asset) {
+        return Err(refuse(format!(
+            "its signature is for {}",
+            signed_name.unwrap_or("an unnamed file")
+        )));
+    }
+    Ok(())
+}
+
+/// Tauri stores minisign keys and signatures base64-encoded as a whole.
+fn decode_base64_text(text: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(text.trim())
+        .map_err(err)?;
+    String::from_utf8(raw).map_err(err)
+}
+
+/// Shown when there is no `.sig` for the CLI: every release up to 1.4.33.
+pub fn unsigned_release_message(asset: &str) -> String {
+    format!(
+        "{asset} was not installed: there is no such release, or it has no signature for this file. \
+         You can download it yourself from https://github.com/{RELEASE_REPO}/releases"
+    )
+}
+
+/// Download the latest release's CLI and return it only if its signature is good.
+async fn download_verified(asset: &str) -> Result<Vec<u8>, String> {
     let url = format!("https://github.com/{RELEASE_REPO}/releases/latest/download/{asset}");
+    let sig_url = format!("{url}.sig");
+    let response = reqwest::get(&sig_url)
+        .await
+        .map_err(|e| format!("download {sig_url}: {e}"))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(unsigned_release_message(asset));
+    }
+    let signature = response
+        .error_for_status()
+        .map_err(|e| format!("download {sig_url}: {e}"))?
+        .text()
+        .await
+        .map_err(|e| format!("read signature: {e}"))?;
     let bytes = reqwest::get(&url)
         .await
         .map_err(|e| format!("download {url}: {e}"))?
@@ -239,29 +295,84 @@ async fn install_missing(app: &AppHandle) -> Result<String, String> {
         .bytes()
         .await
         .map_err(|e| format!("read download: {e}"))?;
-    if bytes.len() < 200_000 {
-        return Err(format!(
-            "downloaded asset is only {} bytes — that doesn't look like faro-cli",
-            bytes.len()
-        ));
-    }
+    verify_release_asset(&bytes, &signature, asset)?;
+    Ok(bytes.to_vec())
+}
+
+/// Replace an installed CLI. The app downloads and checks the file itself: the
+/// copy being replaced may predate signature checks, so its own `self-update`
+/// can't be trusted to make them.
+async fn update_installed(path: &std::path::Path) -> Result<String, String> {
+    // On macOS and Linux the PATH entry is a symlink; replace what it points to.
+    let target = std::fs::canonicalize(path)
+        .map_err(|e| format!("resolve {}: {e}", path.display()))?;
+    let bytes = download_verified(target_asset_name()?).await?;
+    swap_binary_at(&target, &bytes).map_err(|e| format!("{e:#}"))?;
+    Ok(match read_cli_version(&target) {
+        Some(v) => format!("Updated faro-cli to v{v}"),
+        None => "faro-cli updated".into(),
+    })
+}
+
+/// Install the CLI into an app-owned `bin/` directory when none is on PATH. Not
+/// added to PATH (that's OS-specific and intrusive) — the UI reports the path so
+/// the user can wire it up.
+async fn install_missing(app: &AppHandle) -> Result<String, String> {
+    let bytes = download_verified(target_asset_name()?).await?;
     let dir = app
         .path()
         .app_data_dir()
         .map_err(|e| format!("resolve app_data_dir: {e}"))?
         .join("bin");
     std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let name = if cfg!(windows) { "faro-cli.exe" } else { "faro-cli" };
-    let dest = dir.join(name);
-    std::fs::write(&dest, &bytes).map_err(|e| format!("write {}: {e}", dest.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
-    }
+    let dest = dir.join(if cfg!(windows) { "faro-cli.exe" } else { "faro-cli" });
+    swap_binary_at(&dest, &bytes).map_err(|e| format!("{e:#}"))?;
     Ok(format!("installed faro-cli to {} (add it to your PATH)", dest.display()))
 }
 
+/// Replace the binary at `target` with `new_bytes`. A running exe can't be
+/// overwritten in place on Windows (and to stay crash-safe on Unix), so write the
+/// new bytes to a sibling temp file on the same volume, then rename: on Unix an
+/// atomic rename over the target (the running process keeps the old inode); on
+/// Windows, move the current exe aside first (allowed while running), move the
+/// new one in, and leave the `.old` for the OS to reap. `target` may not exist yet.
+/// Callers must have checked `new_bytes` with [`verify_release_asset`].
+pub fn swap_binary_at(target: &std::path::Path, new_bytes: &[u8]) -> Result<()> {
+    let dir = target
+        .parent()
+        .context("target has no parent directory")?;
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("faro-cli");
+    let new_path = dir.join(format!("{file_name}.new"));
+    std::fs::write(&new_path, new_bytes)
+        .with_context(|| format!("write {}", new_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755))
+            .context("chmod +x the new binary")?;
+        std::fs::rename(&new_path, target)
+            .with_context(|| format!("replace {}", target.display()))?;
+    }
+    #[cfg(windows)]
+    if !target.exists() {
+        std::fs::rename(&new_path, target).context("move the new exe into place")?;
+    } else {
+        let old_path = dir.join(format!("{file_name}.old"));
+        let _ = std::fs::remove_file(&old_path); // clear a stale one
+        std::fs::rename(target, &old_path).context("rename current exe aside")?;
+        if let Err(e) = std::fs::rename(&new_path, target) {
+            // Roll back so the user isn't left without a binary.
+            let _ = std::fs::rename(&old_path, target);
+            let _ = std::fs::remove_file(&new_path);
+            return Err(anyhow::Error::new(e).context("move the new exe into place"));
+        }
+        let _ = std::fs::remove_file(&old_path); // often locked while running; ignore
+    }
+    Ok(())
+}
 /// Parse `MAJOR.MINOR.PATCH` (ignoring pre-release/build metadata) into a
 /// comparable tuple; None if it isn't semver-shaped. Shared with faro-cli.
 pub fn parse_semver(s: &str) -> Option<(u64, u64, u64)> {
@@ -323,7 +434,80 @@ pub async fn cli_updater_set_mode(
 
 #[cfg(test)]
 mod tests {
-    use super::{locate_cli, parse_semver, read_cli_version};
+    use super::{
+        locate_cli, needs_update, parse_semver, read_cli_version, release_public_key,
+        swap_binary_at, verify_release_asset, verify_with_key, PublicKey,
+    };
+
+    // Made with `tauri signer sign`, as the release workflow does, using a
+    // throwaway key that signs nothing else.
+    const TEST_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJCMTFFQjlEODU0MzhFMzIKUldReWprT0ZuZXNSdS9hbkhTQlF5R3ZSTjZ4VFJZNXZDQi9pWnl5VFduTlJOd3RDZVVXeEdxeDgK";
+    const TEST_SIGNATURE: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVReWprT0ZuZXNSdTkxSnhnLyszanZKdjMxajBmZ2M2TVdDUEYrdm4vcmExOVJxN2RkR0pjR3QzSWtvNC9QMDNuelNSMC9JRUdxS0dFeTdxQTQyQ2JuNkNTeFBoaDRrUFFNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MDc0NTEwCWZpbGU6ZmFyby1jbGktbGludXgteDg2XzY0ClBQMi83YVQrRmhwZXA1b2lCUWhpNHhTNWkvOGVvcWFCWC9MRWd5TVlvMDFGaDlDTUFNQVlYL08vaWxobDdEVjJ5V0xYRWI0NFZzbm5YYVZqWHphckRRPT0K";
+    const SIGNED_FILE: &[u8] = b"pretend faro-cli binary\n";
+    const SIGNED_NAME: &str = "faro-cli-linux-x86_64";
+
+    #[test]
+    fn an_old_or_broken_cli_needs_an_update() {
+        assert!(needs_update(Some("1.4.20"), "1.4.33"));
+        assert!(needs_update(None, "1.4.33"));
+        assert!(!needs_update(Some("1.4.33"), "1.4.33"));
+        assert!(!needs_update(Some("1.5.0"), "1.4.33"));
+    }
+
+    #[test]
+    fn accepts_a_file_that_matches_its_signature() {
+        verify_with_key(TEST_KEY, SIGNED_FILE, TEST_SIGNATURE, SIGNED_NAME).unwrap();
+        // The .sig file may end in a newline.
+        let with_newline = format!("{TEST_SIGNATURE}\n");
+        verify_with_key(TEST_KEY, SIGNED_FILE, &with_newline, SIGNED_NAME).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_changed_file() {
+        for changed in [&b"pretend faro-cli binarY\n"[..], &b"pretend faro-cli binary\nX"[..], b""] {
+            let e = verify_with_key(TEST_KEY, changed, TEST_SIGNATURE, SIGNED_NAME).unwrap_err();
+            assert!(e.contains("does not match"), "{e}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_genuine_file_under_another_name() {
+        let e = verify_with_key(TEST_KEY, SIGNED_FILE, TEST_SIGNATURE, "faro-cli-macos-arm64")
+            .unwrap_err();
+        assert!(e.contains("signature is for faro-cli-linux-x86_64"), "{e}");
+    }
+
+    #[test]
+    fn refuses_a_signature_from_another_key() {
+        // Same file and signature, checked against the key this build ships with.
+        assert!(verify_release_asset(SIGNED_FILE, TEST_SIGNATURE, SIGNED_NAME).is_err());
+    }
+
+    #[test]
+    fn refuses_a_missing_or_garbled_signature() {
+        for bad in ["", "Not Found", "<!doctype html>", "aGVsbG8="] {
+            assert!(verify_with_key(TEST_KEY, SIGNED_FILE, bad, SIGNED_NAME).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_built_in_release_key_is_readable() {
+        let key = super::decode_base64_text(&release_public_key().unwrap()).unwrap();
+        PublicKey::decode(&key).unwrap();
+    }
+
+    #[test]
+    fn swap_installs_or_replaces_the_binary() {
+        let dir = std::env::temp_dir().join(format!("faro-swap-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("faro-cli.exe");
+        for bytes in [&b"FIRST"[..], &b"SECOND"[..]] {
+            swap_binary_at(&target, bytes).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), bytes);
+            assert!(!dir.join("faro-cli.exe.new").exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn stale_compare() {

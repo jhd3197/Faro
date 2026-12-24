@@ -6,6 +6,11 @@ carries a valid **minisign signature** matching the public key baked into
 the entire security model: the private key that signs releases must stay secret,
 and it must never be lost.
 
+The same key signs the `faro-cli-*` downloads. The app (**Settings → faro-cli**)
+and `faro-cli self-update` check that signature, and the file name inside it,
+before they install anything. Releases up to 1.4.33 have no CLI signatures, so
+both refuse to install the CLI from them.
+
 ## Current state
 
 - A signing keypair has been generated. The **public** key is committed in

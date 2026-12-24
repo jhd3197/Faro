@@ -257,7 +257,7 @@ enum Cmd {
     /// Update this faro-cli binary to the latest release (or a specific --tag).
     ///
     /// Downloads the matching release asset from GitHub (the same source the
-    /// agent installer uses) and swaps it in place. faro-cli and the Faro app
+    /// agent installer uses), checks its signature, and swaps it in place. faro-cli and the Faro app
     /// ship as separate downloads, so the CLI can lag the app after an app
     /// update — this catches it up. Use --check to only compare versions.
     SelfUpdate {
@@ -2649,46 +2649,15 @@ fn download_bytes(url: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Replace the binary at `target` with `new_bytes`. A running exe can't be
-/// overwritten in place on Windows (and to stay crash-safe on Unix), so write the
-/// new bytes to a sibling temp file on the same volume, then rename: on Unix an
-/// atomic rename over the target (the running process keeps the old inode); on
-/// Windows, move the current exe aside first (allowed while running), move the
-/// new one in, and leave the `.old` for the OS to reap. Split out from
-/// `current_exe()` so the swap mechanism is unit-testable on a temp file.
-fn swap_binary_at(target: &std::path::Path, new_bytes: &[u8]) -> Result<()> {
-    let dir = target
-        .parent()
-        .ok_or_else(|| anyhow!("target has no parent directory"))?;
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("faro-cli");
-    let new_path = dir.join(format!("{file_name}.new"));
-    std::fs::write(&new_path, new_bytes)
-        .with_context(|| format!("write {}", new_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755))
-            .context("chmod +x the new binary")?;
-        std::fs::rename(&new_path, target)
-            .with_context(|| format!("replace {}", target.display()))?;
-    }
-    #[cfg(windows)]
-    {
-        let old_path = dir.join(format!("{file_name}.old"));
-        let _ = std::fs::remove_file(&old_path); // clear a stale one
-        std::fs::rename(target, &old_path).context("rename current exe aside")?;
-        if let Err(e) = std::fs::rename(&new_path, target) {
-            // Roll back so the user isn't left without a binary.
-            let _ = std::fs::rename(&old_path, target);
-            let _ = std::fs::remove_file(&new_path);
-            return Err(anyhow::Error::new(e).context("move the new exe into place"));
+/// The `.sig` published beside a release asset.
+fn download_signature(url: &str, asset: &str) -> Result<String> {
+    match download_bytes(&format!("{url}.sig")) {
+        Ok(bytes) => String::from_utf8(bytes).context("read the release signature"),
+        Err(e) if matches!(e.downcast_ref::<ureq::Error>(), Some(ureq::Error::Status(404, _))) => {
+            bail!(faro_lib::cli_updater::unsigned_release_message(asset))
         }
-        let _ = std::fs::remove_file(&old_path); // often locked while running; ignore
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
 fn cmd_self_update(tag: Option<String>, check: bool) -> Result<()> {
@@ -2726,17 +2695,12 @@ fn cmd_self_update(tag: Option<String>, check: bool) -> Result<()> {
 
     let url = asset_url(tag.as_deref(), asset);
     eprintln!("Downloading {asset} (v{target_ver})…");
+    let signature = download_signature(&url, asset)?;
     let bytes = download_bytes(&url)?;
-    // A real faro-cli is multi-MB; a tiny body is an HTML error page (bad tag) or
-    // a redirect that wasn't followed — refuse to install it over the binary.
-    if bytes.len() < 200_000 {
-        bail!(
-            "downloaded asset is only {} bytes — that doesn't look like faro-cli (wrong --tag?)",
-            bytes.len()
-        );
-    }
+    faro_lib::cli_updater::verify_release_asset(&bytes, &signature, asset)
+        .map_err(|e| anyhow!(e))?;
     let exe = std::env::current_exe().context("resolve the running faro-cli path")?;
-    swap_binary_at(&exe, &bytes)?;
+    faro_lib::cli_updater::swap_binary_at(&exe, &bytes)?;
     println!("Updated faro-cli: v{current} → v{target_ver}");
     #[cfg(windows)]
     println!(
@@ -4234,7 +4198,7 @@ fn fmt_bytes(n: u64) -> String {
 mod tests {
     use super::{
         asset_url, check_mangled_remote_path, exec_exit_code, is_windows_drive_path, parse_semver,
-        swap_binary_at, within_limit, wp_route,
+        within_limit, wp_route,
     };
 
     fn block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
@@ -4272,38 +4236,6 @@ mod tests {
             asset_url(Some("v1.4.0"), "faro-cli-linux-x86_64"),
             "https://github.com/jhd3197/Faro/releases/download/v1.4.0/faro-cli-linux-x86_64"
         );
-    }
-
-    // Plan 10 Phase 0b: the swap must replace the target's bytes even though (on
-    // Windows) a running exe can't be overwritten in place — exercised here on a
-    // temp file to prove the rename-aside/move-in mechanism.
-    #[test]
-    fn swap_binary_replaces_target_bytes() {
-        let dir = tempdir_unique();
-        let target = dir.join("faro-cli.exe");
-        std::fs::write(&target, b"OLD BINARY").unwrap();
-        swap_binary_at(&target, b"NEW BINARY BYTES").unwrap();
-        assert_eq!(std::fs::read(&target).unwrap(), b"NEW BINARY BYTES");
-        // No stray temp file left behind.
-        assert!(!dir.join("faro-cli.exe.new").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A unique temp dir without pulling in the tempfile crate (Date/rand are
-    /// fine in a test binary, unlike the workflow sandbox).
-    fn tempdir_unique() -> std::path::PathBuf {
-        let mut p = std::env::temp_dir();
-        let uniq = format!(
-            "faro-cli-test-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        p.push(uniq);
-        std::fs::create_dir_all(&p).unwrap();
-        p
     }
 
     #[test]

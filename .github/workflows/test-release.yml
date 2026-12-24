@@ -301,6 +301,12 @@ jobs:
             cp "src-tauri/target/${{ matrix.target }}/release/faro-cli" "out/${{ matrix.asset }}"
           fi
 
+      # The Windows CLI in 1.4.28 to 1.4.33 built fine but never started.
+      - name: Check that it starts
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: ./out/${{ matrix.asset }} --version
+
       - name: Save binary for publication
         uses: actions/upload-artifact@v4
         with:
