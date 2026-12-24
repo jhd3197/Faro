@@ -15,7 +15,7 @@
   <a href="https://discord.gg/ZKk6tkCQfG"><img src="https://img.shields.io/badge/Discord-Faro-e9bd69?style=flat-square&amp;labelColor=181e28" alt="加入 Discord" /></a>
 </p>
 
-<p align="center"><a href="https://github.com/jhd3197/faro/releases/latest">下载 Faro</a> · <a href="https://www.youtube.com/watch?v=nL9r3c9-5Kc">观看演示</a> · <a href="#screenshots">查看截图</a> · <a href="#transfers">文件传输</a> · <a href="#agent-bridge">Agent Bridge</a> · <a href="#develop">从源码构建</a></p>
+<p align="center"><a href="https://github.com/jhd3197/faro/releases/latest">下载 Faro</a> · <a href="https://www.youtube.com/watch?v=nL9r3c9-5Kc">观看演示</a> · <a href="#screenshots">查看截图</a> · <a href="#transfers">文件传输</a> · <a href="#agent-bridge">Agent Bridge</a> · <a href="#develop">从源码构建</a> · <a href="#sponsors">赞助者</a></p>
 
 <p align="center"><a href="../README.md">English</a> · <a href="README.es.md">Español</a> · 中文版 · <a href="README.pt.md">Português</a></p>
 
@@ -249,9 +249,27 @@ Faro 使用 **Tauri 2、Rust、React 和 TypeScript**。桌面应用和 CLI 共�
 
 欢迎改进连接后端、传输可靠性、界面、测试和文档。较大的改动请先[提交 Issue](https://github.com/jhd3197/faro/issues)讨论，也可提交附有说明和验证步骤的 pull request。
 
-## 支持 Faro
+<a name="sponsors"></a>
+## 赞助者
 
-Faro 免费且开源。你可以通过 [GitHub Sponsors](https://github.com/sponsors/jhd3197) 或 [Buy Me a Coffee](https://buymeacoffee.com/jhd3197) 支持开发，或[为仓库加星](https://github.com/jhd3197/faro)。
+<p align="center">感谢大家支持 Faro 保持免费开源。</p>
+
+<!-- sponsors:start -->
+<p align="center">
+  <a href="https://github.com/PechkinWork"><img src="images/sponsors/PechkinWork.svg" alt="@PechkinWork" /></a>
+</p>
+<!-- sponsors:end -->
+
+### 支持 Faro
+
+**想在这里看到自己的名字吗？** 累计赞助满 **10 美元**，我会在四种语言的 README 中展示你的 GitHub 用户名和头像。每月赞助 **5 美元或以上**，赞助期间你的头像会更大。
+
+<p align="center">
+  <a href="https://github.com/sponsors/jhd3197?frequency=one-time"><img src="images/sponsors/once-zh-CN.svg" alt="通过 GitHub Sponsors 一次性赞助" /></a>
+  <a href="https://github.com/sponsors/jhd3197?frequency=recurring"><img src="images/sponsors/monthly-zh-CN.svg" alt="通过 GitHub Sponsors 按月赞助 Faro" /></a>
+</p>
+
+请在 GitHub 上选择公开赞助，或在 [Buy Me a Coffee](https://buymeacoffee.com/jhd3197) 的公开留言中注明你的 GitHub 用户名。私密赞助不会公开。你也可以[给 Faro 点个星](https://github.com/jhd3197/faro)。
 
 <details>
 <summary><strong>加密货币捐赠</strong></summary>

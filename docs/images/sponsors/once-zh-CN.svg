@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="42" viewBox="0 0 128 42">
+  <title>一次性赞助</title>
+  <rect x=".5" y=".5" width="127" height="41" rx="10" fill="#191d24" stroke="#49515e"/>
+  <g transform="translate(13 11) scale(.82)" fill="none" stroke="#ffb850" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.6 5.5a5.5 5.5 0 0 0-7.8 0l-.8.9-.8-.9a5.5 5.5 0 0 0-7.8 7.8l8.6 8 8.6-8a5.5 5.5 0 0 0 0-7.8Z"/></g>
+  <text x="76.5" y="26" text-anchor="middle" font-family="Arial, sans-serif" font-size="14" font-weight="bold" fill="#f5f6f8">一次性赞助</text>
+</svg>
