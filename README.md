@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/images/readme/hero-banner.jpg" width="100%" alt="Faro: your files, wherever you work. File and Agent Remote Operations over SFTP, FTP, SSH, S3, WebDAV, and cloud storage." />
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/readme/hero-banner.jpg" />
+    <img src="docs/images/readme/hero-banner.gif" width="100%" alt="Faro — Your files, wherever you work. Browse files over SFTP, run commands over SSH, and upload files to S3." />
+  </picture>
 </p>
 
 <h1 align="center">Faro</h1>
