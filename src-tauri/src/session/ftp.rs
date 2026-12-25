@@ -4,9 +4,9 @@ use crate::tls_trust;
 use anyhow::{anyhow, Context, Result};
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
@@ -22,6 +22,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// operation fails. Without it a dead server (or a NAT box that silently drops
 /// the flow) hangs the session forever.
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
+/// A connection unused for this long is checked before it carries a command:
+/// servers hang up on idle clients, and home routers forget them silently.
+const PROBE_AFTER: Duration = Duration::from_secs(15);
+/// How long that check waits for an answer before logging in afresh.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One FTP control connection. suppaftp is synchronous; we wrap it in a
 /// `std::sync::Mutex` and route every operation through `spawn_blocking` so
@@ -35,11 +40,9 @@ const IO_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct FtpSession {
     pub id: String,
     pub profile: ConnectionProfile,
-    inner: Arc<StdMutex<FtpStreamKind>>,
+    inner: Arc<StdMutex<FtpControl>>,
     /// The server advertised `MLST` in FEAT, so `MLSD` listings are available.
     mlsd: bool,
-    /// The last operation lost the control connection; reconnect first.
-    broken: Arc<AtomicBool>,
     /// FTPS certificate fingerprint the user trusted for this session, so a
     /// reconnect accepts the same (and only the same) certificate silently.
     pinned_cert: Option<String>,
@@ -48,6 +51,82 @@ pub struct FtpSession {
     detected_charset: Arc<AtomicU8>,
     /// Logged-in connections for transfers (Plan 24 Phase 8).
     pool: Arc<TransferPool>,
+}
+
+/// The control connection, and what is known about the state it is in.
+pub struct FtpControl {
+    pub stream: FtpStreamKind,
+    /// The folder a login starts in (`PWD`), which is what relative paths
+    /// mean. `None` when the server doesn't say, or not as a `/` path.
+    home: Option<String>,
+    /// A listing left the working directory somewhere other than `home`.
+    away: bool,
+    /// The last operation lost the connection; reconnect first.
+    broken: bool,
+    last_used: Instant,
+}
+
+impl FtpControl {
+    fn new(mut stream: FtpStreamKind) -> Self {
+        let (home, broken) = match stream.pwd() {
+            Ok(dir) => (dir.starts_with('/').then_some(dir), false),
+            Err(e) => (None, is_connection_lost(&e)),
+        };
+        Self { stream, home, away: false, broken, last_used: Instant::now() }
+    }
+
+    /// Make `dir` the working directory, so it can be listed without naming
+    /// it. Plenty of servers ignore the path given to `LIST` or `MLSD` (every
+    /// folder then shows the start folder's contents), split it at spaces or
+    /// expand `[...]` in it. Changing directory first is what FileZilla, curl
+    /// and lftp do, so it is what servers are tested with.
+    ///
+    /// Returns the path the listing command still has to name: none, unless
+    /// the server never said where relative paths start.
+    pub fn enter(&mut self, dir: &str) -> Result<Option<String>> {
+        let Some(home) = &self.home else {
+            return Ok(Some(if dir.is_empty() { "." } else { dir }.to_string()));
+        };
+        let target = absolute(home, dir);
+        let away = target != *home;
+        if away || self.away {
+            self.stream
+                .cwd(&target)
+                .with_context(|| format!("FTP CWD {target}"))?;
+            self.away = away;
+        }
+        Ok(None)
+    }
+
+    /// Undo `enter`, so relative paths mean what the caller expects. False
+    /// when the server won't go back there; a fresh login starts there.
+    fn go_home(&mut self) -> bool {
+        if let (true, Some(home)) = (self.away, &self.home) {
+            self.away = self.stream.cwd(home).is_err();
+        }
+        !self.away
+    }
+
+    /// Can this connection carry a command right now?
+    fn usable(&mut self) -> bool {
+        !self.broken && (self.last_used.elapsed() < PROBE_AFTER || self.stream.is_alive())
+    }
+}
+
+/// `dir` as an absolute path, given the folder relative ones start from.
+fn absolute(home: &str, dir: &str) -> String {
+    if dir.starts_with('/') {
+        return dir.to_string();
+    }
+    let mut rest = dir;
+    while let Some(r) = rest.strip_prefix("./") {
+        rest = r.trim_start_matches('/');
+    }
+    if rest.is_empty() || rest == "." {
+        home.to_string()
+    } else {
+        format!("{}/{rest}", home.trim_end_matches('/'))
+    }
 }
 
 /// A few extra logged-in connections that transfers check out, so a copy
@@ -142,11 +221,17 @@ macro_rules! each {
 }
 
 impl FtpStreamKind {
-    pub fn mlsd(&mut self, path: &str) -> Result<Vec<String>> {
-        each!(self, s => s.mlsd(Some(path)).map_err(into_anyhow))
+    pub fn mlsd(&mut self, path: Option<&str>) -> Result<Vec<String>> {
+        each!(self, s => s.mlsd(path).map_err(into_anyhow))
     }
     pub fn list(&mut self, path: Option<&str>) -> Result<Vec<String>> {
         each!(self, s => s.list(path).map_err(into_anyhow))
+    }
+    fn cwd(&mut self, path: &str) -> Result<()> {
+        each!(self, s => s.cwd(path).map_err(into_anyhow))
+    }
+    fn pwd(&mut self) -> Result<String> {
+        each!(self, s => s.pwd().map_err(into_anyhow))
     }
     pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         each!(self, s => s.rename(from, to).map_err(into_anyhow))
@@ -291,11 +376,20 @@ impl FtpStreamKind {
     fn login(&mut self, user: &str, password: &str) -> Result<()> {
         each!(self, s => s.login(user, password).map_err(into_anyhow))
     }
-    pub fn quit(&mut self) {
+    fn quit(&mut self) {
+        self.set_read_timeout(Duration::from_secs(1));
         let _ = each!(self, s => s.quit());
     }
-    fn noop(&mut self) -> Result<()> {
-        each!(self, s => s.noop().map_err(into_anyhow))
+    fn set_read_timeout(&self, timeout: Duration) {
+        let _ = each!(self, s => s.get_ref().set_read_timeout(Some(timeout)));
+    }
+    /// Does the server still answer? Any reply will do (some don't know
+    /// `NOOP`), except that it is closing the connection.
+    fn is_alive(&mut self) -> bool {
+        self.set_read_timeout(PROBE_TIMEOUT);
+        let reply = each!(self, s => s.noop().map_err(into_anyhow));
+        self.set_read_timeout(IO_TIMEOUT);
+        !matches!(reply, Err(e) if is_connection_lost(&e))
     }
 }
 
@@ -307,12 +401,28 @@ fn into_anyhow(e: FtpError) -> anyhow::Error {
 
 /// True when `e` came from the socket rather than from the server refusing a
 /// command. After one of these the control channel is dead or out of sync
-/// (a half-read reply, a transfer cut mid-stream), so the session reconnects.
+/// (a half-read reply, a transfer cut mid-stream, a TLS data connection that
+/// failed after the server accepted the command), so the session reconnects.
+/// `421` is the server announcing that it is hanging up.
 fn is_connection_lost(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| match c.downcast_ref::<FtpError>() {
+        Some(
+            FtpError::ConnectionError(_) | FtpError::BadResponse | FtpError::SecureError(_),
+        ) => true,
+        Some(FtpError::UnexpectedResponse(r)) => r.status.code() == 421,
+        _ => false,
+    })
+}
+
+/// True when the server answered that it won't run this command, so another
+/// form of it is worth a try. Not when the connection is gone, and not when
+/// the data connection failed (`425`, `426`): the next one would fail the
+/// same way, after the same wait.
+pub fn is_refusal(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         matches!(
             c.downcast_ref::<FtpError>(),
-            Some(FtpError::ConnectionError(_)) | Some(FtpError::BadResponse)
+            Some(FtpError::UnexpectedResponse(r)) if !matches!(r.status.code(), 421 | 425 | 426)
         )
     })
 }
@@ -533,7 +643,7 @@ impl FtpSession {
             // A pooled connection may have been closed by the server while
             // idle: check, and log in afresh if so.
             if let Some(c) = conn.as_mut() {
-                if c.noop().is_err() {
+                if !c.is_alive() {
                     conn = None;
                 }
             }
@@ -558,39 +668,76 @@ impl FtpSession {
 
     /// Run a closure with mutable access to the underlying FTP stream on a
     /// blocking thread. Use this for any FTP operation — it ensures the
-    /// blocking syscalls don't pin a tokio worker.
+    /// blocking syscalls don't pin a tokio worker. Relative paths start from
+    /// the login folder.
     ///
     /// A previous operation that lost the connection leaves the session
     /// marked broken; this reconnects (same profile, fresh login) before
-    /// running `f`. The failed operation itself still reports its error —
-    /// callers that want to retry (transfers) do so on their own terms.
+    /// running `f`, and also when the connection died while idle. The failed
+    /// operation itself still reports its error — callers that want to retry
+    /// (transfers) do so on their own terms.
     pub async fn with_stream<F, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&mut FtpStreamKind) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        self.on_control(FtpControl::go_home, move |c| f(&mut c.stream)).await
+    }
+
+    /// Like `with_stream`, for listing folders: `f` gets the whole control
+    /// connection and may move it to another folder ([`FtpControl::enter`]).
+    pub async fn with_listing<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut FtpControl) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.on_control(|_| true, f).await
+    }
+
+    /// Pretend nobody has used the control connection for a while.
+    #[cfg(test)]
+    pub fn make_idle(&self) {
+        self.inner.lock().unwrap().last_used = Instant::now().checked_sub(PROBE_AFTER).unwrap();
+    }
+
+    /// Say goodbye, if there is still someone to say it to. Never waits for a
+    /// running operation and never reconnects.
+    pub async fn close(&self) {
         let inner = self.inner.clone();
-        let broken = self.broken.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut c) = inner.try_lock() {
+                if !c.broken {
+                    c.stream.quit();
+                    c.broken = true;
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn on_control<F, T>(&self, ready: fn(&mut FtpControl) -> bool, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut FtpControl) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let inner = self.inner.clone();
         let profile = self.profile.clone();
         let tls = CertCheck::new(self.pinned_cert.clone());
         let charset = self.detected_charset.clone();
         tokio::task::spawn_blocking(move || {
             let mut g = inner.lock().map_err(|_| anyhow!("FTP stream lock poisoned"))?;
-            if broken.load(Ordering::Acquire) {
+            if !(g.usable() && ready(&mut g)) {
+                g.broken = true; // until the login below succeeds
                 // No QUIT: the old socket is dead or desynced, and waiting for
                 // its reply would only burn the read timeout.
-                *g = connect_blocking(&profile, &tls, &charset)
-                    .context("FTP reconnect")?
-                    .0;
-                broken.store(false, Ordering::Release);
+                let (stream, _) =
+                    connect_blocking(&profile, &tls, &charset).context("FTP reconnect")?;
+                *g = FtpControl::new(stream);
                 tracing::info!("FTP {}: reconnected", profile.host);
             }
             let res = f(&mut g);
-            if let Err(e) = &res {
-                if is_connection_lost(e) {
-                    broken.store(true, Ordering::Release);
-                }
-            }
+            g.broken |= matches!(&res, Err(e) if is_connection_lost(e));
+            g.last_used = Instant::now();
             res
         })
         .await
@@ -663,12 +810,14 @@ pub async fn ftp_connect(
         pinned = Some(rejected.fingerprint);
     };
 
+    let control = tokio::task::spawn_blocking(move || FtpControl::new(stream))
+        .await
+        .map_err(|e| anyhow!("FTP connect task: {e}"))?;
     Ok(FtpSession {
         id: uuid::Uuid::new_v4().to_string(),
         profile: profile.clone(),
-        inner: Arc::new(StdMutex::new(stream)),
+        inner: Arc::new(StdMutex::new(control)),
         mlsd,
-        broken: Arc::new(AtomicBool::new(false)),
         pinned_cert: pinned,
         detected_charset,
         pool: Arc::new(TransferPool::new(
@@ -703,7 +852,17 @@ macro_rules! open {
                     TcpStream::connect_timeout(&passive_target(addr, server_ip), CONNECT_TIMEOUT)
                         .and_then(|s| set_io_timeouts(&s).map(|_| s))
                 }
-                .map_err(FtpError::ConnectionError)?;
+                .map_err(|e| {
+                    // Logged in, yet no listing or transfer gets through: say
+                    // which door is shut, not just that something timed out.
+                    // (No port number: `classify_message` looks for "403" and
+                    // the like.)
+                    let why = format!(
+                        "could not open the data connection: {e}. A firewall may be blocking \
+                         the server's passive ports"
+                    );
+                    FtpError::ConnectionError(std::io::Error::new(e.kind(), why))
+                })?;
                 Ok(s)
             });
         ftp.set_mode(data_mode(profile, server_ip));
@@ -1084,11 +1243,45 @@ mod tests {
     }
 
     #[test]
+    fn relative_folders_start_from_the_login_folder() {
+        for (dir, want) in [
+            ("", "/home/u"),
+            (".", "/home/u"),
+            ("./", "/home/u"),
+            ("./docs", "/home/u/docs"),
+            ("././docs/a b", "/home/u/docs/a b"),
+            ("docs", "/home/u/docs"),
+            (".hidden", "/home/u/.hidden"),
+            ("./..", "/home/u/.."),
+            ("/srv", "/srv"),
+        ] {
+            assert_eq!(absolute("/home/u", dir), want, "{dir:?}");
+        }
+        assert_eq!(absolute("/", "./docs"), "/docs");
+        assert_eq!(absolute("/", "."), "/");
+    }
+
+    #[test]
     fn connection_errors_are_detected_through_context() {
         let io = std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out");
         let lost = into_anyhow(FtpError::ConnectionError(io)).context("FTP LIST /");
         assert!(is_connection_lost(&lost));
+        assert!(!is_refusal(&lost));
         let refused = anyhow!("550 No such file").context("FTP RMD /x");
         assert!(!is_connection_lost(&refused));
+        let reply = |code: u32| {
+            let r = suppaftp::types::Response::new(code.into(), Vec::new());
+            into_anyhow(FtpError::UnexpectedResponse(r)).context("FTP LIST /")
+        };
+        // (code, connection lost, worth trying another command)
+        for (code, lost, refusal) in [
+            (550, false, true),
+            (500, false, true),
+            (425, false, false),
+            (421, true, false),
+        ] {
+            assert_eq!(is_connection_lost(&reply(code)), lost, "{code}");
+            assert_eq!(is_refusal(&reply(code)), refusal, "{code}");
+        }
     }
 }

@@ -53,6 +53,9 @@ async fn connect(mlsd: bool) -> (Server, FtpFs) {
                 "USER" => "331 Password required\r\n".to_string(),
                 "PASS" => "230 Logged in\r\n".to_string(),
                 "TYPE" | "OPTS" => "200 OK\r\n".to_string(),
+                // No start folder: listings then have to name their path.
+                // `ftp_quirk_tests` covers the usual `CWD` first.
+                "PWD" => "502 Not implemented\r\n".to_string(),
                 "FEAT" if mlsd => "211-Features\r\n MLST type*;size*;modify*;\r\n UTF8\r\n211 End\r\n".to_string(),
                 "FEAT" => "211-Features\r\n UTF8\r\n211 End\r\n".to_string(),
                 "PASV" => {
