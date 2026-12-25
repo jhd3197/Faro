@@ -12,4 +12,15 @@ fn main() {
              processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
         );
     }
+    // Product name and version for the file's Properties dialog. SignPath only
+    // signs files that carry them (.signpath/binaries.xml).
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
+        tauri_winres::WindowsResource::new()
+            .set("ProductName", "Faro")
+            .set("FileDescription", "Faro CLI")
+            .set("CompanyName", "Juan Denis")
+            .compile()
+            .expect("could not embed the Windows version info");
+    }
 }
