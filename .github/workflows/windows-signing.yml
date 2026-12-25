@@ -1,0 +1,142 @@
+name: windows-signing
+
+# A rehearsal for signed Windows releases: builds Faro, has SignPath sign it
+# with their TEST certificate, and checks the result. The files are kept on the
+# run page for a few days and never published. release.yml does not use this
+# yet. Setup steps and the plan for real releases: docs/code-signing.md.
+#
+# Signing takes two rounds, because the signed programs go inside installers
+# that are then signed themselves:
+#   1. faro.exe (one copy per installer type), faro-cli.exe, faro-agentd.exe
+#   2. the setup.exe and the .msi built from those copies
+#
+# Until the SIGNPATH_ORGANIZATION_ID variable exists the job is skipped.
+#
+# No cargo cache on purpose: SignPath wants signed files built from source, not
+# from what an earlier run left behind.
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/windows-signing.yml'
+      - '.signpath/**'
+      - 'scripts/windows-signing.mjs'
+      - 'scripts/check-windows-signatures.ps1'
+  workflow_dispatch:
+
+concurrency:
+  group: windows-signing-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  # SignPath reads the run's details and downloads the unsigned files.
+  actions: read
+
+jobs:
+  test-sign:
+    if: vars.SIGNPATH_ORGANIZATION_ID != ''
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      RELEASE_DIR: src-tauri/target/release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the version
+        id: ver
+        shell: bash
+        run: echo "version=$(node -p "require('./src-tauri/tauri.conf.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install npm deps
+        run: npm ci
+
+      - name: Build the app
+        run: npx --no-install tauri build --no-bundle
+
+      - name: Build faro-cli and faro-agentd
+        working-directory: src-tauri
+        run: cargo build --release -p faro-cli -p faro-agentd
+
+      # ---- Round 1: the programs --------------------------------------------
+      - name: Prepare the programs
+        run: node scripts/windows-signing.mjs "$env:RELEASE_DIR" unsigned/programs
+
+      - name: Upload the unsigned programs
+        id: programs
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-programs
+          path: unsigned/programs
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Sign the programs
+        # v3.3, pinned because this step holds the SignPath token.
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'Faro' }}
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: binaries
+          github-artifact-id: ${{ steps.programs.outputs.artifact-id }}
+          output-artifact-directory: signed/programs
+          parameters: |
+            version: ${{ toJSON(steps.ver.outputs.version) }}
+
+      # ---- Round 2: the installers ------------------------------------------
+      # --no-binary-patching keeps the signature on faro.exe intact; the copies
+      # already say which installer they belong to (scripts/windows-signing.mjs).
+      - name: Build the installers from the signed programs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p unsigned/installers
+          for bundle in nsis msi; do
+            cp "signed/programs/app-$bundle/faro.exe" "$RELEASE_DIR/faro.exe"
+            npx --no-install tauri bundle --bundles "$bundle" --no-binary-patching
+          done
+          cp "$RELEASE_DIR"/bundle/nsis/*-setup.exe "$RELEASE_DIR"/bundle/msi/*.msi unsigned/installers/
+
+      - name: Upload the unsigned installers
+        id: installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installers
+          path: unsigned/installers
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Sign the installers
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'Faro' }}
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: installers
+          github-artifact-id: ${{ steps.installers.outputs.artifact-id }}
+          output-artifact-directory: signed/installers
+          parameters: |
+            version: ${{ toJSON(steps.ver.outputs.version) }}
+
+      - name: Check the signatures
+        run: ./scripts/check-windows-signatures.ps1 -Programs signed/programs -Installers signed/installers
+
+      - name: Keep the test-signed files
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-signed-windows
+          path: signed
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Round 2: the installers, built around the programs signed in round 1.
+     Paste into SignPath as the artifact configuration with the slug "installers".
+     Built by .github/workflows/windows-signing.yml. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="Faro_*_x64-setup.exe" product-name="Faro" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <msi-file path="Faro_*_x64_en-US.msi" subject="Faro">
+      <authenticode-sign />
+    </msi-file>
+  </zip-file>
+</artifact-configuration>
