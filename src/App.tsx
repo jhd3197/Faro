@@ -18,6 +18,7 @@ import { IndexSearchHost } from "./components/IndexSearch";
 import { TagsDialog } from "./components/TagsDialog";
 import { useIndex } from "./stores/indexStore";
 import { ServerRail } from "./components/ServerRail";
+import { ServerListCard } from "./components/ServerListCard";
 import { ProductionLabel, ServerList } from "./components/ServerList";
 import { DualPaneBrowser } from "./components/DualPaneBrowser";
 import { FileBrowser } from "./components/FileBrowser";
@@ -317,6 +318,7 @@ export default function App() {
                 <AgentDrawer />
               </ResizablePanel>
             )}
+            {!zen && !dialog && !workAreaCovered && <ServerListCard />}
           </div>
           {consoleOpen && !zen && (
             <ResizablePanel id="console" label="Agent console" axis="y" defaultSize={256} min={120} maxFraction={0.7} containerRef={columnRef}>

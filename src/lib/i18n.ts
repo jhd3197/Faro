@@ -944,6 +944,16 @@ const ZH: Record<string, string> = {
   "Show the server list": "显示服务器列表",
   "Hide Server List": "隐藏服务器列表",
   "Show Server List": "显示服务器列表",
+  "Connect to a server from the list on the left.": "从左侧列表中连接服务器。",
+  "There's a new server list": "全新的服务器列表",
+  "Compact fits more servers on the screen: one line each, folders inside folders, and a filter on top.": "紧凑列表可在屏幕上显示更多服务器：每台占一行，支持多级文件夹，顶部有筛选框。",
+  "Both lists show the same servers. Switch at any time in Settings › Appearance.": "两种列表显示相同的服务器，可随时在“设置 › 外观”中切换。",
+  "Keep Classic": "保留经典列表",
+  "Try Compact": "试用紧凑列表",
+  "You're using Compact": "正在使用紧凑列表",
+  "Double-click a server to connect. Right-click a server or a folder for everything else.": "双击服务器即可连接。右键点击服务器或文件夹可查看其他操作。",
+  "Back to Classic": "返回经典列表",
+  "Keep Compact": "保留紧凑列表",
 };
 
 /** What the compact server list says about a change, a drag or a folder. Only

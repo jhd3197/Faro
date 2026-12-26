@@ -14,6 +14,10 @@ import type { Arrangement, FileStamp, OrganizationChange, ProfileOrganization } 
 
 type Args = Record<string, any>;
 
+/** The demo's settings until a test sets its own: this version was seen, and
+ *  the question about the compact server list was answered. */
+const DEMO_SETTINGS = '{"discoverySeenVersion":"1.3.22","discoveryCompactAsked":"true"}';
+
 // Each open_terminal call gets a distinct id so split panes each render their
 // own transcript (Plan 11). The registry opens one PTY per pane.
 let terminalCounter = 0;
@@ -306,7 +310,7 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
 
     // ---- settings + credentials (Plan 12) ----
     case "settings_get_all":
-      return JSON.parse(sessionStorage.getItem("faro-mock-discovery") ?? '{"discoverySeenVersion":"1.3.22"}');
+      return JSON.parse(sessionStorage.getItem("faro-mock-discovery") ?? DEMO_SETTINGS);
     case "settings_get":
       return workspaceRows.get(String(a.key)) ?? null;
     case "terminal_persist_list":
@@ -320,7 +324,7 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
       // Rows the demo keeps across reloads (in this tab): discovery state and
       // the restored-session/window rows the restore test reads back.
       if (String(a.key).startsWith("discovery") || ["sessionSnapshot", "windowBackground", "palette.recent", "layout.panels"].includes(String(a.key))) {
-        const settings = JSON.parse(sessionStorage.getItem("faro-mock-discovery") ?? '{"discoverySeenVersion":"1.3.22"}');
+        const settings = JSON.parse(sessionStorage.getItem("faro-mock-discovery") ?? DEMO_SETTINGS);
         settings[a.key] = a.value;
         sessionStorage.setItem("faro-mock-discovery", JSON.stringify(settings));
       }

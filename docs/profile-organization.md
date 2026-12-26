@@ -37,6 +37,14 @@ is the rail, and stays the default. Compact shows one line per server, a filter
 on top and the open servers above the list. Both read and write the same servers,
 groups and order, so switching back and forth loses nothing.
 
+![The same servers in both lists: Classic as a narrow column of icons, Compact as one line per server inside folders](images/server-lists.webp)
+
+People who used Faro before Compact existed are asked once, in a card beside the
+list, after their servers are back. Try Compact switches at once and leaves a way
+back; until they answer, it asks again at the next launch. New installs, people
+without servers and anyone who already chose in Settings are not asked. The
+answer is the `discoveryCompactAsked` setting.
+
 Compact shows a group such as `Production/Europe/Web` as folders inside folders.
 You can drag a server, several selected ones or a whole folder: into a folder,
 between two rows, or out to the top level. The pointer's distance from the left

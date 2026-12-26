@@ -2335,7 +2335,7 @@ export function FilePane({
           <EmptyState
             icon={<ServerOff size={20} />}
             title="No connection"
-            hint="Pick a server in the left rail to connect."
+            hint="Connect to a server from the list on the left."
           />
         ) : error ? (
           <div className="px-3 py-2 text-xs text-danger">
