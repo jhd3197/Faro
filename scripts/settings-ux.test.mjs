@@ -355,13 +355,15 @@ test("settings ux", { timeout: 180000 }, async () => {
       sessionStorage.setItem("faro-mock-discovery", JSON.stringify(raw));
     });
     await boot();
+    // The toast lasts 4 seconds, and a slow computer can need that long to
+    // start the page. The history keeps it.
     await page.waitForFunction(
-      () => window.__demo.useToasts.getState().toasts.some((t) => t.title === "Theme not found"),
+      () => window.__demo.useToasts.getState().history.some((t) => t.title === "Theme not found"),
       { timeout: 5000 },
     );
     await new Promise((r) => setTimeout(r, 500));
     const fallback = await page.evaluate(() =>
-      window.__demo.useToasts.getState().toasts.filter((t) => t.title === "Theme not found"),
+      window.__demo.useToasts.getState().history.filter((t) => t.title === "Theme not found"),
     );
     assert.equal(fallback.length, 1);
     assert.equal(fallback[0].id, "settings-theme-fallback");
