@@ -248,6 +248,19 @@ try {
   assert.match(await page.$eval(CARD, e => e.textContent), /Double-click a server to connect/);
   assert.equal(await answered(), true, 'quitting now would not ask again');
   await shot(page, 'compact-trial');
+  // The vote opens in the browser and leaves the choice open. Settings has it, too.
+  const VOTE = 'https://github.com/jhd3197/faro/issues/143';
+  const opened = () => page.evaluate(() => window.openedUrl);
+  await page.evaluate(async () => { const { ipc } = await import('/src/lib/ipc.ts'); ipc.openExternalUrl = async url => { window.openedUrl = url; }; });
+  await click('Vote on GitHub', CARD);
+  assert.equal(await opened(), VOTE);
+  await asks('trial');
+  await page.evaluate(() => { window.openedUrl = null; window.__demo.useLayout.getState().openSettings('appearance'); });
+  await page.waitForSelector('[role="dialog"]');
+  await click('Vote on GitHub', '[role="dialog"]');
+  assert.equal(await opened(), VOTE);
+  await page.evaluate(() => window.__demo.useLayout.getState().closeDialog());
+  await asks('trial');
   await click('Back to Classic', CARD);
   await gone();
   assert.deepEqual(await list(), ['classic', false]);

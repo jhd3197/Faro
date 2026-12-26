@@ -9,6 +9,9 @@ import { toast } from "@/stores/toastStore";
 import { toastError } from "@/lib/errors";
 
 export const REPO_URL = "https://github.com/jhd3197/faro";
+/** The vote on the Classic or the Compact server list. Remove it and what
+ *  links to it when the vote is over. */
+export const SERVER_LIST_VOTE_URL = `${REPO_URL}/issues/143`;
 export const DISCORD_URL = "https://discord.gg/ZKk6tkCQfG";
 
 export type FeedbackKind = "bug" | "idea";

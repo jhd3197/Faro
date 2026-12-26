@@ -56,6 +56,8 @@ import {
   setGroupChoice,
   toggleOption,
 } from "@/lib/agentOptions";
+import { SERVER_LIST_VOTE_URL } from "@/lib/feedback";
+import { openExternal } from "@/lib/openExternal";
 import { useLayout } from "@/stores/layoutStore";
 import { useSession } from "@/stores/sessionStore";
 import {
@@ -401,7 +403,7 @@ export function Settings({ onClose }: Props) {
             )}
             <Row
               label="Server list"
-              keywords="rail sidebar navigation connections folders classic compact"
+              keywords="rail sidebar navigation connections folders classic compact vote"
               help="Compact shows one line per server, folders inside folders and a filter on top. Both lists show the same servers, so you can switch back at any time."
             >
               <Segmented<"classic" | "compact">
@@ -413,6 +415,9 @@ export function Settings({ onClose }: Props) {
                   { value: "compact", label: "Compact" },
                 ]}
               />
+              <Btn size="sm" variant="ghost" onClick={() => openExternal(SERVER_LIST_VOTE_URL)}>
+                Vote on GitHub
+              </Btn>
             </Row>
             <Row
               label="Time format"

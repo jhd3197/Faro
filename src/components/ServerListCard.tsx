@@ -1,5 +1,7 @@
 import { useEffect, useId, type KeyboardEvent, type MouseEvent } from "react";
 import { cn } from "@/lib/cn";
+import { SERVER_LIST_VOTE_URL } from "@/lib/feedback";
+import { openExternal } from "@/lib/openExternal";
 import { useDiscovery } from "@/stores/discoveryStore";
 import { setSetting, useSettings } from "@/stores/settingsStore";
 
@@ -44,18 +46,28 @@ export function ServerListCard() {
         onKeyDown={onKeyDown}
         className="anim-slide-up pointer-events-auto absolute bottom-[34px] left-3 flex max-h-[calc(100%-46px)] w-[300px] max-w-[calc(100%-1.5rem)] flex-col rounded-md border border-border bg-bg-panel text-xs text-text-muted shadow-elev-2"
       >
-        <div role="status" className="min-h-0 space-y-1.5 overflow-y-auto px-3 pt-3">
-          <h2 id={title} className="text-sm font-semibold text-text">
-            {offer ? "There's a new server list" : "You're using Compact"}
-          </h2>
-          <p>
-            {offer
-              ? "Compact fits more servers on the screen: one line each, folders inside folders, and a filter on top."
-              : "Double-click a server to connect. Right-click a server or a folder for everything else."}
-          </p>
-          <p>{"Both lists show the same servers. Switch at any time in Settings\u00a0›\u00a0Appearance."}</p>
+        <div className="min-h-0 space-y-1.5 overflow-y-auto px-3 pb-1 pt-3">
+          <div role="status" className="space-y-1.5">
+            <h2 id={title} className="text-sm font-semibold text-text">
+              {offer ? "There's a new server list" : "You're using Compact"}
+            </h2>
+            <p>
+              {offer
+                ? "Compact fits more servers on the screen: one line each, folders inside folders, and a filter on top."
+                : "Double-click a server to connect. Right-click a server or a folder for everything else."}
+            </p>
+            <p>{"Both lists show the same servers. Switch at any time in Settings\u00a0›\u00a0Appearance."}</p>
+          </div>
+          {!offer && (
+            <p>
+              Which list do you prefer?{" "}
+              <button type="button" onClick={() => openExternal(SERVER_LIST_VOTE_URL)} className="rounded font-medium text-accent hover:underline">
+                Vote on GitHub
+              </button>
+            </p>
+          )}
         </div>
-        <div className="grid shrink-0 grid-cols-2 gap-2 p-3">
+        <div className="grid shrink-0 grid-cols-2 gap-2 px-3 pb-3 pt-2">
           <Choice style="classic" current={offer} onClick={choose("classic")}>
             {offer ? "Keep Classic" : "Back to Classic"}
           </Choice>

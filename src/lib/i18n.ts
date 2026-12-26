@@ -952,6 +952,8 @@ const ZH: Record<string, string> = {
   "Try Compact": "试用紧凑列表",
   "You're using Compact": "正在使用紧凑列表",
   "Double-click a server to connect. Right-click a server or a folder for everything else.": "双击服务器即可连接。右键点击服务器或文件夹可查看其他操作。",
+  "Which list do you prefer?": "你更喜欢哪种列表？",
+  "Vote on GitHub": "在 GitHub 上投票",
   "Back to Classic": "返回经典列表",
   "Keep Compact": "保留紧凑列表",
 };
