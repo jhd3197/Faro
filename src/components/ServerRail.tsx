@@ -171,6 +171,7 @@ export function ServerRail() {
     setActiveSession,
     saveProfile,
     saveProfiles,
+    renameGroup: saveGroupName,
     reorderProfiles,
     reordering,
     undoOrganization,
@@ -892,9 +893,12 @@ export function ServerRail() {
     }
   };
   const renameGroup = async (from: string, to: string) => {
-    const members = sections.groups.find(([g]) => g === from)?.[1] ?? [];
-    await saveProfiles(members.map((m) => ({ ...m, group: to })));
-    if (collapsedGroups.includes(from)) toggleRailGroup(from);
+    await saveGroupName(from, to);
+    // Nested groups are renamed too: none of the old names stays listed as closed.
+    const names = new Set(useConnections.getState().profiles.map((p) => p.group));
+    for (const g of collapsedGroups) {
+      if ((g === from || g.startsWith(`${from}/`)) && !names.has(g)) toggleRailGroup(g);
+    }
   };
   // Hand focus back to the row that was renamed, so the keyboard carries on.
   const endRename = (selector: string) => {
@@ -990,10 +994,7 @@ export function ServerRail() {
     if (prompt.kind === "assign") {
       void saveProfiles(prompt.profiles.map((p) => ({ ...p, group: name })));
     } else {
-      const members =
-        sections.groups.find(([g]) => g === prompt.from)?.[1] ?? [];
-      void saveProfiles(members.map((m) => ({ ...m, group: name })));
-      if (collapsedGroups.includes(prompt.from)) toggleRailGroup(prompt.from);
+      renameGroup(prompt.from, name).catch((e) => toastError(e, `Couldn't rename ${prompt.from}`));
     }
   };
 

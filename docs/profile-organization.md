@@ -6,15 +6,23 @@ in their credential fields instead of notes.
 
 Group moves, group renames, ungrouping and drag ordering are saved atomically.
 The rail's Undo organization button restores up to 20 actions from this app
-session. It changes group membership and ordering only. It refuses a stale undo
-when another change has modified those same fields. Deleting connections is not
-part of this undo history.
+session. It changes group membership, ordering and the group gateways an action
+moved or removed. It refuses a stale undo when another change has modified those
+same fields. Deleting connections is not part of this undo history.
 
 For SSH connections, choose a Group gateway in the editor. It is saved immediately
 for the group, independently of saving the connection. A group such as
 `Production/Europe/Web` inherits its closest configured parent gateway. Explicit
 connection gateways, proxies and command routes take precedence. A gateway does
 not inherit itself. Normal gateway cycle detection still applies.
+
+Renaming a group in the rail also renames the groups nested in it, and their
+gateways move along, so its servers keep connecting the same way. If the new name
+already belongs to a group with its own gateway, that gateway is kept and the
+renamed servers use it. A group without its own takes over the gateway of the
+group renamed into it. When a group's last server is moved, ungrouped or deleted
+in the rail, the group's gateway is removed too, so a new group with the same name
+starts without one.
 
 Group gateways are stored in `profile-groups.json` and included in full backups.
 Connection exports materialize inherited gateways and include their dependencies,

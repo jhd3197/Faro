@@ -9,7 +9,7 @@ import * as docker from "./docker";
 import * as passwords from "./passwords";
 import * as clis from "./clis";
 import { emit } from "./event";
-import type { FileStamp } from "@/lib/types";
+import type { Arrangement, FileStamp, OrganizationChange, ProfileOrganization } from "@/lib/types";
 
 type Args = Record<string, any>;
 
@@ -90,7 +90,6 @@ let snippets: any[] = [
 // Mock PATH-integration state (Plan 16 Phase 4). `managed` flips on add/remove so
 // the About tab's Add ⇄ Remove flow round-trips without the Rust backend.
 let pathManaged = false;
-let groupGateways: Record<string, string> = {};
 function pathStatus() {
   return {
     binDir: "C:\\Users\\demo\\AppData\\Roaming\\com.juandenis.faro\\bin",
@@ -101,6 +100,76 @@ function pathStatus() {
       : null,
     managed: pathManaged,
     detail: null as string | null,
+  };
+}
+
+// Groups and their gateways, by the same rules as ProfileStore (profiles/mod.rs):
+// names nest with "/", and a gateway moves or goes away with its group.
+let groupGateways: Record<string, string> = {};
+const within = (name: string | undefined, group: string) => name === group || !!name?.startsWith(`${group}/`);
+const inUse = (profiles: typeof data.profiles, group: string) => profiles.some((p) => within(p.group, group));
+const organizationOf = ({ id, group, sortOrder }: ProfileOrganization): ProfileOrganization => ({ id, group, sortOrder });
+function closestGateway(gateways: Record<string, string>, group: string): string | undefined {
+  while (group && !gateways[group]) group = group.slice(0, Math.max(0, group.lastIndexOf("/")));
+  return gateways[group];
+}
+function saveOrganization(next: typeof data.profiles, gateways: Record<string, string>) {
+  gateways = Object.fromEntries(Object.entries(gateways).filter(([g]) => !inUse(data.profiles, g) || inUse(next, g)));
+  const before: Arrangement["gateways"] = {};
+  const after: Arrangement["gateways"] = {};
+  for (const g of new Set([...Object.keys(groupGateways), ...Object.keys(gateways)])) {
+    if (groupGateways[g] === gateways[g]) continue;
+    if (inUse(data.profiles, g)) before[g] = groupGateways[g] ?? null;
+    after[g] = gateways[g] ?? null;
+  }
+  data.setProfiles(next);
+  groupGateways = gateways;
+  return { before, after };
+}
+function organizeProfiles(changes: Arrangement, expected?: Arrangement): OrganizationChange {
+  const find = (id: string) => data.profiles.find((p) => p.id === id);
+  const before = changes.profiles.map((c) => {
+    const p = find(c.id);
+    if (!p) throw new Error("Profile was removed");
+    return organizationOf(p);
+  });
+  const same =
+    (expected?.profiles ?? []).every((old) => {
+      const p = find(old.id);
+      return !!p && (p.group ?? null) === (old.group ?? null) && (p.sortOrder ?? null) === (old.sortOrder ?? null);
+    }) && Object.entries(expected?.gateways ?? {}).every(([g, id]) => (groupGateways[g] ?? null) === id);
+  if (!same) throw new Error("Organization changed since this action");
+  const gateways = { ...groupGateways };
+  for (const [g, id] of Object.entries(changes.gateways)) {
+    if (id) gateways[g] = id;
+    else delete gateways[g];
+  }
+  const next = data.profiles.map((p) => ({ ...p, ...changes.profiles.find((c) => c.id === p.id) }));
+  const saved = saveOrganization(next, gateways);
+  return { before: { profiles: before, gateways: saved.before }, after: { profiles: changes.profiles, gateways: saved.after } };
+}
+function renameGroup(from: string, to: string): OrganizationChange {
+  const intoItself = within(to, from);
+  const renamed = (name?: string) =>
+    name !== undefined && (name === from || (!intoItself && within(name, from))) ? to + name.slice(from.length) : undefined;
+  const moved = data.profiles.filter((p) => renamed(p.group));
+  if (!moved.length) throw new Error(`The group ${from} has no servers any more`);
+  const next = data.profiles.map((p) => ({ ...p, group: renamed(p.group) ?? p.group }));
+  const staying = data.profiles.some((p) => within(p.group, from) && !renamed(p.group));
+  // A name without servers is no group; a gateway still saved for it is a leftover.
+  const isGroup = (g: string) => inUse(data.profiles, g);
+  const gateways = Object.fromEntries(
+    Object.entries(groupGateways).filter(([g]) => (staying || !renamed(g)) && (isGroup(g) || !inUse(next, g))));
+  for (const [g, id] of Object.entries(groupGateways)) {
+    const name = isGroup(g) ? renamed(g) : undefined;
+    if (name) gateways[name] ??= id;
+  }
+  const used = closestGateway(groupGateways, from);
+  if (used && !closestGateway(gateways, to)) gateways[to] = used;
+  const saved = saveOrganization(next, gateways);
+  return {
+    before: { profiles: moved.map(organizationOf), gateways: saved.before },
+    after: { profiles: moved.map((p) => ({ ...organizationOf(p), group: renamed(p.group) })), gateways: saved.after },
   };
 }
 
@@ -167,22 +236,10 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
     case "folder_sync_resolve": return null;
     case "folder_sync_compare": return { local: "", remote: "" };
     case "credential_providers": return ["1password", "bitwarden"];
-    case "group_gateways": return groupGateways;
+    case "group_gateways": return { ...groupGateways };
     case "set_group_gateway": { if (a.gateway) groupGateways[a.group] = a.gateway; else delete groupGateways[a.group]; return null; }
-    case "organize_profiles": {
-      const changes = a.changes as { id: string; group?: string; sortOrder?: number }[];
-      const before = changes.map(c => {
-        const p = data.profiles.find(p => p.id === c.id);
-        if (!p) throw new Error("Profile was removed");
-        return { id: p.id, group: p.group, sortOrder: p.sortOrder };
-      });
-      for (const old of (a.expected ?? [])) {
-        const p = data.profiles.find(p => p.id === old.id);
-        if (!p || (p.group ?? null) !== (old.group ?? null) || (p.sortOrder ?? null) !== (old.sortOrder ?? null)) throw new Error("Organization changed since this action");
-      }
-      data.setProfiles(data.profiles.map(p => { const change = changes.find(c => c.id === p.id); return change ? { ...p, group: change.group, sortOrder: change.sortOrder } : p; }));
-      return before;
-    }
+    case "organize_profiles": return organizeProfiles(a.changes, a.expected);
+    case "rename_group": return renameGroup(a.from, a.to.trim());
     case "list_profiles":
       // A fresh install (Plan 32 harness) has no saved connections yet.
       if (sessionStorage.getItem("faro-mock-fresh") === "1") return [];
@@ -198,7 +255,7 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
       return null;
     }
     case "delete_profile":
-      data.setProfiles(data.profiles.filter((x) => x.id !== a.id));
+      saveOrganization(data.profiles.filter((x) => x.id !== a.id), groupGateways);
       return null;
     case "reorder_profiles": {
       const order = a.ids as string[];

@@ -1782,6 +1782,13 @@ export interface DiagnosticReport {
 
 export interface ProfileOrganization { id: string; group?: string; sortOrder?: number }
 
+/** One side of a rail change: where servers sit, and the gateway of each group
+ *  it touched (null = none of its own). */
+export interface Arrangement { profiles: ProfileOrganization[]; gateways: Record<string, string | null> }
+
+/** A saved rail change. Undo puts `before` back while `after` still holds. */
+export interface OrganizationChange { before: Arrangement; after: Arrangement }
+
 export interface TwoWayConflict { identity: string; relative: string; revision: number; state: { local: SyncRecoveryEntry["state"] | null; remote: SyncRecoveryEntry["state"] | null } }
 
 // ---- Server view (Plan 30) ----

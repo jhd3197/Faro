@@ -6,7 +6,7 @@ import { ipc } from "@/lib/ipc";
 import { toast } from "./toastStore";
 import { toastError, messageOf, kindOf } from "@/lib/errors";
 import type { ConnectFailure } from "@/lib/railOps";
-import type { ConnectionProfile, ProfileOrganization, SessionId } from "@/lib/types";
+import type { ConnectionProfile, OrganizationChange, ProfileOrganization, SessionId } from "@/lib/types";
 import { useTerminals } from "./terminalsStore";
 import { useServerView } from "./serverViewStore";
 import { useDocker } from "./dockerStore";
@@ -24,7 +24,7 @@ export interface LiveSession {
 
 interface ConnectionsState {
   profiles: ConnectionProfile[];
-  organizationHistory: { before: ProfileOrganization[]; after: ProfileOrganization[] }[];
+  organizationHistory: OrganizationChange[];
   undoOrganization: () => Promise<void>;
   /** Every live connection, in the order they were opened. */
   sessions: LiveSession[];
@@ -43,8 +43,11 @@ interface ConnectionsState {
 
   loadProfiles: () => Promise<void>;
   saveProfile: (p: ConnectionProfile) => Promise<void>;
-  /** Save several profiles with a single reload at the end (group rename etc). */
+  /** Move several profiles between groups with a single reload at the end. */
   saveProfiles: (ps: ConnectionProfile[]) => Promise<void>;
+  /** Rename a group and the groups nested in it; their gateways move along.
+   *  Rejects when it can't be saved, so the rename field can say why. */
+  renameGroup: (from: string, to: string) => Promise<void>;
   /** Persist a drag-and-drop rail order (every profile id, display order).
    *  Optionally re-homes the dragged profile into a new group first. */
   reorderProfiles: (
@@ -95,17 +98,13 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
   },
 
   saveProfiles: async (ps) => {
-    if (get().reordering) return;
-    set({ reordering: true });
-    const after = ps.map(organizationOf);
     const expected = ps.map(p => get().profiles.find(old => old.id === p.id)).filter((p): p is ConnectionProfile => !!p).map(organizationOf);
     try {
-      const before = await ipc.organizeProfiles(after, expected);
-      set(s => ({ organizationHistory: [...s.organizationHistory.slice(-19), { before, after }] }));
-      await get().loadProfiles();
+      await organize(() => ipc.organizeProfiles({ profiles: ps.map(organizationOf), gateways: {} }, { profiles: expected, gateways: {} }));
     } catch (e) { toastError(e, "Couldn't update organization"); }
-    finally { set({ reordering: false }); }
   },
+
+  renameGroup: (from, to) => organize(() => ipc.renameGroup(from, to)),
 
   undoOrganization: async () => {
     const history = get().organizationHistory;
@@ -250,5 +249,17 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
     void ipc.bridgeSetActiveSession(sessionId);
   },
 }));
+
+/** Save one group or order change, make it undoable, and reload. */
+async function organize(save: () => Promise<OrganizationChange>) {
+  const { getState: get, setState: set } = useConnections;
+  if (get().reordering) return;
+  set({ reordering: true });
+  try {
+    const change = await save();
+    set(s => ({ organizationHistory: [...s.organizationHistory.slice(-19), change] }));
+    await get().loadProfiles();
+  } finally { set({ reordering: false }); }
+}
 
 function organizationOf(p: ConnectionProfile): ProfileOrganization { return { id: p.id, group: p.group, sortOrder: p.sortOrder }; }
