@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Round 1: the programs themselves, before they go into the installers.
+     Paste into SignPath as the artifact configuration with the slug "binaries".
+     Built by .github/workflows/windows-signing.yml. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file-set product-name="Faro" product-version="${version}">
+      <include path="app-nsis/faro.exe" />
+      <include path="app-msi/faro.exe" />
+      <include path="app-portable/faro.exe" />
+      <include path="faro-cli.exe" />
+      <include path="faro-agentd.exe" />
+      <for-each>
+        <authenticode-sign />
+      </for-each>
+    </pe-file-set>
+  </zip-file>
+</artifact-configuration>

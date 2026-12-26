@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { Download, Plus, ServerOff } from "lucide-react";
+import { ShowServerList } from "./ServerList";
 import { useDiscovery } from "@/stores/discoveryStore";
 import { useLayout } from "@/stores/layoutStore";
 import { useKeyOf } from "@/lib/keybindings";
@@ -14,7 +15,11 @@ const secondary = "inline-flex items-center gap-1.5 rounded-md border border-bor
 /** Before any connection exists: the two ways to get one. `pane` fills the
  *  remote side of the split view; `strip` sits above the single-pane local
  *  listing, which stays usable underneath. */
-export function NoConnections({ variant = "pane" }: { variant?: "pane" | "strip" }) {
+export function NoConnections({ variant = "pane", listButton }: {
+  variant?: "pane" | "strip";
+  /** This is the leftmost pane: room for the button that shows a hidden list. */
+  listButton?: boolean;
+}) {
   const all = useDiscovery((s) => s.found);
   // Files and registries hold connections; the CLIs row counts CLIs, which
   // list connections only when asked (the welcome screen offers them).
@@ -61,7 +66,8 @@ export function NoConnections({ variant = "pane" }: { variant?: "pane" | "strip"
     );
   }
   return (
-    <div data-no-connections="" className="flex h-full min-w-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+    <div data-no-connections="" className="relative flex h-full min-w-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+      {listButton && <div className="absolute left-2 top-1.5"><ShowServerList /></div>}
       <ServerOff size={20} className="text-text-dim" aria-hidden="true" />
       <div>
         <p className="text-sm font-medium text-text">No connections yet</p>

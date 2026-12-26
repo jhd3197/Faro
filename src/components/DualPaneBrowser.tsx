@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { FilePane } from "@faro/file-ui";
 import { SyncDialog } from "./SyncDialog";
 import { NoConnections } from "./NoConnections";
+import { ProductionLabel, ShowServerList } from "./ServerList";
 import { useConnections } from "@/stores/connectionsStore";
 import { useCopyJobs } from "@/stores/copyStore";
 import { useMounts } from "@/stores/mountStore";
@@ -189,6 +190,7 @@ export function DualPaneBrowser() {
         <FilePane
           paneId="local"
           title="Local"
+          titleStart={<ShowServerList />}
           sessionId={LOCAL_SESSION}
           path={localPath}
           onPathChange={sync.onLocalNavigate}
@@ -249,7 +251,7 @@ export function DualPaneBrowser() {
           <CollapsedStrip label="Remote" axis="x" onExpand={() => setCollapsed(null)} onPointerDown={(e) => beginDrag(e, () => setCollapsed(null))} />
         )}
         <div className={collapsed === "remote" ? "hidden" : "flex min-w-0 flex-1"}>
-        {profiles.length === 0 && !activeSessionId ? <NoConnections /> : <FilePane
+        {profiles.length === 0 && !activeSessionId ? <NoConnections listButton={collapsed === "local"} /> : <FilePane
           paneId="remote"
           key={`${activeSessionId}:${siteBrowser.site?.id ?? "server"}`}
           title={siteBrowser.site?.name ?? (profile ? `Remote — ${profile.name}` : "Remote")}
@@ -259,6 +261,8 @@ export function DualPaneBrowser() {
             void navigator.clipboard.writeText(name);
             toast.info("Name copied", name, undefined, { log: false });
           }}
+          titleStart={collapsed === "local" && <ShowServerList />}
+          titleEnd={activeSessionId && <ProductionLabel profile={profile ?? undefined} />}
           sessionId={activeSessionId}
           path={remotePath}
           onPathChange={terminal.onNavigate}

@@ -24,11 +24,11 @@ ipc.saveProfile = async profile => {
 };
 ipc.organizeProfiles = async (changes, expected) => {
   control.organizeCalls++;
-  control.organizeLog.push(changes.map(c => ({ ...c })));
+  control.organizeLog.push(changes.profiles.map(c => ({ ...c })));
   if (control.failOrganize) throw new Error("Test: cannot save order");
-  const before = await organize(changes, expected);
+  const change = await organize(changes, expected);
   persist();
-  return before;
+  return change;
 };
 // Windows' native webview drop handler prevents HTML5 DnD. Pointer dragging
 // must work even when that browser mechanism is unavailable.

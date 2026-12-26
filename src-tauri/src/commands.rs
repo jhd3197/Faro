@@ -3338,8 +3338,21 @@ mod upload_inventory_tests {
 }
 
 #[tauri::command]
-pub async fn organize_profiles(changes: Vec<crate::profiles::Organization>, expected: Option<Vec<crate::profiles::Organization>>, state: State<'_, AppState>) -> Result<Vec<crate::profiles::Organization>, String> {
-    state.profiles.organize(&changes, expected.as_deref()).await.map_err(err)
+pub async fn organize_profiles(changes: crate::profiles::Arrangement, expected: Option<crate::profiles::Arrangement>, state: State<'_, AppState>) -> Result<crate::profiles::OrganizationChange, String> {
+    state.profiles.organize(&changes, expected.as_ref()).await.map_err(err)
+}
+
+/// What is saved about the folders of the server list, by path.
+#[tauri::command]
+pub fn profile_folders(state: State<'_, AppState>) -> Result<std::collections::BTreeMap<String, crate::profiles::FolderInfo>, String> {
+    state.profiles.folders().map_err(err)
+}
+
+/// Rename a rail group and the groups nested in it; what is saved for them
+/// moves along.
+#[tauri::command]
+pub async fn rename_group(from: String, to: String, state: State<'_, AppState>) -> Result<crate::profiles::OrganizationChange, String> {
+    state.profiles.rename_group(&from, &to).await.map_err(err)
 }
 
 #[tauri::command]

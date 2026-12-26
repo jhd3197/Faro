@@ -38,7 +38,16 @@ impl TlsConnector for RustlsConnector {
             .map_err(|e| FtpError::SecureError(e.to_string()))?;
         let connection = ClientConnection::new(Arc::clone(&self.connector), server_name)
             .map_err(|e| FtpError::SecureError(e.to_string()))?;
-        let stream = StreamOwned::new(connection, stream);
+        let mut stream = StreamOwned::new(connection, stream);
+        // Faro patch: shake hands now, as the native-tls connector does. Left to
+        // the first read or write, a handshake that fails or times out is tried
+        // (and waited for) once more when the stream is dropped.
+        while stream.conn.is_handshaking() {
+            stream
+                .conn
+                .complete_io(&mut stream.sock)
+                .map_err(|e| FtpError::SecureError(e.to_string()))?;
+        }
         Ok(RustlsStream {
             stream,
             ssl_shutdown: true,

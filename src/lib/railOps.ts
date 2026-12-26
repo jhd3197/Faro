@@ -1,7 +1,26 @@
-// Pure helpers behind the server rail: copy naming, the sort cycle, range
-// selection and the "this profile can't work as saved" check. No imports
-// beyond types, so scripts/rail.test.mjs can load this file on its own.
-import type { ConnectionProfile } from "./types";
+// Pure helpers behind both server lists: the default order, copy naming, the
+// sort cycle, range selection and the "this profile can't work as saved"
+// check. No imports beyond types, so scripts/rail.test.mjs can load this file
+// on its own.
+import type { ConnectionProfile, Protocol } from "./types";
+
+// Servers sort by protocol (SFTP first, the primary use), then by name, so the
+// order stays learnable as connections come and go.
+const PROTOCOL_ORDER: Protocol[] = ["sftp", "ftps", "ftp", "s3", "azure", "gcs", "webdav", "http", "dropbox", "onedrive", "gdrive", "box", "shopify", "hubspot", "dynamics", "wordpress", "faro-agent"];
+
+/** Every server in the order the user gave them by dragging; the ones that
+ *  were never dragged come last, by protocol and name. */
+export function orderProfiles<T extends Pick<ConnectionProfile, "name" | "protocol" | "sortOrder">>(profiles: readonly T[]): T[] {
+  return [...profiles].sort((a, b) => {
+    const sa = a.sortOrder ?? Number.MAX_SAFE_INTEGER;
+    const sb = b.sortOrder ?? Number.MAX_SAFE_INTEGER;
+    if (sa !== sb) return sa - sb;
+    const ga = PROTOCOL_ORDER.indexOf(a.protocol);
+    const gb = PROTOCOL_ORDER.indexOf(b.protocol);
+    if (ga !== gb) return ga - gb;
+    return a.name.localeCompare(b.name);
+  });
+}
 
 /** Matches a trailing " copy" or " copy N" (N ≥ 2). */
 const COPY_SUFFIX = /\s+copy(?:\s+(\d+))?$/i;

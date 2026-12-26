@@ -52,3 +52,7 @@ base64 = "0.22"
 # HttpSession (which is built on reqwest); default features match faro_lib so the
 # TLS backend unifies rather than pulling a second stack.
 reqwest = { version = "0.12", default-features = false }
+
+# Windows version info, see build.rs.
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "0.3"

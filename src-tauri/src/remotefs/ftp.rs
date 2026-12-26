@@ -1,4 +1,5 @@
 use super::{Capabilities, ChangeSignal, DirEntry, DirectoryListing, FileKind, RemoteFs};
+use crate::session::ftp::{is_refusal, FtpControl, FtpStreamKind};
 use crate::session::FtpSession;
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
@@ -166,19 +167,24 @@ fn parse_mlsd_time(v: &str) -> Option<i64> {
 }
 
 /// List a directory: MLSD when the server advertises it (exact metadata),
-/// otherwise — or if MLSD fails — `LIST -a`.
+/// otherwise — or if the server refuses it after all — `LIST -a`.
 fn list_entries(
-    stream: &mut crate::session::ftp::FtpStreamKind,
+    control: &mut FtpControl,
     dir: &str,
     use_mlsd: bool,
 ) -> Result<DirectoryListing> {
-    let target = if dir.is_empty() { "." } else { dir };
+    let target = control.enter(dir)?;
+    let target = target.as_deref();
+    let stream = &mut control.stream;
     if use_mlsd {
-        if let Ok(lines) = stream.mlsd(target) {
-            return parse_entries(dir, &lines, true);
+        match stream.mlsd(target) {
+            Ok(lines) => return parse_entries(dir, &lines, true),
+            Err(e) if is_refusal(&e) => {}
+            Err(e) => return Err(e.context(format!("FTP MLSD {dir}"))),
         }
     }
-    parse_entries(dir, &list_lines(stream, target)?, false)
+    let lines = list_lines(stream, target).with_context(|| format!("FTP LIST {dir}"))?;
+    parse_entries(dir, &lines, false)
 }
 
 fn parse_entries(dir: &str, lines: &[String], mlsd: bool) -> Result<DirectoryListing> {
@@ -223,17 +229,20 @@ fn parse_entries(dir: &str, lines: &[String], mlsd: bool) -> Result<DirectoryLis
 /// quietly skips them.
 ///
 /// So ask for `LIST -a` and fall back to a bare `LIST` when the server rejects
-/// the flag (IIS and a few others take the argument as a literal path). Servers
-/// that already include dotfiles are unaffected — `-a` is a no-op there.
-fn list_lines(
-    stream: &mut crate::session::ftp::FtpStreamKind,
-    target: &str,
-) -> Result<Vec<String>> {
-    match stream.list(Some(&format!("-a {target}"))) {
-        Ok(lines) => Ok(lines),
-        Err(_) => stream
-            .list(Some(target))
-            .with_context(|| format!("FTP LIST {target}")),
+/// the flag (IIS and a few others take the argument as a literal path). Some
+/// take it as a name that matches nothing and answer with an empty listing, so
+/// check that one too: a server that knows the flag lists at least `.`.
+/// Servers that already include dotfiles are unaffected — `-a` is a no-op there.
+fn list_lines(stream: &mut FtpStreamKind, target: Option<&str>) -> Result<Vec<String>> {
+    let all = target.map_or("-a".to_string(), |t| format!("-a {t}"));
+    match stream.list(Some(&all)) {
+        Ok(lines) if !lines.is_empty() => Ok(lines),
+        // Some servers refuse to list a folder with nothing in it.
+        Ok(empty) => stream
+            .list(target)
+            .or_else(|e| if is_refusal(&e) { Ok(empty) } else { Err(e) }),
+        Err(e) if is_refusal(&e) => stream.list(target),
+        Err(e) => Err(e),
     }
 }
 
@@ -247,7 +256,7 @@ impl RemoteFs for FtpFs {
         let path = path.to_string();
         let use_mlsd = self.session.supports_mlsd();
         self.session
-            .with_stream(move |stream| list_entries(stream, &path, use_mlsd))
+            .with_listing(move |control| list_entries(control, &path, use_mlsd))
             .await
     }
 
@@ -336,15 +345,15 @@ async fn delete_recursive(session: Arc<FtpSession>, root: String) -> Result<()> 
     // Collect a list of (full_path, is_dir) entries, deepest-last.
     let use_mlsd = session.supports_mlsd();
     let to_delete: Vec<(String, bool)> = session
-        .with_stream({
+        .with_listing({
             let root = root.clone();
-            move |stream| {
+            move |control| {
                 let mut stack = vec![root.clone()];
                 let mut out = Vec::new();
                 while let Some(d) = stack.pop() {
                     // MLSD / `LIST -a`, so a directory holding only dotfiles
                     // isn't reported as empty and left behind by the RMD pass.
-                    let listing = list_entries(stream, &d, use_mlsd)?.into_complete()?;
+                    let listing = list_entries(control, &d, use_mlsd)?.into_complete()?;
                     for entry in listing {
                         match entry.kind {
                             FileKind::Directory => {
@@ -384,6 +393,10 @@ fn unsupported(action: &str) -> anyhow::Error {
 #[cfg(test)]
 #[path = "ftp_tests.rs"]
 mod protocol_tests;
+
+#[cfg(test)]
+#[path = "ftp_quirk_tests.rs"]
+mod quirk_tests;
 
 #[cfg(test)]
 mod tests {

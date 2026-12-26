@@ -4,6 +4,8 @@ import { cn } from "../lib/cn";
 interface Props {
   /** The current name. Saving it unchanged is a quiet no-op. */
   value: string;
+  /** Shown while the field is empty, for something that has no name yet. */
+  placeholder?: string;
   /** Persist the new name. Throw (or reject) to keep the editor open with the
    *  message shown under it. */
   onSubmit: (next: string) => void | Promise<void>;
@@ -23,6 +25,7 @@ interface Props {
  *  failure stays inline instead of opening a dialog. */
 export function InlineRename({
   value,
+  placeholder,
   onSubmit,
   onDone,
   validate,
@@ -101,6 +104,7 @@ export function InlineRename({
         aria-label={ariaLabel}
         aria-invalid={!!error}
         value={draft}
+        placeholder={placeholder}
         readOnly={busy}
         spellCheck={false}
         onChange={(e) => {
@@ -121,7 +125,7 @@ export function InlineRename({
         }}
         onBlur={() => void save()}
         className={cn(
-          "w-full min-w-0 rounded border bg-bg px-1 py-0 font-[inherit] text-[inherit] text-text outline-none",
+          "w-full min-w-0 rounded border bg-bg px-1 py-0 font-[inherit] text-[inherit] text-text outline-none placeholder:text-text-dim",
           error ? "border-danger" : "border-accent"
         )}
       />

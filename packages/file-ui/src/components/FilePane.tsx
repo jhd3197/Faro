@@ -194,6 +194,9 @@ interface Props {
   /** Clicking the title. It keeps its plain look: there is no pointer or
    *  hover hint, so whatever this does is a small surprise. */
   onTitleClick?: () => void;
+  /** Host content before and after the title, in the header. */
+  titleStart?: ReactNode;
+  titleEnd?: ReactNode;
   sessionId: SessionId | null;
   path: string;
   onPathChange: (path: string) => void;
@@ -289,6 +292,8 @@ export function FilePane({
   paneId,
   title,
   onTitleClick,
+  titleStart,
+  titleEnd,
   sessionId,
   path,
   onPathChange,
@@ -1965,6 +1970,7 @@ export function FilePane({
       )}
     >
       <div className="flex min-w-0 items-center gap-1 border-b border-border bg-bg-subtle px-2 py-1.5">
+        {titleStart}
         <span
           title={title}
           data-pane-title
@@ -1973,6 +1979,7 @@ export function FilePane({
         >
           {title}
         </span>
+        {titleEnd}
         {selectionCount > 0 && (
           <span className="rounded bg-accent/20 px-1.5 py-0.5 text-[10px] font-medium text-accent">
             {selectionCount} selected
@@ -2328,7 +2335,7 @@ export function FilePane({
           <EmptyState
             icon={<ServerOff size={20} />}
             title="No connection"
-            hint="Pick a server in the left rail to connect."
+            hint="Connect to a server from the list on the left."
           />
         ) : error ? (
           <div className="px-3 py-2 text-xs text-danger">

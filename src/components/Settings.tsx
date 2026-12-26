@@ -56,6 +56,8 @@ import {
   setGroupChoice,
   toggleOption,
 } from "@/lib/agentOptions";
+import { SERVER_LIST_VOTE_URL } from "@/lib/feedback";
+import { openExternal } from "@/lib/openExternal";
 import { useLayout } from "@/stores/layoutStore";
 import { useSession } from "@/stores/sessionStore";
 import {
@@ -87,7 +89,7 @@ interface Props {
 // Which saved settings each section shows, for the "changed" dot in the nav.
 // Sections that keep their config elsewhere are checked separately below.
 const SECTION_SETTING_KEYS: Partial<Record<SettingsSectionId, (keyof PersistedSettings)[]>> = {
-  appearance: ["themeMode", "lightTheme", "darkTheme", "accentColor", "uiZoom", "frameStyle", "uiLanguage", "timeFormat"],
+  appearance: ["themeMode", "lightTheme", "darkTheme", "accentColor", "uiZoom", "frameStyle", "uiLanguage", "timeFormat", "serverList"],
   transfers: [
     "overwritePolicy",
     "promptOnOverwrite",
@@ -399,6 +401,24 @@ export function Settings({ onClose }: Props) {
                 />
               </Row>
             )}
+            <Row
+              label="Server list"
+              keywords="rail sidebar navigation connections folders classic compact vote"
+              help="Compact shows one line per server, folders inside folders and a filter on top. Both lists show the same servers, so you can switch back at any time."
+            >
+              <Segmented<"classic" | "compact">
+                label="Server list"
+                value={s.serverList}
+                onChange={(v) => setSetting("serverList", v)}
+                options={[
+                  { value: "classic", label: "Classic" },
+                  { value: "compact", label: "Compact" },
+                ]}
+              />
+              <Btn size="sm" variant="ghost" onClick={() => openExternal(SERVER_LIST_VOTE_URL)}>
+                Vote on GitHub
+              </Btn>
+            </Row>
             <Row
               label="Time format"
               keywords="12 hour 24 hour clock am pm dates"

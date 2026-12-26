@@ -902,15 +902,103 @@ const ZH: Record<string, string> = {
   "Choose from Bitwarden": "从 Bitwarden 中选择",
   "Search 1Password": "搜索 1Password",
   "Search Bitwarden": "搜索 Bitwarden",
+  // Compact server list
+  "Server list": "服务器列表",
+  Classic: "经典",
+  "Compact shows one line per server, folders inside folders and a filter on top. Both lists show the same servers, so you can switch back at any time.": "紧凑列表中每台服务器占一行，支持多级文件夹，顶部有筛选框。两种列表显示相同的服务器，可随时切换回来。",
+  "All servers": "全部服务器",
+  "Filter servers": "筛选服务器",
+  "Clear the filter": "清除筛选",
+  "No server matches the filter.": "没有匹配的服务器。",
+  "New connection or folder": "新建连接或文件夹",
+  "New connection here…": "在此新建连接…",
+  "New folder inside": "新建子文件夹",
+  "Folder name": "文件夹名称",
+  "Name of the new folder": "新文件夹的名称",
+  "A folder name can't have a slash in it": "文件夹名称不能包含斜杠",
+  "Move to": "移动到",
+  "Top level": "顶层",
+  "Sort A to Z": "按 A–Z 排序",
+  "Mark as production": "标记为生产环境",
+  "Not production": "取消生产环境标记",
+  "Remove folder": "移除文件夹",
+  "Undo last change": "撤销上次更改",
+  Undo: "撤销",
+  Undone: "已撤销",
+  Reorder: "重新排列",
+  "Drop on a folder": "拖放到文件夹上",
+  "Drop on a folder or between rows": "拖放到文件夹上或两行之间",
+  "Couldn't save the server list": "无法保存服务器列表",
+  "FTP, not encrypted": "FTP，未加密",
+  On: "开启",
+  Connecting: "正在连接",
+  "Agent connected": "智能代理已连接",
+  "Show sites": "显示站点",
+  "Hide sites": "隐藏站点",
+  "Open site": "打开站点",
+  "Open site home": "打开站点主目录",
+  "Rename site": "重命名站点",
+  "Remove shortcut": "移除快捷方式",
+  "Opening…": "正在打开…",
+  "Hide the server list": "隐藏服务器列表",
+  "Show the server list": "显示服务器列表",
+  "Hide Server List": "隐藏服务器列表",
+  "Show Server List": "显示服务器列表",
+  "Connect to a server from the list on the left.": "从左侧列表中连接服务器。",
+  "There's a new server list": "全新的服务器列表",
+  "Compact fits more servers on the screen: one line each, folders inside folders, and a filter on top.": "紧凑列表可在屏幕上显示更多服务器：每台占一行，支持多级文件夹，顶部有筛选框。",
+  "Both lists show the same servers. Switch at any time in Settings › Appearance.": "两种列表显示相同的服务器，可随时在“设置 › 外观”中切换。",
+  "Keep Classic": "保留经典列表",
+  "Try Compact": "试用紧凑列表",
+  "You're using Compact": "正在使用紧凑列表",
+  "Double-click a server to connect. Right-click a server or a folder for everything else.": "双击服务器即可连接。右键点击服务器或文件夹可查看其他操作。",
+  "Which list do you prefer?": "你更喜欢哪种列表？",
+  "Vote on GitHub": "在 GitHub 上投票",
+  "Back to Classic": "返回经典列表",
+  "Keep Compact": "保留紧凑列表",
 };
+
+/** What the compact server list says about a change, a drag or a folder. Only
+ *  used inside the list: elsewhere "Added …" could be about anything. */
+const COUNTED: Record<string, string> = { server: "台服务器", folder: "个文件夹", item: "项" };
+const counted = (s: string) =>
+  s.replace(/^(\d+) (server|folder|item)s?$/, (_, n: string, what: string) => `${n} ${COUNTED[what]}`);
+const place = (s: string) => (s === "the top level" ? "顶层" : s);
+const LIST_TEXT: [RegExp, (...parts: string[]) => string][] = [
+  [/^(\d+ servers?)(?:, (\d+) open)?$/, (n, open) => `${counted(n)}${open ? `，${open} 台已打开` : ""}`],
+  [/^(\d+ (?:folders?|items?))$/, counted],
+  [/^(\d+) selected$/, (n) => `已选择 ${n} 项`],
+  [/^(\d+ servers?) in (.+) (?:is|are) now production$/, (n, where) => `${where} 中的 ${counted(n)}现为生产环境`],
+  [/^(\d+ servers?) in (.+)$/, (n, where) => `${where}：${counted(n)}`],
+  [/^(.+) is now production$/, (x) => `${x} 现为生产环境`],
+  [/^(.+) is no longer production$/, (x) => `${x} 不再是生产环境`],
+  [/^Moved (.+?) to (.+?)(\. Now production|\. No longer production)?$/, (x, y, p) =>
+    `已将 ${counted(x)} 移动到 ${place(y)}${!p ? "" : p.startsWith(". Now") ? "，现为生产环境" : "，不再是生产环境"}`],
+  [/^Reordered (.+)$/, (x) => `已重新排列 ${counted(x)}`],
+  [/^Renamed (.+) to (.+)$/, (x, y) => `已将 ${x} 重命名为 ${y}`],
+  [/^Added (.+)$/, (x) => `已添加 ${x}`],
+  [/^Removed (.+?)(\. What was in it moved up)?$/, (x, up) => `已移除 ${x}${up ? "，其中的内容已上移" : ""}`],
+  [/^Sorted (.+) A to Z$/, (x) => `已按 A–Z 排序 ${x}`],
+  [/^(.+) is already A to Z$/, (x) => `${x} 已经是 A–Z 顺序`],
+  [/^There is already a folder named “(.+)” here$/, (x) => `此处已有名为“${x}”的文件夹`],
+  [/^Reorder in (.+)$/, (x) => `在 ${x} 中重新排列`],
+  [/^to (.+)$/, (x) => `移动到 ${place(x)}`],
+];
+const inServerList = (el: Element | null) => !!el?.closest("[data-server-list], [data-drag-pill]");
 
 const ATTRIBUTES = ["title", "aria-label", "placeholder", "alt"];
 
-function translate(value: string): string {
+function translate(value: string, listText = false): string {
   const trimmed = value.trim();
   const normalized = trimmed.replace(/\s+/g, " ");
   const exact = ZH[trimmed] ?? ZH[normalized];
   if (exact) return value.replace(trimmed, exact);
+  for (const [pattern, say] of listText ? LIST_TEXT : []) {
+    const found = normalized.match(pattern);
+    if (found) return value.replace(trimmed, () => say(...found.slice(1)));
+  }
+  const listButton = normalized.match(/^(Hide|Show) the server list, (.+)$/);
+  if (listButton) return value.replace(trimmed, () => `${ZH[`${listButton[1]} the server list`]}，${listButton[2]}`);
   const moveTo = normalized.match(/^Move to \"(.+)\"$/);
   if (moveTo) return value.replace(trimmed, `移动到“${moveTo[1]}”`);
   const bulk = normalized.match(/^(Connect all|Disconnect all|Delete) \((\d+)\)(…?)$/);
@@ -1030,8 +1118,8 @@ let observer: MutationObserver | null = null;
 function visit(root: Node): void {
   if (root.nodeType === Node.TEXT_NODE) {
     const text = root.nodeValue;
-    if (text && text.trim() && !root.parentElement?.closest("code, pre")) {
-      const next = translate(text);
+    if (text && text.trim() && !root.parentElement?.closest('code, pre, [translate="no"]')) {
+      const next = translate(text, inServerList(root.parentElement));
       if (next !== text) {
         originalText.set(root, text);
         root.nodeValue = next;
@@ -1045,7 +1133,7 @@ function visit(root: Node): void {
   for (const attr of ATTRIBUTES) {
     const value = element.getAttribute(attr);
     if (!value) continue;
-    const next = translate(value);
+    const next = translate(value, inServerList(element));
     if (next !== value) {
       const saved = originalAttrs.get(element) ?? {};
       saved[attr] = value;

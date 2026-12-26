@@ -11,7 +11,7 @@ import { InlineRename } from "@faro/file-ui";
 import { useKeyOf } from "@/lib/keybindings";
 import { keyCombo } from "@/lib/shortcuts";
 import { isClipped } from "@/lib/truncation";
-import { beginFileNavigation } from "@/lib/linkTarget";
+import { openSite } from "@/lib/linkTarget";
 
 export function ServerSites({ profileId, serverName, expanded, onMenuChange }: {
   profileId: string;
@@ -31,23 +31,10 @@ export function ServerSites({ profileId, serverName, expanded, onMenuChange }: {
   const keyOf = useKeyOf();
   const [menu, setMenu] = useState<{ x: number; y: number; site: SiteShortcut } | null>(null);
   const closeMenu = () => { setMenu(null); onMenuChange(false); };
-  const openSite = async (site: SiteShortcut, home = false) => {
-    const current = beginFileNavigation();
+  const show = async (site: SiteShortcut, home = false) => {
     setOpening(site.id);
-    try {
-      await useConnections.getState().connect(profileId, { focus: false });
-      if (!current() || !useSites.getState().sites.some(s => s.id === site.id)) return;
-      const session = useConnections.getState().sessions.find(s => s.profileId === profileId);
-      if (!session) return;
-      useSites.getState().select(profileId, site.id);
-      if (home) useSites.getState().navigate(profileId, site.path);
-      useLayout.getState().setBrowseLocal(false);
-      useConnections.getState().setActiveSession(session.sessionId);
-    } catch {
-      // The connection store reports authentication/network errors.
-    } finally {
-      setOpening(current => current === site.id ? null : current);
-    }
+    await openSite(site, home);
+    setOpening(current => current === site.id ? null : current);
   };
   const showMenu = (e: React.MouseEvent, site: SiteShortcut) => {
     e.preventDefault();
@@ -75,7 +62,7 @@ export function ServerSites({ profileId, serverName, expanded, onMenuChange }: {
                 requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-site-id="${CSS.escape(site.id)}"]`)?.focus());
               }} /></span>
           </div> : <button aria-label={`Open site ${site.name}`} aria-current={active ? "page" : undefined} data-site-id={site.id}
-            onMouseEnter={e => { e.currentTarget.title = isClipped(e.currentTarget) ? `${site.name}\n${site.path}` : ""; }} onClick={() => void openSite(site)} onContextMenu={e => showMenu(e, site)}
+            onMouseEnter={e => { e.currentTarget.title = isClipped(e.currentTarget) ? `${site.name}\n${site.path}` : ""; }} onClick={() => void show(site)} onContextMenu={e => showMenu(e, site)}
             onKeyDown={e => {
               if (e.defaultPrevented || keyCombo(e.nativeEvent) !== keyOf("focus.rename").combo) return;
               e.preventDefault();
@@ -92,7 +79,7 @@ export function ServerSites({ profileId, serverName, expanded, onMenuChange }: {
       })}
     </div>}
     {menu && createPortal(<ContextMenu x={menu.x} y={menu.y} onClose={closeMenu} items={[
-      { label: "Open site home", icon: <House size={13} />, onClick: () => void openSite(menu.site, true) },
+      { label: "Open site home", icon: <House size={13} />, onClick: () => void show(menu.site, true) },
       { label: "Rename site", icon: <Pencil size={13} />, ...keyOf("focus.rename"), onClick: () => setRenaming(menu.site.id), separatorAfter: true },
       { label: "Remove shortcut", icon: <Trash2 size={13} />, destructive: true, onClick: () => {
         void useSites.getState().remove(menu.site.id).catch(e => toastError(e, "Couldn't remove site shortcut"));

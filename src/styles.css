@@ -710,6 +710,27 @@ textarea:focus-visible:not(.xterm-helper-textarea),
   display: none;
 }
 
+/* Compact server list. Focus shows on the row the keyboard is at, not around
+   the whole list. */
+.server-list-tree[role="tree"]:focus-visible {
+  outline: none;
+}
+/* The danger color alone is too weak for small text in some themes (2.7:1 in
+   Nord). Mixed with the text color it reads in all of them. */
+.server-list-production {
+  color: rgb(var(--danger));
+  color: color-mix(in srgb, rgb(var(--danger)) 60%, rgb(var(--text)));
+  font-weight: 500;
+}
+@keyframes serverListFlash {
+  from {
+    background-color: rgb(var(--accent) / 0.3);
+  }
+}
+.server-list-flash {
+  animation: serverListFlash 1100ms var(--ease-out-quart);
+}
+
 /* Settings: keyboard focus is a quiet 1px inset line, not an accent halo. */
 [data-settings-dialog] button:focus-visible,
 [data-settings-dialog] input:focus-visible,

@@ -3,6 +3,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { ipc } from "@/lib/ipc";
 import { releaseChanges } from "@/lib/releaseNotes";
 import type { ConnectionProfile, ImporterKind, ProfilePreview } from "@/lib/types";
+import { useConnections } from "./connectionsStore";
 import { useLayout } from "./layoutStore";
 import { SESSION_SNAPSHOT_KEY, startupSettled } from "./sessionStore";
 import { setToastVersion } from "./toastStore";
@@ -19,6 +20,8 @@ export interface FoundSource {
 }
 
 const SEEN_KEY = "discoverySeenVersion";
+/** Set once someone has answered whether to try the compact server list. */
+const COMPACT_KEY = "discoveryCompactAsked";
 export const NOTES_KEY = "discoveryReleaseNotes";
 let initialization: Promise<void> | undefined;
 let scanning: Promise<FoundSource[]> | undefined;
@@ -79,6 +82,9 @@ export const useDiscovery = create<{
   since: string | null;
   /** Show the status-bar "Updated" pill. */
   updateNotice: boolean;
+  /** What the card beside the server list asks: whether to try Compact, or,
+   *  once it is on, whether to keep it. */
+  compactCard: "offer" | "trial" | null;
   releases: ReleaseNotes[] | null;
   loadingReleases: boolean;
   found: FoundSource[] | null;
@@ -86,10 +92,13 @@ export const useDiscovery = create<{
   loadReleases: () => Promise<void>;
   scanImports: (force?: boolean) => Promise<FoundSource[]>;
   acknowledge: () => void;
+  /** Close the card for good. With "trial" it stays, to offer the way back. */
+  answerCompact: (next?: "trial") => void;
 }>((set, get) => ({
   version: null,
   since: null,
   updateNotice: false,
+  compactCard: null,
   releases: null,
   loadingReleases: false,
   found: null,
@@ -100,7 +109,6 @@ export const useDiscovery = create<{
       set({ version });
       setToastVersion(version);
       const seen = settings[SEEN_KEY];
-      if (seen === version) return;
       // Builds before the walkthrough never recorded a version, so a missing
       // key alone doesn't mean a new user: saved connections or any trace of
       // an earlier launch say otherwise. Unreadable profiles count as "not new".
@@ -111,10 +119,18 @@ export const useDiscovery = create<{
         // window closed over it, must never bring it back next launch. It
         // also keeps a brand-new user from getting What's New for this build.
         get().acknowledge();
+        // Nothing to compare the server list with, so no question about it.
+        get().answerCompact();
         // Never replace a deep-link or a dialog the user has already opened.
         if (!useLayout.getState().dialog) useLayout.getState().openDialog("welcome");
         return;
       }
+      // Everyone else knew Faro before Compact came. Ask once their servers
+      // are back, like the notes below.
+      if (settings[COMPACT_KEY] === undefined) void startupSettled().then(() => {
+        if (useConnections.getState().profiles.length) set({ compactCard: "offer" });
+      });
+      if (plan === "none") return;
       if (plan === "quiet") { get().acknowledge(); return; }
       set({ since: seen ?? null, updateNotice: true });
       if (plan !== "whatsNew") return;
@@ -190,5 +206,9 @@ export const useDiscovery = create<{
     const version = get().version;
     set({ updateNotice: false });
     if (version) void ipc.settingsSet(SEEN_KEY, version).catch(() => {});
+  },
+  answerCompact: (next) => {
+    set({ compactCard: next ?? null });
+    void ipc.settingsSet(COMPACT_KEY, "true").catch(() => {});
   },
 }));

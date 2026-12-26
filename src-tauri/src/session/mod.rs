@@ -2353,14 +2353,7 @@ impl SessionManager {
                             .await;
                     }
                 }
-                Session::Ftp(ftp) => {
-                    let _ = ftp
-                        .with_stream(|s| {
-                            s.quit();
-                            Ok(())
-                        })
-                        .await;
-                }
+                Session::Ftp(ftp) => ftp.close().await,
                 Session::Object(_) => {
                     // Object stores are stateless HTTP — nothing to close.
                 }

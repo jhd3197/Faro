@@ -181,10 +181,15 @@ interface SettingsState {
   /** Remote image previews: `"off"` (default) or `"on"`. Local previews are
    *  always on; this only gates the network-fetching remote kind (Plan 13). */
   remoteImagePreviews: RemoteImagePreviews;
+  /** Which server list the window uses: the rail, or one line per server with
+   *  nested folders. Both read and write the same servers, groups and order. */
+  serverList: "classic" | "compact";
+  /** The compact list is hidden (Ctrl+\). */
+  serverListHidden: boolean;
   /** Expand the connection rail into a labeled list (names + addresses) instead
    *  of the compact Discord-style bubble strip. */
   railExpanded: boolean;
-  /** Rail groups the user has folded shut (by group name). */
+  /** Folders the user has folded shut, by group name, in either server list. */
   railCollapsedGroups: string[];
   /** How the rail orders servers. A–Z / Z–A are a view: the drag-and-drop
    *  order (profile.sortOrder) is kept and comes back with "custom". */
@@ -402,6 +407,8 @@ const DEFAULTS: Persisted = {
   paneDensity: "comfortable",
   browserLayout: "single",
   remoteImagePreviews: "off",
+  serverList: "classic",
+  serverListHidden: false,
   railExpanded: false,
   railCollapsedGroups: [],
   railSort: "custom",

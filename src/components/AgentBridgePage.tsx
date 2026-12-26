@@ -26,7 +26,7 @@ import { AccessSeg } from "./ui/AccessSeg";
 import { BulkAccessDialog } from "./BulkAccessDialog";
 import { AgentBridgeSetup, mcpAddCmd } from "./AgentBridge";
 import { ActivityLine, ApprovalCard, clockTime } from "./AgentDrawer";
-import { profileAddress } from "./ServerRail";
+import { profileAddress } from "@/lib/profileInfo";
 
 const UNGROUPED = "Ungrouped";
 

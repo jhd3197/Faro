@@ -78,7 +78,7 @@ try {
   assert.deepEqual(await page.$$eval('[data-import-source]', (b) => b.map((x) => [x.dataset.importSource, x.textContent.match(/\d+/)[0]])),
     [['openssh', '8'], ['filezilla', '3']]);
   await shot(page, 'no-connections');
-  assert.doesNotMatch(await page.evaluate(() => document.body.textContent), /Pick a server in the left rail/, 'no contradictory pane message');
+  assert.doesNotMatch(await page.evaluate(() => document.body.textContent), /Connect to a server from the list/, 'no contradictory pane message');
   // Browsing local files keeps the listing, with a strip above it.
   await page.evaluate(() => document.querySelector('[aria-label="Local files"]')?.click());
   await page.waitForFunction(() => document.querySelector('[data-no-connections]')?.className.includes('border-b'));
@@ -95,6 +95,15 @@ try {
   await page.waitForFunction(() => window.__demo.useLayout.getState().dialog === 'newConnection');
   assert.equal(await page.evaluate(() => window.__demo.useLayout.getState().connectionPrefill?.protocol), 's3');
   await page.evaluate(() => window.__demo.useLayout.getState().closeDialog());
+
+  // Someone new has no Classic list to compare with, so they aren't asked about
+  // Compact, not even once they have servers.
+  const CARD = '[data-server-list-card]';
+  await page.evaluate(() => sessionStorage.removeItem('faro-mock-fresh'));
+  await load();
+  await page.waitForSelector('[data-rail-server]');
+  await new Promise(r => setTimeout(r, 1000));
+  assert.equal(await page.$(CARD), null, 'no question for someone new');
 
   // 3. A long-time user upgrading from a build that never recorded a version:
   // saved connections mean no beginner screen, just the quiet pill.
@@ -195,7 +204,113 @@ try {
   assert.match(updateNotes, /no summary in Faro/);
   assert.doesNotMatch(updateNotes, /Desktop app|SmartScreen|Size/);
 
-  // 8. Narrow window: the welcome fits without sideways scrolling.
+  // 8. People who knew Classic are asked once whether they want Compact.
+  const asks = state => page.waitForSelector(`${CARD.slice(0, -1)}="${state}"]`);
+  const gone = () => page.waitForFunction(sel => !document.querySelector(sel), {}, CARD);
+  const list = () => page.evaluate(() => [window.__demo.useSettings.getState().serverList, !!document.querySelector('[data-server-list]')]);
+  const answered = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('faro-mock-discovery')).discoveryCompactAsked === 'true');
+  const upgrade = async () => { await state({ discoverySeenVersion: '1.3.21' }); await load(); await asks('offer'); };
+  const staysAway = async () => { await load(); await page.waitForSelector('[data-rail-server], [data-server-list]'); await new Promise(r => setTimeout(r, 1000)); assert.equal(await page.$(CARD), null, 'asked once'); };
+  await upgrade();
+  assert.deepEqual(await list(), ['classic', false], 'nothing changes by itself');
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), 'BODY', 'the card takes no focus');
+  await shot(page, 'compact-offer');
+  // No answer yet: it comes back, also when the version itself is old news.
+  await page.click('[aria-label="Dismiss update notice"]');
+  await load();
+  await asks('offer');
+  assert.equal(await answered(), false);
+  // It stays out of the way of dialogs, and of the rail when that opens.
+  await page.evaluate(() => window.__demo.useLayout.getState().openDialog('about'));
+  await gone();
+  await page.evaluate(() => window.__demo.useLayout.getState().closeDialog());
+  await asks('offer');
+  const corner = await page.$eval(CARD, e => { const r = e.getBoundingClientRect(); return [r.x + 20, r.y + 20]; });
+  const railOnTop = () => page.waitForFunction(([x, y]) => !!document.elementFromPoint(x, y)?.closest('[data-rail-scroll], [data-rail-scroll] ~ *'), {}, corner);
+  await page.mouse.move(34, 200);
+  await railOnTop();
+  await page.mouse.move(900, 400);
+  await page.waitForFunction(([x, y], sel) => !!document.elementFromPoint(x, y)?.closest(sel), {}, corner, CARD);
+
+  await click('Keep Classic', CARD);
+  await gone();
+  assert.deepEqual(await list(), ['classic', false]);
+  await staysAway();
+
+  // Trying it switches at once. The second click of a double isn't an answer
+  // to what the first one brought up.
+  await upgrade();
+  const tryIt = await page.evaluateHandle(sel => [...document.querySelectorAll(`${sel} button`)].find(b => b.textContent === 'Try Compact'), CARD);
+  await tryIt.click({ count: 2 });
+  await asks('trial');
+  await page.waitForSelector('[data-server-list]');
+  assert.deepEqual(await list(), ['compact', true]);
+  assert.match(await page.$eval(CARD, e => e.textContent), /Double-click a server to connect/);
+  assert.equal(await answered(), true, 'quitting now would not ask again');
+  await shot(page, 'compact-trial');
+  // The vote opens in the browser and leaves the choice open. Settings has it, too.
+  const VOTE = 'https://github.com/jhd3197/faro/issues/143';
+  const opened = () => page.evaluate(() => window.openedUrl);
+  await page.evaluate(async () => { const { ipc } = await import('/src/lib/ipc.ts'); ipc.openExternalUrl = async url => { window.openedUrl = url; }; });
+  await click('Vote on GitHub', CARD);
+  assert.equal(await opened(), VOTE);
+  await asks('trial');
+  await page.evaluate(() => { window.openedUrl = null; window.__demo.useLayout.getState().openSettings('appearance'); });
+  await page.waitForSelector('[role="dialog"]');
+  await click('Vote on GitHub', '[role="dialog"]');
+  assert.equal(await opened(), VOTE);
+  await page.evaluate(() => window.__demo.useLayout.getState().closeDialog());
+  await asks('trial');
+  await click('Back to Classic', CARD);
+  await gone();
+  assert.deepEqual(await list(), ['classic', false]);
+  await staysAway();
+
+  await upgrade();
+  await click('Try Compact', CARD);
+  await asks('trial');
+  await click('Keep Compact', CARD);
+  await gone();
+  assert.deepEqual(await list(), ['compact', true]);
+
+  // Choosing in Settings answers it, too, and so does Escape on the card.
+  await upgrade();
+  await page.evaluate(() => window.__demo.useSettings.setState({ serverList: 'compact' }));
+  await gone();
+  assert.equal(await answered(), true);
+  await page.evaluate(() => window.__demo.useSettings.setState({ serverList: 'classic' }));
+  await staysAway();
+  await upgrade();
+  await page.focus(`${CARD} button`);
+  await page.keyboard.press('Escape');
+  await gone();
+  assert.equal(await answered(), true);
+
+  // A short work area leaves out the pictures, never the answers.
+  await upgrade();
+  await page.evaluate(() => window.__demo.useLayout.setState({ terminalOpen: true }));
+  await page.setViewport({ width: 760, height: 420 });
+  await page.waitForFunction(sel => {
+    const buttons = [...document.querySelectorAll(`${sel} button`)];
+    return buttons.length === 2 && buttons.every(b => {
+      const r = b.getBoundingClientRect();
+      return r.height < 40 && b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    });
+  }, {}, CARD);
+  await shot(page, 'compact-offer-short');
+  await page.setViewport({ width: 1180, height: 760 });
+
+  // Nobody to list yet: it waits until there are servers.
+  await state({ discoverySeenVersion: '1.3.21' }, { 'faro-mock-fresh': '1' });
+  await load();
+  await page.waitForSelector('[data-update-notice]');
+  await new Promise(r => setTimeout(r, 1000));
+  assert.equal(await page.$(CARD), null, 'no question without servers');
+  assert.equal(await answered(), false);
+  await state({ discoverySeenVersion: '1.3.22', discoveryCompactAsked: 'true' }, { 'faro-mock-fresh': null });
+  await load();
+
+  // 9. Narrow window: the welcome fits without sideways scrolling.
   await page.evaluate(() => window.__demo.useLayout.getState().openDialog('welcome'));
   await page.setViewport({ width: 520, height: 700 });
   await page.waitForSelector('[role="dialog"]');
@@ -203,5 +318,5 @@ try {
   assert.ok(await page.$eval('[role="dialog"]', e => e.scrollWidth <= e.clientWidth));
   await shot(page, 'get-connected-narrow');
   assert.deepEqual(errors, []);
-  console.log('Discovery UI passed: fresh install, detected imports, empty state, replay, upgrade without a record, patch pill, minor notes across skipped versions, tips, update-bar fallback, narrow layout.');
+  console.log('Discovery UI passed: fresh install, detected imports, empty state, replay, upgrade without a record, patch pill, minor notes across skipped versions, tips, update-bar fallback, the compact list question, narrow layout.');
 } finally { await browser.close(); await server?.close(); }

@@ -514,6 +514,8 @@ pub fn run() {
             commands::profile_keychain_warnings,
             commands::reorder_profiles,
             commands::organize_profiles,
+            commands::rename_group,
+            commands::profile_folders,
             commands::group_gateways,
             commands::credential_providers,
             commands::ssh_agents,

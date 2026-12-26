@@ -25,6 +25,28 @@ has a hook for this.
   `MLST` replies are decoded with it. The codec carries over through
   `into_secure`.
 
+Replies and data connections (Faro issue #141: folders that never finish
+loading). Upstream could block until the socket timed out, or forever, on
+servers other clients handle:
+
+- `read_response_in`: a reply spans several lines only when its code is
+  followed by `-`. Upstream waited for `code + space`, so `226\r\n` with no
+  text blocked, and a connection closed inside a multi-line reply spun
+  forever. `read_line` reports a closed connection as an error. `FEAT` uses the
+  same reader, so a one-line `211` answer no longer blocks.
+- `data_command_in`: the server's first reply is read before the data
+  connection is accepted (active mode) or starts TLS. A refused command never
+  touches the data connection, so waiting there first hung and left the
+  refusal unread, shifting every later reply by one. When a passive data
+  connection can't be opened, `refusal_or` picks up the server's refusal if
+  that is why.
+- `stream_lines`: accepts listings from servers that send no `150`, and
+  doesn't wait for a final reply after the data connection failed.
+- `RustlsConnector::connect`: completes the handshake instead of leaving it to
+  the first read or write. A handshake that failed there was started, and
+  waited for, a second time when the stream was dropped.
+- `cwd` accepts `200`; `pwd` parses the quoted path as RFC 959 specifies it.
+
 Also fixed: in active mode the accepted data socket is switched back to
 blocking. On Windows it inherits the listener's non-blocking mode, so every
 active-mode transfer failed with WouldBlock (surfacing as `BadResponse`).
