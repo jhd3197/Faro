@@ -67,7 +67,6 @@ import { BrandIcon, protocolIcon } from "@/lib/brandIcons";
 import { BRAND_ICONS } from "@/lib/brandIconData";
 import { ServerSites } from "./ServerSites";
 import { browseLocalFiles, connectForFiles } from "@/lib/linkTarget";
-import { useSites } from "@/stores/sitesStore";
 import { toastError } from "@/lib/errors";
 import { openAgentOnProfile, useLocalAgents } from "@/lib/localAgents";
 import { openExternal } from "@/lib/openExternal";
@@ -163,7 +162,6 @@ export function ServerRail() {
     activeSessionId,
     connecting,
     error,
-    loadProfiles,
     connect,
     disconnect,
     reconnect,
@@ -273,35 +271,6 @@ export function ServerRail() {
     },
     []
   );
-
-  // Load profiles once, then auto-connect any flagged servers in sequence so
-  // host-key prompts queue through the always-mounted HostKeyModal rather than
-  // racing. Runs a single time per launch.
-  const autoRan = useRef(false);
-  useEffect(() => {
-    void useSites.getState().load().catch(e => toastError(e, "Couldn't load saved sites"));
-  }, []);
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      await loadProfiles();
-      if (cancelled || autoRan.current) return;
-      autoRan.current = true;
-      const st = useConnections.getState();
-      for (const p of st.profiles) {
-        if (!p.autoConnect) continue;
-        if (st.sessions.some((s) => s.profileId === p.id)) continue;
-        try {
-          await st.connect(p.id);
-        } catch {
-          // connect() already surfaces failures as a toast.
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [loadProfiles]);
 
   // "/" (remappable) opens the search popover from anywhere unless typing.
   useKeybinding("rail.search", () => setSearchOpen(true));

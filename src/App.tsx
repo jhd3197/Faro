@@ -95,6 +95,7 @@ import { FindDuplicatesHost } from "./components/FindDuplicates";
 import { FleetSearchHost } from "./components/FleetSearch";
 import { SkillsHost } from "./components/SkillsPanel";
 import { SnippetsHost } from "./components/SnippetsPanel";
+import { useServerStartup } from "./hooks/useServerStartup";
 import { useShortcuts } from "./hooks/useShortcuts";
 import { useResolvedCommands } from "./lib/keybindings";
 import { formatCombo } from "./lib/shortcuts";
@@ -105,6 +106,7 @@ import { QuitGate } from "./components/QuitGate";
 import { useSession } from "./stores/sessionStore";
 
 export default function App() {
+  useServerStartup();
   const activeSessionId = useConnections((s) => s.activeSessionId);
   const activeProfileId = useConnections((s) => s.activeProfileId);
   const profiles = useConnections((s) => s.profiles);
