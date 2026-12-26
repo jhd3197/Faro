@@ -6,9 +6,21 @@ import { ipc } from "@/lib/ipc";
 import { toast } from "./toastStore";
 import { toastError, messageOf, kindOf } from "@/lib/errors";
 import type { ConnectFailure } from "@/lib/railOps";
-import type { ConnectionProfile, ProfileOrganization, SessionId } from "@/lib/types";
+import {
+  buildTree,
+  changedEntries,
+  entriesIn,
+  layoutOf,
+  movedFolders,
+  movedGateways,
+  pathParts,
+  type FolderMap,
+  type TreeChange,
+} from "@/lib/serverTree";
+import type { ConnectionProfile, OrganizationChange, ProfileOrganization, SessionId } from "@/lib/types";
 import { useTerminals } from "./terminalsStore";
 import { useServerView } from "./serverViewStore";
+import { useSettings } from "./settingsStore";
 import { useDocker } from "./dockerStore";
 import { useSites } from "./sitesStore";
 
@@ -24,7 +36,9 @@ export interface LiveSession {
 
 interface ConnectionsState {
   profiles: ConnectionProfile[];
-  organizationHistory: { before: ProfileOrganization[]; after: ProfileOrganization[] }[];
+  /** What is saved about the folders of the server list, by path. */
+  folders: FolderMap;
+  organizationHistory: OrganizationChange[];
   undoOrganization: () => Promise<void>;
   /** Every live connection, in the order they were opened. */
   sessions: LiveSession[];
@@ -33,6 +47,8 @@ interface ConnectionsState {
   /** Profile of the focused session; kept in sync with activeSessionId. */
   activeProfileId: string | null;
   connecting: boolean;
+  /** The profiles being connected right now. */
+  connectingIds: string[];
   reordering: boolean;
   error: string | null;
   /** How the last connect attempt failed, per profile, for this run only.
@@ -43,8 +59,15 @@ interface ConnectionsState {
 
   loadProfiles: () => Promise<void>;
   saveProfile: (p: ConnectionProfile) => Promise<void>;
-  /** Save several profiles with a single reload at the end (group rename etc). */
+  /** Move several profiles between groups with a single reload at the end. */
   saveProfiles: (ps: ConnectionProfile[]) => Promise<void>;
+  /** Rename a group and the groups nested in it; their gateways move along.
+   *  Rejects when it can't be saved, so the rename field can say why. */
+  renameGroup: (from: string, to: string) => Promise<void>;
+  /** Save a change to the folders and order of the compact list. False when
+   *  there was nothing to save; rejects when it can't be saved. It shows right
+   *  away, unless `wait` (a name field stays open until it is saved). */
+  arrange: (change: TreeChange, options?: { folders?: FolderMap; wait?: boolean }) => Promise<boolean>;
   /** Persist a drag-and-drop rail order (every profile id, display order).
    *  Optionally re-homes the dragged profile into a new group first. */
   reorderProfiles: (
@@ -65,18 +88,27 @@ interface ConnectionsState {
 
 export const useConnections = create<ConnectionsState>((set, get) => ({
   profiles: [],
+  folders: {},
   organizationHistory: [],
   sessions: [],
   activeSessionId: null,
   activeProfileId: null,
   connecting: false,
+  connectingIds: [],
   reordering: false,
   error: null,
   connectFailures: {},
 
   loadProfiles: async () => {
-    const profiles = await ipc.listProfiles();
-    set({ profiles });
+    const [profiles, folders] = await Promise.all([
+      ipc.listProfiles(),
+      // The servers have to show without them too.
+      ipc.profileFolders().catch((e) => {
+        toastError(e, "Couldn't read the folder settings");
+        return null;
+      }),
+    ]);
+    set({ profiles, folders: folders ?? {} });
   },
 
   saveProfile: async (p) => {
@@ -95,16 +127,48 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
   },
 
   saveProfiles: async (ps) => {
-    if (get().reordering) return;
-    set({ reordering: true });
-    const after = ps.map(organizationOf);
     const expected = ps.map(p => get().profiles.find(old => old.id === p.id)).filter((p): p is ConnectionProfile => !!p).map(organizationOf);
     try {
-      const before = await ipc.organizeProfiles(after, expected);
-      set(s => ({ organizationHistory: [...s.organizationHistory.slice(-19), { before, after }] }));
-      await get().loadProfiles();
+      await organize(() => ipc.organizeProfiles({ profiles: ps.map(organizationOf), gateways: {} }, { profiles: expected, gateways: {} }));
     } catch (e) { toastError(e, "Couldn't update organization"); }
-    finally { set({ reordering: false }); }
+  },
+
+  renameGroup: (from, to) => organize(() => ipc.renameGroup(from, to)),
+
+  arrange: async (change, { folders: marks, wait } = {}) => {
+    // The one before it may still be saving.
+    while (get().reordering) await organized();
+    const { profiles, folders } = get();
+    const places = new Map(layoutOf(change.tree).servers.map((s) => [s.id, s]));
+    const next = profiles.map((p) => {
+      const to = places.get(p.id);
+      if (!to) return p;
+      // A folder nobody moved keeps its name the way it was typed.
+      const group = pathParts(p.group).join("/") === (to.group ?? "") ? p.group : to.group;
+      return group === p.group && to.sortOrder === p.sortOrder ? p : { ...p, group, sortOrder: to.sortOrder };
+    });
+    const nextFolders = movedFolders(marks ?? folders, change);
+    const touched = profiles.flatMap((p, i) => (p === next[i] ? [] : [i]));
+    const marked = changedEntries(folders, nextFolders);
+    if (!touched.length && !Object.keys(marked).length) return false;
+    try {
+      await organize(async () => {
+        if (!wait) set({ profiles: next, folders: nextFolders });
+        const saved = change.moves.length || change.gone !== undefined ? await ipc.groupGateways() : {};
+        const own = entriesIn(buildTree(profiles, folders), saved);
+        const gateways = changedEntries(own, movedGateways(own, change));
+        const now = <T,>(from: Record<string, T>, entries: object) =>
+          Object.fromEntries(Object.keys(entries).map((path) => [path, from[path] ?? null]));
+        return ipc.organizeProfiles(
+          { profiles: touched.map((i) => organizationOf(next[i])), gateways, folders: marked },
+          { profiles: touched.map((i) => organizationOf(profiles[i])), gateways: now(saved, gateways), folders: now(folders, marked) }
+        );
+      });
+    } catch (e) {
+      await get().loadProfiles().catch(() => set({ profiles, folders }));
+      throw e;
+    }
+    return true;
   },
 
   undoOrganization: async () => {
@@ -130,6 +194,7 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
   },
 
   deleteProfile: async (id) => {
+    await keepFolder(id);
     await ipc.deleteProfile(id);
     await get().loadProfiles();
     try {
@@ -172,7 +237,7 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
         );
         throw new Error(message);
       }
-      set({ connecting: true, error: null });
+      set((s) => ({ connecting: true, connectingIds: [...s.connectingIds, profileId], error: null }));
       const profile = get().profiles.find(p => p.id === profileId);
       pending = (async () => {
         try {
@@ -192,7 +257,10 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
           throw e;
         } finally {
           pendingConnections.delete(profileId);
-          set({ connecting: pendingConnections.size > 0 });
+          set((s) => ({
+            connecting: pendingConnections.size > 0,
+            connectingIds: s.connectingIds.filter((id) => id !== profileId),
+          }));
         }
       })();
       pendingConnections.set(profileId, pending);
@@ -250,5 +318,40 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
     void ipc.bridgeSetActiveSession(sessionId);
   },
 }));
+
+/** Resolves when the change being saved is done. */
+const organized = () =>
+  new Promise<void>((done) => {
+    const stop = useConnections.subscribe((s) => {
+      if (s.reordering) return;
+      stop();
+      done();
+    });
+  });
+
+/** In the compact list a folder outlives its last server. Give it a place of
+ *  its own before that one is deleted. */
+async function keepFolder(id: string) {
+  if (useSettings.getState().serverList !== "compact") return;
+  const { profiles, folders } = useConnections.getState();
+  const last = profiles.find((p) => p.id === id);
+  const path = pathParts(last?.group).join("/");
+  if (!last || !path || profiles.some((p) => p !== last && `${pathParts(p.group).join("/")}/`.startsWith(`${path}/`))) return;
+  const info = { ...folders[path], order: last.sortOrder ?? profiles.length };
+  // Only the folder is at stake: the server goes either way.
+  await ipc.organizeProfiles({ profiles: [], gateways: {}, folders: { [path]: info } }).catch(() => {});
+}
+
+/** Save one group or order change, make it undoable, and reload. */
+async function organize(save: () => Promise<OrganizationChange>) {
+  const { getState: get, setState: set } = useConnections;
+  if (get().reordering) return;
+  set({ reordering: true });
+  try {
+    const change = await save();
+    set(s => ({ organizationHistory: [...s.organizationHistory.slice(-19), change] }));
+    await get().loadProfiles();
+  } finally { set({ reordering: false }); }
+}
 
 function organizationOf(p: ConnectionProfile): ProfileOrganization { return { id: p.id, group: p.group, sortOrder: p.sortOrder }; }

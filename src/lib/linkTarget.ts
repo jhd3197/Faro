@@ -1,6 +1,6 @@
 import { useConnections } from "@/stores/connectionsStore";
 import { useLayout } from "@/stores/layoutStore";
-import { useSites } from "@/stores/sitesStore";
+import { useSites, type SiteShortcut } from "@/stores/sitesStore";
 
 // Rail, site shortcuts, deep links and the palette share the same file panes.
 // A slower connection may finish, but only the latest choice can take focus.
@@ -56,6 +56,24 @@ export async function connectForFiles(t: LinkTarget): Promise<void> {
     await useConnections.getState().connect(t.profileId, { focus: false });
   }
   if (current()) showLinkTarget(t);
+}
+
+/** Connect if needed, then show a saved site: in the folder it was left on, or
+ *  with `home` in its own. */
+export async function openSite({ id, profileId, path }: SiteShortcut, home = false): Promise<void> {
+  const current = beginFileNavigation();
+  try {
+    await useConnections.getState().connect(profileId, { focus: false });
+  } catch {
+    return; // The connection store reports authentication/network errors.
+  }
+  const sites = useSites.getState();
+  const session = useConnections.getState().sessions.find((s) => s.profileId === profileId);
+  if (!current() || !session || !sites.sites.some((s) => s.id === id)) return;
+  sites.select(profileId, id);
+  if (home) sites.navigate(profileId, path);
+  useLayout.getState().setBrowseLocal(false);
+  useConnections.getState().setActiveSession(session.sessionId);
 }
 
 /** The connection store already reports errors. Quick connect also needs

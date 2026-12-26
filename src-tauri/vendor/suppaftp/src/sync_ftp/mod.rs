@@ -325,7 +325,8 @@ where
     pub fn cwd<S: AsRef<str>>(&mut self, path: S) -> FtpResult<()> {
         debug!("Changing working directory to {}", path.as_ref());
         self.perform(Command::Cwd(path.as_ref().to_string()))?;
-        self.read_response(Status::RequestedFileActionOk)
+        // Faro patch: some servers answer 200, as `cdup` already allows.
+        self.read_response_in(&[Status::CommandOk, Status::RequestedFileActionOk])
             .map(|_| ())
     }
 
@@ -348,9 +349,9 @@ where
                     None => response.as_string().map_err(|_| FtpError::BadResponse)?,
                 };
                 let status = response.status;
-                match (body.find('"'), body.rfind('"')) {
-                    (Some(begin), Some(end)) if begin < end => Ok(body[begin + 1..end].to_string()),
-                    _ => Err(FtpError::UnexpectedResponse(Response::new(
+                match quoted_path(&body) {
+                    Some(path) => Ok(path),
+                    None => Err(FtpError::UnexpectedResponse(Response::new(
                         status,
                         response.body,
                     ))),
@@ -479,9 +480,7 @@ where
     /// Once file has been read, call [`ImplFtpStream::finalize_retr_stream`]
     pub fn retr_as_stream<S: AsRef<str>>(&mut self, file_name: S) -> FtpResult<DataStream<T>> {
         debug!("Retrieving '{}'", file_name.as_ref());
-        let data_stream = self.data_command(Command::Retr(file_name.as_ref().to_string()))?;
-        self.read_response_in(&[Status::AboutToSend, Status::AlreadyOpen])?;
-        Ok(data_stream)
+        self.data_command(Command::Retr(file_name.as_ref().to_string()))
     }
 
     /// Finalize retr stream; must be called once the requested file, got previously with [`ImplFtpStream::retr_as_stream`] has been read
@@ -528,9 +527,7 @@ where
     /// Once you've finished the write, YOU MUST CALL THIS METHOD: [`ImplFtpStream::finalize_put_stream`]
     pub fn put_with_stream<S: AsRef<str>>(&mut self, filename: S) -> FtpResult<DataStream<T>> {
         debug!("Put file {}", filename.as_ref());
-        let stream = self.data_command(Command::Store(filename.as_ref().to_string()))?;
-        self.read_response_in(&[Status::AlreadyOpen, Status::AboutToSend])?;
-        Ok(stream)
+        self.data_command(Command::Store(filename.as_ref().to_string()))
     }
 
     /// Finalize put when using stream
@@ -550,9 +547,7 @@ where
     /// Once you've finished the write, YOU MUST CALL THIS METHOD: [`ImplFtpStream::finalize_put_stream`]
     pub fn append_with_stream<S: AsRef<str>>(&mut self, filename: S) -> FtpResult<DataStream<T>> {
         debug!("Appending to file {}", filename.as_ref());
-        let stream = self.data_command(Command::Appe(filename.as_ref().to_string()))?;
-        self.read_response_in(&[Status::AlreadyOpen, Status::AboutToSend])?;
-        Ok(stream)
+        self.data_command(Command::Appe(filename.as_ref().to_string()))
     }
 
     /// Append data from reader to file at `filename`
@@ -614,10 +609,7 @@ where
             pathname.unwrap_or("working")
         );
 
-        self.stream_lines(
-            Command::List(pathname.map(|x| x.to_string())),
-            Status::AboutToSend,
-        )
+        self.stream_lines(Command::List(pathname.map(|x| x.to_string())))
     }
 
     /// Execute `NLST` command which returns the list of file names only.
@@ -629,10 +621,7 @@ where
             pathname.unwrap_or("working")
         );
 
-        self.stream_lines(
-            Command::Nlst(pathname.map(|x| x.to_string())),
-            Status::AboutToSend,
-        )
+        self.stream_lines(Command::Nlst(pathname.map(|x| x.to_string())))
     }
 
     /// Execute `MLSD` command which returns the machine-processable listing of a directory.
@@ -643,10 +632,7 @@ where
             pathname.unwrap_or("working")
         );
 
-        self.stream_lines(
-            Command::Mlsd(pathname.map(|x| x.to_string())),
-            Status::AboutToSend,
-        )
+        self.stream_lines(Command::Mlsd(pathname.map(|x| x.to_string())))
     }
 
     /// Execute `MLST` command which returns the machine-processable listing of a file.
@@ -723,25 +709,13 @@ where
         // Send FEAT command
         self.perform(Command::Feat)?;
 
-        // Read the response
+        // Faro patch: the whole reply, read by the same rules as any other. A
+        // one-line "211 No features" (RFC 2389) no longer waits for more.
         let response = self.read_response(Status::System)?;
-
-        let first_line = String::from_utf8_lossy(&response.body);
-        let mut feat_lines = vec![first_line.to_string()];
-        loop {
-            let mut line = Vec::new();
-            let line_sz = self.read_line(&mut line)?;
-            if line_sz == 0 {
-                // EOF reached
-                break;
-            }
-            let line = String::from_utf8_lossy(&line);
-            trace!("FEAT IN: {:?}", line);
-            feat_lines.push(line.to_string());
-            if crate::command::feat::is_last_line(&line) {
-                break;
-            }
-        }
+        let feat_lines: Vec<String> = String::from_utf8_lossy(&response.body)
+            .lines()
+            .map(str::to_string)
+            .collect();
 
         crate::command::feat::parse_features(&feat_lines)
     }
@@ -809,7 +783,7 @@ where
                 }
                 Err(err) => {
                     error!("failed to get lines from stream: {err}");
-                    return Err(FtpError::BadResponse);
+                    return Err(FtpError::ConnectionError(err));
                 }
             }
         }
@@ -823,38 +797,36 @@ where
         self.read_response_in(&[expected_code])
     }
 
-    /// Retrieve single line response
+    /// Read one reply, single- or multi-line.
+    ///
+    /// Faro patch: a reply continues over several lines only when its code is
+    /// followed by `-` (RFC 959 4.2), and then ends at the line that repeats
+    /// the code without one. Upstream waited for `code + space` in every case,
+    /// so a bare `226\r\n` blocked until the read timed out, and a connection
+    /// closed halfway through a multi-line reply spun forever.
     fn read_response_in(&mut self, expected_code: &[Status]) -> FtpResult<Response> {
         let mut line = Vec::new();
-        let mut body: Vec<u8> = Vec::new();
         self.read_line(&mut line)?;
-        body.extend(line.iter());
-
         trace!("CC IN: {:?}", line);
-
-        if line.len() < 5 {
-            return Err(FtpError::BadResponse);
-        }
 
         let code_word: u32 = self.code_from_buffer(&line, 3)?;
         let code = Status::from(code_word);
-
         trace!("Code parsed from response: {} ({})", code, code_word);
 
-        // multiple line reply
-        // loop while the line does not begin with the code and a space (or dash)
-        let expected = [line[0], line[1], line[2], 0x20];
-        let alt_expected = if expected_code.contains(&Status::System) {
-            [line[0], line[1], line[2], b'-']
-        } else {
-            expected
-        };
-        trace!("CC IN: {:?}", line);
-        while line.len() < 5 || (line[0..4] != expected && line[0..4] != alt_expected) {
-            line.clear();
-            self.read_line(&mut line)?;
-            body.extend(line.iter());
-            trace!("CC IN: {:?}", line);
+        let mut body = line.clone();
+        if line.get(3) == Some(&b'-') {
+            let digits = [line[0], line[1], line[2]];
+            loop {
+                line.clear();
+                self.read_line(&mut line)?;
+                body.extend(line.iter());
+                trace!("CC IN: {:?}", line);
+                if line.starts_with(&digits)
+                    && matches!(line.get(3), None | Some(b' ' | b'\r' | b'\n'))
+                {
+                    break;
+                }
+            }
         }
 
         let response: Response = Response::new(code, body);
@@ -866,12 +838,20 @@ where
         }
     }
 
-    /// Read bytes from reader until 0x0A or EOF is found
+    /// Read bytes from reader until 0x0A. Faro patch: the server hanging up is
+    /// an error, not an empty line.
     fn read_line(&mut self, line: &mut Vec<u8>) -> FtpResult<usize> {
-        self.reader
-            .read_until(0x0A, line.as_mut())
+        let read = self
+            .reader
+            .read_until(0x0A, line)
             .map_err(FtpError::ConnectionError)?;
-        Ok(line.len())
+        if read == 0 {
+            return Err(FtpError::ConnectionError(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the server closed the connection",
+            )));
+        }
+        Ok(read)
     }
 
     /// Get code from buffer
@@ -899,59 +879,116 @@ where
             .map_err(FtpError::ConnectionError)
     }
 
-    /// Execute command which send data back in a separate stream
+    /// Send a transfer command and open its data connection. Returns once the
+    /// server has accepted the command (`150`/`125`).
     fn data_command(&mut self, cmd: Command) -> FtpResult<DataStream<T>> {
-        let stream = match self.mode {
-            Mode::Active => self
-                .active()
-                .and_then(|listener| self.perform(cmd).map(|_| listener))
-                .and_then(|listener| {
-                    let start = Instant::now();
-                    loop {
-                        match listener.accept() {
-                            // Faro patch: on Windows an accepted socket inherits the
-                            // listener's non-blocking mode, and the blocking reads that
-                            // follow fail with WouldBlock. Make it blocking explicitly.
-                            Ok((stream, _)) => {
-                                break stream
-                                    .set_nonblocking(false)
-                                    .map(|_| stream)
-                                    .map_err(FtpError::ConnectionError);
-                            }
-                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                if start.elapsed() > self.active_timeout {
-                                    break Err(FtpError::ConnectionError(
-                                        std::io::ErrorKind::WouldBlock.into(),
-                                    ));
-                                }
-                                std::thread::sleep(Duration::from_millis(100));
-                            }
-                            Err(e) => break Err(FtpError::ConnectionError(e)),
-                        }
-                    }
-                })?,
-            Mode::ExtendedPassive => self
-                .epsv()
-                .and_then(|addr| self.perform(cmd).map(|_| addr))
-                .and_then(|addr| (self.passive_stream_builder)(addr))?,
-            Mode::Passive => self
-                .pasv()
-                .and_then(|addr| self.perform(cmd).map(|_| addr))
-                .and_then(|addr| (self.passive_stream_builder)(addr))?,
+        self.data_command_in(cmd, &[Status::AboutToSend, Status::AlreadyOpen])
+            .map(|(stream, _)| stream)
+    }
+
+    /// Send a transfer command, read the server's first reply to it, and only
+    /// then finish opening the data connection.
+    ///
+    /// Faro patch: upstream waited on the data connection first (accepting it
+    /// in active mode, the TLS handshake on FTPS) and read the reply after. A
+    /// server that refuses the command never touches the data connection, so
+    /// that wait lasted until the timeout and left the refusal unread, putting
+    /// every later command one reply behind. curl uses this order too.
+    fn data_command_in(
+        &mut self,
+        cmd: Command,
+        expected: &[Status],
+    ) -> FtpResult<(DataStream<T>, Status)> {
+        enum Pending {
+            Connected(TcpStream),
+            Listening(TcpListener),
+        }
+        let pending = match self.mode {
+            Mode::Active => {
+                let listener = self.active()?;
+                self.perform(cmd)?;
+                Pending::Listening(listener)
+            }
+            Mode::ExtendedPassive | Mode::Passive => {
+                let addr = match self.mode {
+                    Mode::ExtendedPassive => self.epsv()?,
+                    _ => self.pasv()?,
+                };
+                self.perform(cmd)?;
+                match (self.passive_stream_builder)(addr) {
+                    Ok(stream) => Pending::Connected(stream),
+                    Err(e) => return Err(self.refusal_or(e)),
+                }
+            }
+        };
+
+        let status = self.read_response_in(expected)?.status;
+        let stream = match pending {
+            Pending::Connected(stream) => stream,
+            Pending::Listening(listener) => self.accept(listener)?,
         };
 
         #[cfg(not(feature = "secure"))]
         {
-            Ok(DataStream::Tcp(stream))
+            Ok((DataStream::Tcp(stream), status))
         }
 
         #[cfg(feature = "secure")]
         match self.tls_ctx {
             Some(ref tls_ctx) => tls_ctx
                 .connect(self.domain.as_ref().unwrap(), stream)
-                .map(|x| DataStream::Ssl(Box::new(x)))
+                .map(|x| (DataStream::Ssl(Box::new(x)), status))
                 .map_err(|e| FtpError::SecureError(format!("{e}"))),
-            None => Ok(DataStream::Tcp(stream)),
+            None => Ok((DataStream::Tcp(stream), status)),
+        }
+    }
+
+    /// Wait for the server to open the data connection (active mode).
+    fn accept(&self, listener: TcpListener) -> FtpResult<TcpStream> {
+        let start = Instant::now();
+        loop {
+            match listener.accept() {
+                // Faro patch: on Windows an accepted socket inherits the
+                // listener's non-blocking mode, and the blocking reads that
+                // follow fail with WouldBlock. Make it blocking explicitly.
+                Ok((stream, _)) => {
+                    return stream
+                        .set_nonblocking(false)
+                        .map(|_| stream)
+                        .map_err(FtpError::ConnectionError);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if start.elapsed() > self.active_timeout {
+                        return Err(FtpError::ConnectionError(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "the server never opened the data connection",
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(FtpError::ConnectionError(e)),
+            }
+        }
+    }
+
+    /// Faro patch: the passive data connection failed. If that is because the
+    /// server refused the command (and closed the port), its reply is already
+    /// on the way: return that instead. It says what went wrong, and reading
+    /// it keeps the control connection in step.
+    fn refusal_or(&mut self, connect_error: FtpError) -> FtpError {
+        let Ok(timeout) = self.get_ref().read_timeout() else {
+            return connect_error;
+        };
+        let _ = self
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(500)));
+        let reply = self.read_response_in(&[Status::AboutToSend, Status::AlreadyOpen]);
+        let _ = self.get_ref().set_read_timeout(timeout);
+        match reply {
+            Err(FtpError::UnexpectedResponse(r)) if r.status.code() >= 400 => {
+                FtpError::UnexpectedResponse(r)
+            }
+            _ => connect_error,
         }
     }
 
@@ -1054,19 +1091,47 @@ where
     }
 
     /// Execute a command which returns list of strings in a separate stream
-    fn stream_lines(&mut self, cmd: Command, open_code: Status) -> FtpResult<Vec<String>> {
-        let mut data_stream = BufReader::new(self.data_command(cmd)?);
-        self.read_response_in(&[open_code, Status::AlreadyOpen])?;
+    ///
+    /// Faro patch: a few servers skip the `150` and only send the final `226`
+    /// (FileZilla tolerates them too). And once the data connection fails there
+    /// is no point in waiting for a reply: the caller has to reconnect.
+    fn stream_lines(&mut self, cmd: Command) -> FtpResult<Vec<String>> {
+        let (stream, status) = self.data_command_in(
+            cmd,
+            &[
+                Status::AboutToSend,
+                Status::AlreadyOpen,
+                Status::ClosingDataConnection,
+                Status::RequestedFileActionOk,
+            ],
+        )?;
+        let mut data_stream = BufReader::new(stream);
         let codec = self.codec.clone();
-        let lines = Self::get_lines_from_stream(&mut data_stream, codec.as_ref());
-        self.finalize_retr_stream(data_stream)?;
-        lines
+        let lines = Self::get_lines_from_stream(&mut data_stream, codec.as_ref())?;
+        if matches!(status, Status::AboutToSend | Status::AlreadyOpen) {
+            self.finalize_retr_stream(data_stream)?;
+        }
+        Ok(lines)
     }
 
     /// Default stream builder
     fn default_passive_stream_builder() -> Box<PassiveStreamBuilder> {
         Box::new(|addr| TcpStream::connect(addr).map_err(FtpError::ConnectionError))
     }
+}
+
+/// Faro patch: the path in a `257 "<path>" ...` reply. A quote inside the path
+/// is doubled (RFC 959 appendix II), and the text after it may hold more.
+fn quoted_path(reply: &str) -> Option<String> {
+    let mut chars = reply.split_once('"')?.1.chars().peekable();
+    let mut path = String::new();
+    while let Some(c) = chars.next() {
+        if c == '"' && chars.next_if_eq(&'"').is_none() {
+            return Some(path);
+        }
+        path.push(c);
+    }
+    None
 }
 
 #[cfg(test)]

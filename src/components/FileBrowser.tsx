@@ -5,6 +5,7 @@ import { downloadDir } from "@tauri-apps/api/path";
 import { FilePane } from "@faro/file-ui";
 import { ContextMenu, type MenuItem } from "./ContextMenu";
 import { NoConnections } from "./NoConnections";
+import { ProductionLabel, ShowServerList } from "./ServerList";
 import { useConnections } from "@/stores/connectionsStore";
 import { useCopyJobs } from "@/stores/copyStore";
 import { useMounts } from "@/stores/mountStore";
@@ -196,7 +197,7 @@ export function FileBrowser() {
           local listing stays usable with a strip above it. */}
       {profiles.length === 0 && browseLocal && <NoConnections variant="strip" />}
       <div className="min-h-0 min-w-0 flex-1">
-      {profiles.length === 0 && !browseLocal ? <NoConnections /> : <FilePane
+      {profiles.length === 0 && !browseLocal ? <NoConnections listButton /> : <FilePane
         key={browseLocal ? "local" : `${serverSid}:${siteBrowser.site?.id ?? "server"}`}
         paneId={browseLocal ? "local" : "remote"}
         title={title}
@@ -206,6 +207,8 @@ export function FileBrowser() {
           void navigator.clipboard.writeText(name);
           toast.info("Name copied", name, undefined, { log: false });
         }}
+        titleStart={<ShowServerList />}
+        titleEnd={!browseLocal && serverSid && <ProductionLabel profile={profile ?? undefined} />}
         sessionId={target}
         path={path}
         onPathChange={setPath}

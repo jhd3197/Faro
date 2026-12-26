@@ -18,6 +18,8 @@ import { IndexSearchHost } from "./components/IndexSearch";
 import { TagsDialog } from "./components/TagsDialog";
 import { useIndex } from "./stores/indexStore";
 import { ServerRail } from "./components/ServerRail";
+import { ServerListCard } from "./components/ServerListCard";
+import { ProductionLabel, ServerList } from "./components/ServerList";
 import { DualPaneBrowser } from "./components/DualPaneBrowser";
 import { FileBrowser } from "./components/FileBrowser";
 import { FileUiBridge } from "./components/FileUiBridge";
@@ -95,6 +97,7 @@ import { FindDuplicatesHost } from "./components/FindDuplicates";
 import { FleetSearchHost } from "./components/FleetSearch";
 import { SkillsHost } from "./components/SkillsPanel";
 import { SnippetsHost } from "./components/SnippetsPanel";
+import { useServerStartup } from "./hooks/useServerStartup";
 import { useShortcuts } from "./hooks/useShortcuts";
 import { useResolvedCommands } from "./lib/keybindings";
 import { formatCombo } from "./lib/shortcuts";
@@ -105,6 +108,7 @@ import { QuitGate } from "./components/QuitGate";
 import { useSession } from "./stores/sessionStore";
 
 export default function App() {
+  useServerStartup();
   const activeSessionId = useConnections((s) => s.activeSessionId);
   const activeProfileId = useConnections((s) => s.activeProfileId);
   const profiles = useConnections((s) => s.profiles);
@@ -122,6 +126,7 @@ export default function App() {
   const agentDrawerOpen = useLayout((s) => s.agentDrawerOpen);
   const zen = useLayout((s) => s.zen);
   const browserLayout = useSettings((s) => s.browserLayout);
+  const serverList = useSettings((s) => s.serverList);
   const dialog = useLayout((s) => s.dialog);
   const diskUsageOpen = useDiskScan((s) => s.open);
   const serverViewCovering = useServerView((s) => s.open);
@@ -280,7 +285,7 @@ export default function App() {
       <KeyboardShortcutsDialog />
       <AgentLaunchConfirm />
       <div className="flex flex-1 overflow-hidden">
-        {!zen && <ServerRail />}
+        {!zen && (serverList === "compact" ? <ServerList /> : <ServerRail />)}
         <div ref={columnRef} className="flex min-w-0 flex-1 flex-col">
           <div ref={workRowRef} className="relative flex min-h-[160px] flex-1 overflow-hidden">
             {/* The Agent Bridge page covers the work area (panes stay mounted
@@ -313,6 +318,7 @@ export default function App() {
                 <AgentDrawer />
               </ResizablePanel>
             )}
+            {!zen && !dialog && !workAreaCovered && <ServerListCard />}
           </div>
           {consoleOpen && !zen && (
             <ResizablePanel id="console" label="Agent console" axis="y" defaultSize={256} min={120} maxFraction={0.7} containerRef={columnRef}>
@@ -487,6 +493,7 @@ function StatusBar({
           <span className="shrink-0 rounded-sm bg-bg-subtle px-1 text-[9px] font-medium uppercase tracking-wider text-text-dim">
             {profile.protocol}
           </span>
+          <ProductionLabel profile={profile} />
         </div>
       ) : (
         <div className="flex items-center gap-1.5 pl-1 text-text-dim">

@@ -36,6 +36,7 @@ export interface SettingEntry {
  *  UI positions and per-connection maps edited where they apply. */
 export const INTERNAL_SETTINGS: readonly string[] = [
   "appTheme",
+  "serverListHidden",
   "railExpanded",
   "railCollapsedGroups",
   "railSort",
@@ -78,6 +79,17 @@ export const SETTINGS_REGISTRY: readonly SettingEntry[] = [
       { value: "windows", label: "Windows" },
       { value: "macos", label: "macOS" },
       { value: "linux", label: "Linux" },
+    ],
+  },
+  {
+    key: "serverList",
+    section: "appearance",
+    label: "Server list",
+    keywords: "rail sidebar navigation connections folders classic compact",
+    kind: "choice",
+    options: [
+      { value: "classic", label: "Classic" },
+      { value: "compact", label: "Compact" },
     ],
   },
   { key: "uiLanguage", section: "appearance", label: "Language", keywords: "locale translation", kind: "custom" },

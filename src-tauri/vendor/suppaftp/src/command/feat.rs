@@ -73,6 +73,8 @@ fn parse_feature(line: &str, features: &mut Features) -> Result<(), FtpError> {
 }
 
 /// Checks if the given line is the last line of the FEAT response.
+// Faro patch: only the async client still needs this.
+#[cfg_attr(not(feature = "async"), allow(dead_code))]
 pub fn is_last_line(line: &str) -> bool {
     line.starts_with("211 ")
 }

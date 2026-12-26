@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { formatCombo, keyCombo } from "@/lib/shortcuts";
@@ -14,6 +14,8 @@ export interface MenuItem {
   separatorAfter?: boolean;
   /** Opens to the side on hover, click or →. */
   submenu?: MenuItem[];
+  /** Levels to indent it by, for names that nest. */
+  indent?: number;
   /** Its keyboard shortcut as a canonical combo ("f2", "mod+d"), live from the
    *  user's bindings. Shown on the right, and pressing it while the menu is
    *  open runs this item and closes the menu. */
@@ -107,6 +109,24 @@ export function ContextMenu({ x, y, items, onClose }: Props) {
   );
 }
 
+/** The place beside an item for its submenu. It moves up by what wouldn't fit
+ *  under the bottom of the window. */
+function Beside({ flip, children }: { flip: boolean; children: React.ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const { top, bottom } = el.getBoundingClientRect();
+    const over = Math.min(bottom - (window.innerHeight - 8), top - 8);
+    if (over > 0) el.style.top = `calc(-0.25rem - ${over}px)`;
+  }, []);
+  return (
+    <div ref={ref} className={cn("absolute -top-1 z-menu", flip ? "right-full pr-1" : "left-full pl-1")}>
+      {children}
+    </div>
+  );
+}
+
 function MenuList({
   items,
   onClose,
@@ -185,7 +205,11 @@ function MenuList({
         }
         onKeyDown(e);
       }}
-      className="anim-modal min-w-[220px] rounded-lg border border-border bg-bg-panel py-1 shadow-elev-3"
+      className={cn(
+        "anim-modal min-w-[220px] rounded-lg border border-border bg-bg-panel py-1 shadow-elev-3",
+        // A list with submenus of its own can't scroll: that would cut them off.
+        sub && !items.some((it) => it.submenu) && "max-h-[calc(100vh-1rem)] max-w-[320px] overflow-y-auto"
+      )}
     >
       {items.map((item, i) => (
         <div
@@ -210,6 +234,7 @@ function MenuList({
               item.onClick?.();
               onClose();
             }}
+            style={item.indent ? { paddingLeft: `calc(0.75rem + ${item.indent * 14}px)` } : undefined}
             className={cn(
               "flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm hover:bg-bg-hover disabled:opacity-40 disabled:hover:bg-transparent",
               item.submenu && open === i && "bg-bg-hover",
@@ -230,9 +255,9 @@ function MenuList({
             {item.submenu && <ChevronRight size={13} className="text-text-dim" />}
           </button>
           {item.submenu && open === i && (
-            <div className={cn("absolute -top-1 z-menu", flip ? "right-full pr-1" : "left-full pl-1")}>
+            <Beside flip={flip}>
               <MenuList items={item.submenu} onClose={onClose} flip={flip} sub />
-            </div>
+            </Beside>
           )}
           {item.separatorAfter && <div className="my-1 border-t border-border" />}
         </div>

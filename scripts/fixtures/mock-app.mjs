@@ -17,8 +17,9 @@ const CHROME = [
 ];
 
 /** Runs `use` with the app open, then fails on any uncaught page error.
- *  SHOT_DIR, when set, receives what `shot(name)` captures. */
-export async function withMockApp(puppeteer, use, viewport = { width: 1280, height: 820 }) {
+ *  SHOT_DIR, when set, receives what `shot(name)` captures. `at` is another
+ *  page that starts the app, such as a fixture with servers of its own. */
+export async function withMockApp(puppeteer, use, viewport = { width: 1280, height: 820 }, at = "/") {
   const executablePath = CHROME.find((p) => p && existsSync(p));
   assert.ok(executablePath, "Install Chrome/Chromium or set CHROME_PATH");
   const server = await createServer({ mode: "mock", server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false, watch: null } });
@@ -30,7 +31,7 @@ export async function withMockApp(puppeteer, use, viewport = { width: 1280, heig
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     page.setDefaultTimeout(8000);
-    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/`, { waitUntil: "networkidle0", timeout: 60000 });
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}${at}`, { waitUntil: "networkidle0", timeout: 60000 });
     await page.waitForFunction(() => window.__demo?.useConnections.getState().profiles.length > 0);
     const demo = (fn, ...args) => page.evaluate(fn, ...args);
     const shot = async (name) => {
