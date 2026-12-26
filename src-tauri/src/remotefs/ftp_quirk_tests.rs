@@ -6,7 +6,7 @@
 //! Every test has a deadline, because "it answers eventually" is the bug.
 use super::*;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use rustls::{HandshakeKind, ServerConfig, ServerConnection, StreamOwned};
 use std::future::Future;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -37,12 +37,25 @@ enum Death {
     Silence,
 }
 
+/// FTPS servers that refuse a data connection unless it resumes the login's
+/// TLS session.
+#[derive(Clone, Copy, PartialEq)]
+enum Reuse {
+    /// Every resumed connection gets new session tickets (vsftpd).
+    Renews,
+    /// Uploads get none (ProFTPD).
+    NoTicketsOnUploads,
+}
+
 #[derive(Clone, Default)]
 struct Quirks {
     /// Advertise and implement MLSD.
     mlsd: bool,
     /// FTPS (explicit, `AUTH TLS`).
     tls: bool,
+    needs_reuse: Option<Reuse>,
+    /// No TLS 1.2.
+    tls13_only: bool,
     /// The profile asks for active mode.
     active: bool,
     /// Listings always show the working directory, whatever path is given.
@@ -134,14 +147,16 @@ impl Server {
     }
 }
 
-fn tls_config() -> Arc<ServerConfig> {
+fn tls_config(tls13_only: bool) -> Arc<ServerConfig> {
     // Self-signed for 127.0.0.1 and used nowhere else.
     let key = PrivateKeyDer::try_from(&include_bytes!("testdata/ftps-fixture-key.der")[..]).unwrap();
     let chain = vec![CertificateDer::from(&include_bytes!("testdata/ftps-fixture-cert.der")[..])];
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut versions = rustls::ALL_VERSIONS.to_vec();
+    versions.retain(|v| !tls13_only || v.version == rustls::ProtocolVersion::TLSv1_3);
     Arc::new(
         ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&versions)
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(chain, key)
@@ -160,7 +175,7 @@ fn serve(q: Quirks) -> Server {
     };
     let (commands, logins, stop) = (server.commands.clone(), server.logins.clone(), server.stop.clone());
     let listings = Arc::new(AtomicUsize::new(0));
-    let tls = q.tls.then(tls_config);
+    let tls = q.tls.then(|| tls_config(q.tls13_only));
     std::thread::spawn(move || {
         for control in listener.incoming() {
             if stop.load(Ordering::Acquire) { break; }
@@ -200,8 +215,9 @@ impl Conn {
     }
 
     /// Wait for the client's data connection as real servers do: up to a
-    /// minute, during which the control connection isn't served.
-    fn data(&mut self) -> Option<Wire> {
+    /// minute, during which the control connection isn't served. `None` when
+    /// none came, or it didn't resume the TLS session it had to.
+    fn data(&mut self, upload: bool) -> Option<Wire> {
         let tcp = if let Some(port) = self.port.take() {
             TcpStream::connect(("127.0.0.1", port)).ok()?
         } else {
@@ -221,8 +237,20 @@ impl Conn {
         tcp.set_nonblocking(false).unwrap();
         Some(match &self.tls {
             Some(cfg) => {
-                let conn = ServerConnection::new(cfg.clone()).unwrap();
-                Wire::Tls(Box::new(StreamOwned::new(conn, tcp)))
+                let mut cfg = cfg.clone();
+                if upload && self.q.needs_reuse == Some(Reuse::NoTicketsOnUploads) {
+                    Arc::make_mut(&mut cfg).send_tls13_tickets = 0;
+                }
+                let mut s = StreamOwned::new(ServerConnection::new(cfg).unwrap(), tcp);
+                if self.q.needs_reuse.is_some() {
+                    while s.conn.is_handshaking() {
+                        s.conn.complete_io(&mut s.sock).ok()?;
+                    }
+                    if s.conn.handshake_kind() != Some(HandshakeKind::Resumed) {
+                        return None;
+                    }
+                }
+                Wire::Tls(Box::new(s))
             }
             None => Wire::Plain(tcp),
         })
@@ -251,7 +279,7 @@ impl Conn {
             control.get_mut().write_all(r.as_bytes())?;
             control.get_mut().flush()?;
         }
-        let Some(mut data) = self.data() else {
+        let Some(mut data) = self.data(false) else {
             let r = self.text(425, "Failed to establish connection");
             control.get_mut().write_all(r.as_bytes())?;
             return Ok(true);
@@ -316,6 +344,10 @@ impl Conn {
                 "USER" => self.text(331, "Password required"),
                 "PASS" => {
                     self.logins.fetch_add(1, Ordering::AcqRel);
+                    if let Wire::Tls(s) = control.get_ref() {
+                        let version = s.conn.protocol_version().unwrap();
+                        self.commands.lock().unwrap().push(format!("login over {version:?}"));
+                    }
                     self.text(230, "Logged in")
                 }
                 "TYPE" | "OPTS" | "PBSZ" | "PROT" | "NOOP" => self.text(200, "OK"),
@@ -367,12 +399,13 @@ impl Conn {
                     let path = resolve(&self.cwd, arg);
                     let _ = control.get_mut().write_all(b"150 Send it\r\n");
                     let mut body = Vec::new();
-                    match self.data().map(|mut d| d.read_to_end(&mut body)) {
+                    match self.data(true).map(|mut d| d.read_to_end(&mut body)) {
                         Some(Ok(_)) => {
                             self.commands.lock().unwrap().push(format!("stored {path} {}", body.len()));
                             self.text(226, "Stored")
                         }
-                        _ => self.text(426, "Data connection failed"),
+                        Some(Err(_)) => self.text(426, "Data connection failed"),
+                        None => self.text(425, "Unable to build data connection"),
                     }
                 }
                 "DELE" => {
@@ -599,6 +632,53 @@ fn empty_and_small_uploads() {
     }
 }
 
+/// Each data connection has to resume the login's TLS session, a TLS 1.3
+/// ticket does that once, and ProFTPD gives out no new one for an upload. It
+/// used to refuse every third file. No upload may be refused, and a server
+/// that does renew its tickets must keep its one login and TLS 1.3.
+#[test]
+fn many_uploads_where_the_tls_session_must_be_resumed() {
+    for (needs_reuse, tls13_only) in [
+        (Reuse::Renews, false),
+        (Reuse::NoTicketsOnUploads, false),
+        (Reuse::NoTicketsOnUploads, true),
+    ] {
+        within_deadline(|| async {
+            let q = Quirks {
+                mlsd: true, tls: true, needs_reuse: Some(needs_reuse), tls13_only, ..Default::default()
+            };
+            let (server, fs) = connect(&q).await;
+            for i in 0..9 {
+                let len = [0usize, 5, 40_000][i % 3];
+                let to = format!("./up-{i}.bin");
+                fs.session
+                    .with_transfer_stream(move |s| s.put_from_reader(&to, &mut &vec![7u8; len][..]))
+                    .await
+                    .unwrap_or_else(|e| panic!("upload {i}: {e:#}"));
+                assert!(server.saw(&format!("stored /home/fixture/up-{i}.bin {len}")));
+            }
+            // Saving an edited file goes over the browsing connection.
+            for i in 0..5 {
+                fs.session
+                    .with_stream(move |s| s.put_from_reader("./edited.txt", &mut &b"text"[..]))
+                    .await
+                    .unwrap_or_else(|e| panic!("save {i}: {e:#}"));
+                assert_eq!(names(&fs, ".").await.len(), 4);
+            }
+            let logins = server.logins.load(Ordering::Acquire);
+            match (needs_reuse, tls13_only) {
+                (Reuse::Renews, _) => {
+                    assert_eq!(logins, 2);
+                    assert!(!server.saw("login over TLSv1_2"));
+                }
+                // Each of the two connections moves to TLS 1.2 once.
+                (_, false) => assert_eq!(logins, 4),
+                (_, true) => {}
+            }
+        });
+    }
+}
+
 /// Hanging up on a server that stopped answering must not hang the app.
 #[test]
 fn disconnecting_never_waits_for_a_dead_server() {
@@ -617,15 +697,8 @@ fn disconnecting_never_waits_for_a_dead_server() {
 #[tokio::test]
 #[ignore = "needs a real server: set FARO_LIVE_FTP"]
 async fn live_real_server_opens_folders() {
-    let live = std::env::var("FARO_LIVE_FTP").expect("FARO_LIVE_FTP=host:port:user:password");
-    let v: Vec<&str> = live.split(':').collect();
     for protocol in ["ftp", "ftps"] {
-        let profile = serde_json::from_value(serde_json::json!({
-            "id": "live", "name": "live", "protocol": protocol,
-            "host": v[0], "port": v[1].parse::<u16>().unwrap(), "username": v[2],
-            "auth": { "kind": "password", "password": v[3] }
-        })).unwrap();
-        let session = Arc::new(crate::session::ftp::ftp_connect(&profile, Arc::new(AcceptCert)).await.unwrap());
+        let session = live_session(protocol).await;
         let fs = FtpFs::new(session.clone());
         let top = format!("./faro test [{protocol}]");
         let _ = fs.delete(&top, true).await;
@@ -667,4 +740,51 @@ async fn live_real_server_opens_folders() {
         assert!(fs.browse_dir(&top).await.is_err());
         session.close().await;
     }
+}
+
+async fn live_session(protocol: &str) -> Arc<crate::session::ftp::FtpSession> {
+    let live = std::env::var("FARO_LIVE_FTP").expect("FARO_LIVE_FTP=host:port:user:password");
+    let v: Vec<&str> = live.split(':').collect();
+    let profile = serde_json::from_value(serde_json::json!({
+        "id": "live", "name": "live", "protocol": protocol,
+        "host": v[0], "port": v[1].parse::<u16>().unwrap(), "username": v[2],
+        "auth": { "kind": "password", "password": v[3] }
+    })).unwrap();
+    Arc::new(crate::session::ftp::ftp_connect(&profile, Arc::new(AcceptCert)).await.unwrap())
+}
+
+/// More FTPS uploads in a row than a login has TLS session tickets, none of
+/// them retried. Meant for servers that require session reuse, above all
+/// ProFTPD (without `NoSessionReuseRequired`) and vsftpd
+/// (`require_ssl_reuse=YES`).
+#[tokio::test]
+#[ignore = "needs a real server: set FARO_LIVE_FTP"]
+async fn live_real_server_takes_uploads_in_a_row() {
+    let session = live_session("ftps").await;
+    let mut refused = Vec::new();
+    let start = Instant::now();
+    for i in 0..30usize {
+        let body: Vec<u8> = (0..[0, 5, 200_000][i % 3]).map(|n: usize| (n * 7 + i) as u8).collect();
+        let (to, data) = ("./faro-row.bin", body.clone());
+        let put = move |s: &mut crate::session::ftp::FtpStreamKind| s.put_from_reader(to, &mut &data[..]);
+        // Transfers have their own connection; saving an edited file doesn't.
+        let sent = if i < 24 { session.with_transfer_stream(put).await } else { session.with_stream(put).await };
+        if let Err(e) = sent {
+            refused.push(format!("upload {}: {e:#}", i + 1));
+            continue;
+        }
+        let got = session.with_stream(move |s| {
+            let mut out = Vec::new();
+            s.retr_to_writer(to, &mut out)?;
+            Ok(out)
+        }).await;
+        match got {
+            Ok(got) => assert!(got == body, "upload {}: stored file differs", i + 1),
+            Err(e) => refused.push(format!("reading back upload {}: {e:#}", i + 1)),
+        }
+    }
+    println!("30 uploads in {:.1?}, {} refused", start.elapsed(), refused.len());
+    let _ = session.with_stream(move |s| s.rm("./faro-row.bin")).await;
+    session.close().await;
+    assert!(refused.is_empty(), "{refused:#?}");
 }

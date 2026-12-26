@@ -4,12 +4,19 @@ use crate::tls_trust;
 use anyhow::{anyhow, Context, Result};
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{
+    ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue,
+};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
+use rustls::version::TLS12;
+use rustls::{
+    CertificateError, DigitallySignedStruct, NamedGroup, SignatureScheme,
+    SupportedProtocolVersion, ALL_VERSIONS,
+};
 use suppaftp::native_tls::TlsConnector;
 use suppaftp::{
     FtpError, FtpStream, Mode, NativeTlsConnector, NativeTlsFtpStream,
@@ -27,6 +34,8 @@ const IO_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_AFTER: Duration = Duration::from_secs(15);
 /// How long that check waits for an answer before logging in afresh.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+static TLS12_ONLY: &[&SupportedProtocolVersion] = &[&TLS12];
 
 /// One FTP control connection. suppaftp is synchronous; we wrap it in a
 /// `std::sync::Mutex` and route every operation through `spawn_blocking` so
@@ -49,6 +58,9 @@ pub struct FtpSession {
     /// What auto charset detection settled on; outlives reconnects so a
     /// reconnected session keeps addressing non-ASCII paths correctly.
     detected_charset: Arc<AtomicU8>,
+    /// The server doesn't replace spent TLS 1.3 tickets ([`TlsSessions`]), so
+    /// new logins ask for TLS 1.2.
+    prefer_tls12: Arc<AtomicBool>,
     /// Logged-in connections for transfers (Plan 24 Phase 8).
     pool: Arc<TransferPool>,
 }
@@ -203,7 +215,7 @@ pub enum FtpStreamKind {
     /// cache) serves the control and every data connection, which gives the
     /// TLS session reuse that vsftpd (`require_ssl_reuse`), FileZilla Server
     /// and others demand before they'll open a data channel.
-    Rustls(RustlsFtpStream),
+    Rustls(RustlsFtpStream, Arc<TlsSessions>),
     /// FTPS over the OS TLS stack — the fallback for servers rustls can't
     /// talk to (TLS 1.0/1.1 only).
     Tls(NativeTlsFtpStream),
@@ -214,7 +226,7 @@ macro_rules! each {
     ($self:expr, $s:ident => $body:expr) => {
         match $self {
             FtpStreamKind::Plain($s) => $body,
-            FtpStreamKind::Rustls($s) => $body,
+            FtpStreamKind::Rustls($s, _) => $body,
             FtpStreamKind::Tls($s) => $body,
         }
     };
@@ -390,6 +402,92 @@ impl FtpStreamKind {
         let reply = each!(self, s => s.noop().map_err(into_anyhow));
         self.set_read_timeout(IO_TIMEOUT);
         !matches!(reply, Err(e) if is_connection_lost(&e))
+    }
+    /// Hang up if the server leaves this login short of session tickets, and
+    /// have the next one ask for TLS 1.2, whose session can be resumed any
+    /// number of times. Done as soon as one ticket is missing: the operation
+    /// that needs the last one may open more than one data connection.
+    fn retire(&mut self, prefer_tls12: &AtomicBool) -> bool {
+        let short = matches!(self, FtpStreamKind::Rustls(_, tls) if tls.short_of_tickets());
+        if short {
+            tracing::info!("FTPS server doesn't renew TLS 1.3 tickets; logging in over TLS 1.2");
+            prefer_tls12.store(true, Ordering::Release);
+            self.quit();
+        }
+        short
+    }
+}
+
+/// The TLS sessions that the data connections of one login can resume.
+///
+/// ProFTPD, vsftpd, FileZilla Server and others refuse a data connection that
+/// doesn't resume the login's session. In TLS 1.3 that takes a ticket, which
+/// is good for one connection (RFC 8446 C.4; rustls never offers one twice),
+/// so it works only while the server replaces the tickets it sent at login.
+/// ProFTPD sends two, and on purpose no new one for an upload: the third
+/// upload in a row was refused. Counting them shows it in time.
+#[derive(Default)]
+pub struct TlsSessions(StdMutex<Sessions>);
+
+#[derive(Default)]
+struct Sessions {
+    group: Option<NamedGroup>,
+    tls12: Option<Tls12ClientSessionValue>,
+    /// TLS 1.3 tickets, oldest first.
+    tickets: Vec<Tls13ClientSessionValue>,
+    /// The most tickets there have been.
+    most: usize,
+}
+
+impl TlsSessions {
+    const MAX_TICKETS: usize = 8;
+
+    fn lock(&self) -> MutexGuard<'_, Sessions> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A ticket was spent and the server sent none in return. Never true for
+    /// TLS 1.2, or for a server that sends no tickets at all.
+    fn short_of_tickets(&self) -> bool {
+        let s = self.lock();
+        s.tickets.len() < s.most
+    }
+}
+
+impl std::fmt::Debug for TlsSessions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The sessions themselves are secrets.
+        f.debug_struct("TlsSessions").finish_non_exhaustive()
+    }
+}
+
+/// One login talks to one server, so the server name is no key here.
+impl ClientSessionStore for TlsSessions {
+    fn set_kx_hint(&self, _: ServerName<'static>, group: NamedGroup) {
+        self.lock().group = Some(group);
+    }
+    fn kx_hint(&self, _: &ServerName<'_>) -> Option<NamedGroup> {
+        self.lock().group
+    }
+    fn set_tls12_session(&self, _: ServerName<'static>, session: Tls12ClientSessionValue) {
+        self.lock().tls12 = Some(session);
+    }
+    fn tls12_session(&self, _: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
+        self.lock().tls12.clone()
+    }
+    fn remove_tls12_session(&self, _: &ServerName<'static>) {
+        self.lock().tls12 = None;
+    }
+    fn insert_tls13_ticket(&self, _: ServerName<'static>, ticket: Tls13ClientSessionValue) {
+        let mut s = self.lock();
+        if s.tickets.len() == Self::MAX_TICKETS {
+            s.tickets.remove(0);
+        }
+        s.tickets.push(ticket);
+        s.most = s.most.max(s.tickets.len());
+    }
+    fn take_tls13_ticket(&self, _: &ServerName<'static>) -> Option<Tls13ClientSessionValue> {
+        self.lock().tickets.pop()
     }
 }
 
@@ -590,11 +688,13 @@ impl FtpSession {
         let profile = self.profile.clone();
         let tls = CertCheck::new(self.pinned_cert.clone());
         let charset = self.detected_charset.clone();
+        let prefer_tls12 = self.prefer_tls12.clone();
         let conn = match slot {
             Slot::Idle(c) => Some(c),
             Slot::New => {
                 let (p, t, cs) = (profile.clone(), tls.clone(), charset.clone());
-                match tokio::task::spawn_blocking(move || connect_blocking(&p, &t, &cs))
+                let tls12 = prefer_tls12.load(Ordering::Acquire);
+                match tokio::task::spawn_blocking(move || connect_blocking(&p, &t, &cs, tls12))
                     .await
                     .map_err(|e| anyhow!("FTP connect task: {e}"))
                     .and_then(|r| r)
@@ -643,13 +743,14 @@ impl FtpSession {
             // A pooled connection may have been closed by the server while
             // idle: check, and log in afresh if so.
             if let Some(c) = conn.as_mut() {
-                if !c.is_alive() {
+                if c.retire(&prefer_tls12) || !c.is_alive() {
                     conn = None;
                 }
             }
+            let tls12 = prefer_tls12.load(Ordering::Acquire);
             let mut c = match conn {
                 Some(c) => c,
-                None => match connect_blocking(&profile, &tls, &charset) {
+                None => match connect_blocking(&profile, &tls, &charset, tls12) {
                     Ok((c, _)) => c,
                     Err(e) => {
                         pool.give_back(None);
@@ -724,14 +825,19 @@ impl FtpSession {
         let profile = self.profile.clone();
         let tls = CertCheck::new(self.pinned_cert.clone());
         let charset = self.detected_charset.clone();
+        let prefer_tls12 = self.prefer_tls12.clone();
         tokio::task::spawn_blocking(move || {
             let mut g = inner.lock().map_err(|_| anyhow!("FTP stream lock poisoned"))?;
+            if !g.broken && g.stream.retire(&prefer_tls12) {
+                g.broken = true;
+            }
             if !(g.usable() && ready(&mut g)) {
                 g.broken = true; // until the login below succeeds
                 // No QUIT: the old socket is dead or desynced, and waiting for
                 // its reply would only burn the read timeout.
+                let tls12 = prefer_tls12.load(Ordering::Acquire);
                 let (stream, _) =
-                    connect_blocking(&profile, &tls, &charset).context("FTP reconnect")?;
+                    connect_blocking(&profile, &tls, &charset, tls12).context("FTP reconnect")?;
                 *g = FtpControl::new(stream);
                 tracing::info!("FTP {}: reconnected", profile.host);
             }
@@ -763,7 +869,7 @@ pub async fn ftp_connect(
         let attempt = {
             let tls = tls.clone();
             let charset = detected_charset.clone();
-            tokio::task::spawn_blocking(move || connect_blocking(&p, &tls, &charset))
+            tokio::task::spawn_blocking(move || connect_blocking(&p, &tls, &charset, false))
                 .await
                 .map_err(|e| anyhow!("FTP connect task: {e}"))?
         };
@@ -820,6 +926,7 @@ pub async fn ftp_connect(
         mlsd,
         pinned_cert: pinned,
         detected_charset,
+        prefer_tls12: Default::default(),
         pool: Arc::new(TransferPool::new(
             profile.ftp_max_connections.unwrap_or(2).clamp(1, 8) as usize,
         )),
@@ -876,6 +983,7 @@ fn connect_blocking(
     profile: &ConnectionProfile,
     tls: &CertCheck,
     detected_charset: &Arc<AtomicU8>,
+    prefer_tls12: bool,
 ) -> Result<(FtpStreamKind, bool)> {
     let password = match &profile.auth {
         AuthMethod::Password { password } => password.as_str(),
@@ -913,8 +1021,19 @@ fn connect_blocking(
         // reuse); if the handshake fails for a reason other than the
         // certificate, retry on a fresh connection with the OS TLS stack,
         // which still speaks TLS 1.0/1.1.
-        match open!(RustlsFtpStream, profile).into_secure(rustls_connector(tls)?, host) {
-            Ok(s) => FtpStreamKind::Rustls(s),
+        let secure = |versions: &[&'static SupportedProtocolVersion]| -> Result<_> {
+            let (connector, sessions) = rustls_connector(tls, versions)?;
+            Ok(open!(RustlsFtpStream, profile)
+                .into_secure(connector, host)
+                .map(|s| FtpStreamKind::Rustls(s, sessions)))
+        };
+        let mut secured = secure(if prefer_tls12 { TLS12_ONLY } else { ALL_VERSIONS })?;
+        if prefer_tls12 && secured.is_err() && tls.rejected().is_none() {
+            // TLS 1.3 only, then. The new login still brings new tickets.
+            secured = secure(ALL_VERSIONS)?;
+        }
+        match secured {
+            Ok(s) => s,
             Err(e) if tls.rejected().is_some() => {
                 return Err(anyhow!("FTPS certificate: {e}"));
             }
@@ -1040,8 +1159,11 @@ fn passive_target(pasv: SocketAddr, server_ip: IpAddr) -> SocketAddr {
 
 /// rustls client config shared by the control and data connections of one
 /// FTPS session, verifying certificates against the OS trust store (or the
-/// fingerprint the user pinned).
-fn rustls_connector(tls: &CertCheck) -> Result<RustlsConnector> {
+/// fingerprint the user pinned), and the sessions those connections share.
+fn rustls_connector(
+    tls: &CertCheck,
+    versions: &[&'static SupportedProtocolVersion],
+) -> Result<(RustlsConnector, Arc<TlsSessions>)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let platform = rustls_platform_verifier::Verifier::new(provider.clone())
         .map_err(|e| anyhow!("TLS init: {e}"))?;
@@ -1049,13 +1171,15 @@ fn rustls_connector(tls: &CertCheck) -> Result<RustlsConnector> {
         platform: Arc::new(platform),
         check: tls.clone(),
     };
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
         .map_err(|e| anyhow!("TLS init: {e}"))?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
-    Ok(RustlsConnector::from(Arc::new(config)))
+    let sessions = Arc::new(TlsSessions::default());
+    config.resumption = Resumption::store(sessions.clone());
+    Ok((RustlsConnector::from(Arc::new(config)), sessions))
 }
 
 /// A certificate the OS trust store refused, as shown to the user.
