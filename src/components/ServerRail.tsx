@@ -4,21 +4,9 @@ import {
   Plus,
   Download,
   Upload,
-  Link2,
   UserPlus,
-  Cloud,
   Search,
   Radio,
-  Activity,
-  Plug,
-  Unplug,
-  TerminalSquare,
-  Pencil,
-  Trash2,
-  Copy,
-  RefreshCw,
-  Power,
-  Shield,
   X,
   HardDrive,
   ChevronsLeft,
@@ -32,32 +20,22 @@ import {
   ArrowUp,
   ArrowDown,
   Bot,
-  ExternalLink,
-  Globe,
-  Stethoscope,
-  MoreHorizontal,
   TextCursorInput,
   TriangleAlert,
-  ArrowUpDown,
 } from "lucide-react";
 import { useConnections } from "@/stores/connectionsStore";
-import { useMounts } from "@/stores/mountStore";
 import { useBridge } from "@/stores/bridgeStore";
 import { useLayout } from "@/stores/layoutStore";
-import { useServerView } from "@/stores/serverViewStore";
 import { useSettings } from "@/stores/settingsStore";
-import { ProfileEditor } from "./ProfileEditor";
-import { ContextMenu, type MenuItem } from "./ContextMenu";
+import type { MenuItem } from "./ContextMenu";
 import { keyCombo } from "@/lib/shortcuts";
 import { useKeyOf, useKeybinding } from "@/lib/keybindings";
 import { useFocusedItem } from "@/stores/focusStore";
 import { InlineRename } from "@faro/file-ui";
-import { ConfirmModal } from "./ConfirmModal";
 import { Tooltip } from "./ui/Tooltip";
 import { useDialog } from "@/hooks/useDialog";
 import { monogram } from "@/lib/format";
 import {
-  PROTOCOL_DEFAULT_PORT,
   PROTOCOL_LABEL,
   type ConnectionProfile,
   type Protocol,
@@ -66,89 +44,20 @@ import { cn } from "@/lib/cn";
 import { BrandIcon, protocolIcon } from "@/lib/brandIcons";
 import { BRAND_ICONS } from "@/lib/brandIconData";
 import { ServerSites } from "./ServerSites";
-import { browseLocalFiles, connectForFiles } from "@/lib/linkTarget";
+import { browseLocalFiles } from "@/lib/linkTarget";
 import { toastError } from "@/lib/errors";
-import { openAgentOnProfile, useLocalAgents } from "@/lib/localAgents";
-import { openExternal } from "@/lib/openExternal";
-import { canLink, connectLink } from "@/lib/connectLink";
 import { toast } from "@/stores/toastStore";
-import { ipc } from "@/lib/ipc";
 import { CfForwardsRail } from "./CfForwardsRail";
-import { useConnectionCheck } from "./ConnectionCheckDialog";
 import { useRailDrag, type RailDropTarget } from "@/hooks/useRailDrag";
-import { effectiveAccess, accessSummary } from "@/lib/agentAccess";
+import { useServerActions, type RowState } from "@/hooks/useServerActions";
+import { accessSummary } from "@/lib/agentAccess";
+import { profileAddress, profileRoute, searchFields, vaultSource } from "@/lib/profileInfo";
 import { searchRank } from "@/lib/serverSearch";
 import { isClipped } from "@/lib/truncation";
-import {
-  applySort,
-  copyName,
-  nextSort,
-  lastFailure,
-  profileProblem,
-  rangeBetween,
-  sortItemLabel,
-} from "@/lib/railOps";
+import { applySort, orderProfiles, rangeBetween } from "@/lib/railOps";
 import type { ProfileAccess } from "@/lib/types";
 
-type RowState = "focused" | "connected" | "connecting" | "error" | "idle";
-
-// Servers sort by protocol (SFTP first — the primary use), then by name, so the
-// rail order stays learnable as connections come and go.
-const GROUP_ORDER: Protocol[] = ["sftp", "ftps", "ftp", "s3", "azure", "gcs", "webdav", "http", "dropbox", "onedrive", "gdrive", "box", "shopify", "hubspot", "dynamics", "wordpress", "faro-agent"];
-
 const fallbackColor = "rgb(var(--accent))";
-
-export function profileAddress(p: ConnectionProfile): string {
-  if (p.protocol === "s3") return `s3://${p.bucket ?? "?"}`;
-  if (p.protocol === "azure") return `az://${p.account ?? "?"}/${p.bucket ?? "?"}`;
-  if (p.protocol === "gcs") return `gs://${p.bucket ?? "?"}`;
-  if (p.protocol === "webdav" || p.protocol === "http") return p.endpoint ?? p.host;
-  if (p.protocol === "dropbox") return p.account ? `Dropbox · ${p.account}` : "Dropbox";
-  if (p.protocol === "onedrive") return p.account ? `OneDrive · ${p.account}` : "OneDrive";
-  if (p.protocol === "gdrive") return p.account ? `Drive · ${p.account}` : "Google Drive";
-  if (p.protocol === "box") return p.account ? `Box · ${p.account}` : "Box";
-  if (p.protocol === "shopify") return p.host;
-  if (p.protocol === "hubspot") return p.host;
-  if (p.protocol === "dynamics") return p.host;
-  if (p.protocol === "wordpress") {
-    const site = (p.endpoint ?? p.host).replace(/^https?:\/\//i, "").replace(/\/+$/, "");
-    return p.username ? `${p.username}@${site}` : site;
-  }
-  const port =
-    p.port !== PROTOCOL_DEFAULT_PORT[p.protocol] ? `:${p.port}` : "";
-  // A Faro Agent connection controls a machine, not a login — no username.
-  if (p.protocol === "faro-agent") return `${p.host}${port}`;
-  return `${p.username}@${p.host}${port}`;
-}
-
-/// How the connection reaches its server, for the tooltip: "via <bastion>",
-/// "via SOCKS5 proxy host:port" or "via Cloudflare Access". Empty for a
-/// direct connection.
-function profileRoute(p: ConnectionProfile, profiles: ConnectionProfile[]): string {
-  if (p.protocol === "sftp" && p.jumpProfile) {
-    const bastion = profiles.find((b) => b.id === p.jumpProfile);
-    return `via ${bastion?.name ?? "a deleted jump host"}`;
-  }
-  if (p.jumpHost) return `via ${p.jumpHost}`;
-  if (p.proxy) {
-    return `via ${p.proxy.kind === "socks5" ? "SOCKS5" : "HTTP"} proxy ${p.proxy.host}:${p.proxy.port}`;
-  }
-  if (p.proxyCommand?.kind === "cloudflare") {
-    // A service token is a standing credential; say so.
-    const login = p.auth.kind === "cloudflarecert" ? " · Cloudflare certificate" : "";
-    return `via Cloudflare Access${p.proxyCommand.serviceTokenId ? " · service token" : login}`;
-  }
-  if (p.proxyCommand?.kind === "command") return "via proxy command";
-  return "";
-}
-
-/// "Password from 1Password" when a password manager supplies the login.
-function vaultSource(p: ConnectionProfile): string {
-  const provider = p.credentialRef?.provider;
-  if (provider === "1password") return "Password from 1Password";
-  if (provider === "bitwarden") return "Password from Bitwarden";
-  return "";
-}
 
 // The single connection navigator — a Discord-style vertical rail of round
 // "server" bubbles. Replaces the old ConnectionManager sidebar and the
@@ -157,34 +66,19 @@ function vaultSource(p: ConnectionProfile): string {
 export function ServerRail() {
   const {
     profiles,
-    sessions,
     activeProfileId,
-    activeSessionId,
-    connecting,
-    error,
-    connect,
-    disconnect,
-    reconnect,
-    deleteProfile,
-    setActiveSession,
-    saveProfile,
     saveProfiles,
     renameGroup: saveGroupName,
     reorderProfiles,
     reordering,
     undoOrganization,
     organizationHistory,
-    connectFailures,
   } = useConnections();
-  const setTerminalOpen = useLayout((s) => s.setTerminalOpen);
-  const localAgentList = useLocalAgents();
   const openDialog = useLayout((s) => s.openDialog);
   const openExport = useLayout((s) => s.openExport);
   const openImport = useLayout((s) => s.openImport);
   const openInvite = useLayout((s) => s.openInvite);
-  const openMoveToCloudflare = useLayout((s) => s.openMoveToCloudflare);
   const browseLocal = useLayout((s) => s.browseLocal);
-  const setBrowseLocal = useLayout((s) => s.setBrowseLocal);
   const browserLayout = useSettings((s) => s.browserLayout);
   // `pinned` is the persisted "keep it open" choice; the rail also flies open on
   // hover (Edge vertical-tabs style) — see `expanded` below.
@@ -193,34 +87,13 @@ export function ServerRail() {
   const collapsedGroups = useSettings((s) => s.railCollapsedGroups);
   const toggleRailGroup = useSettings((s) => s.toggleRailGroup);
   const railSort = useSettings((s) => s.railSort);
-  const setRailSort = useSettings((s) => s.setRailSort);
 
-  const enabledSessions = useBridge((s) => s.status.enabledSessions);
   const bridgeRunning = useBridge((s) => s.status.running);
   const bridgeStatus = useBridge((s) => s.status);
   const approvals = useBridge((s) => s.approvals);
-  const setSessionAccess = useBridge((s) => s.setSessionAccess);
-  const startBridge = useBridge((s) => s.start);
-  const stopBridge = useBridge((s) => s.stop);
 
-  const [editing, setEditing] = useState<ConnectionProfile | "new" | null>(null);
-  const editProfileId = useLayout((s) => s.editProfileId);
-  useEffect(() => {
-    if (!editProfileId) return;
-    const p = profiles.find((x) => x.id === editProfileId);
-    if (p) setEditing(p);
-    useLayout.getState().openEditProfile(null);
-  }, [editProfileId, profiles]);
   const [searchOpen, setSearchOpen] = useState(false);
   const searchToggleRef = useRef<HTMLDivElement>(null);
-  // Which profile we last asked to connect — localizes the global
-  // connecting/error flags onto the owning bubble (mirrors ConnectionManager).
-  const [pendingId, setPendingId] = useState<string | null>(null);
-  const [menu, setMenu] = useState<{
-    x: number;
-    y: number;
-    items: MenuItem[];
-  } | null>(null);
   const [hovering, setHovering] = useState(false);
   const [siteMenuOpen, setSiteMenuOpen] = useState(false);
   const hoverTimer = useRef<number | null>(null);
@@ -234,11 +107,6 @@ export function ServerRail() {
     | { kind: "rename"; from: string }
     | null
   >(null);
-  // Deleting a connection is irreversible (saved credentials are wiped from
-  // the OS keychain too) — the context menu arms this instead of deleting
-  // outright, and a ConfirmModal does the rest.
-  const [pendingDelete, setPendingDelete] = useState<ConnectionProfile | null>(null);
-  const [pendingBulkDelete, setPendingBulkDelete] = useState<ConnectionProfile[] | null>(null);
   // Multi-selection of servers (Ctrl-click, Shift-click). Held as profile ids,
   // so a group picked along with some of its members still counts each
   // server once. `anchor` is where a Shift-click range starts.
@@ -250,6 +118,34 @@ export function ServerRail() {
     { kind: "server"; id: string } | { kind: "group"; name: string } | null
   >(null);
   const keyOf = useKeyOf();
+
+  const {
+    connectedIds,
+    sidFor,
+    bridgedIds,
+    agentOf,
+    grantedCount,
+    pendingByProfile,
+    rowState,
+    problemOf,
+    noticeOf,
+    connect: doConnect,
+    rename: renameServer,
+    duplicate: duplicateProfile,
+    edit: setEditing,
+    remove: setPendingDelete,
+    removeMany: setPendingBulkDelete,
+    serverMenu,
+    bulkMenu,
+    bridgeMenu,
+    sortItem,
+    menu,
+    setMenu,
+    overlays,
+  } = useServerActions({
+    onRename: (p) => setRenaming({ kind: "server", id: p.id }),
+    onBulkDeleted: clearSelection,
+  });
 
   // Effective expanded state. Open when pinned, while hovering the collapsed
   // rail, while a rail menu / search popover is up (so the flyout doesn't
@@ -275,57 +171,7 @@ export function ServerRail() {
   // "/" (remappable) opens the search popover from anywhere unless typing.
   useKeybinding("rail.search", () => setSearchOpen(true));
 
-  const connectedIds = useMemo(
-    () => new Set(sessions.map((s) => s.profileId)),
-    [sessions]
-  );
-  const sidFor = (id: string) =>
-    sessions.find((s) => s.profileId === id)?.sessionId;
-
-  // ProfileIds that currently have a bridge-enabled live session. Keyed via
-  // sessionId → profileId so a reconnect (new session UUID) resolves correctly.
-  const bridgedIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const sid of enabledSessions) {
-      const sess = sessions.find((s) => s.sessionId === sid);
-      if (sess) set.add(sess.profileId);
-    }
-    return set;
-  }, [enabledSessions, sessions]);
-
-  // Agent state per server: the levels it was granted (null = no access) and
-  // how many approvals are waiting on it — the rail's amber dot and red badge.
-  const agentOf = (id: string): ProfileAccess | null =>
-    bridgeStatus.enabledProfiles.includes(id)
-      ? effectiveAccess(bridgeStatus, id)
-      : null;
-  const grantedCount = bridgeStatus.enabledProfiles.filter((id) =>
-    profiles.some((p) => p.id === id)
-  ).length;
-  const pendingByProfile = useMemo(() => {
-    const m = new Map<string, number>();
-    for (const a of approvals) {
-      const pid = sessions.find((s) => s.sessionId === a.sessionId)?.profileId;
-      if (pid) m.set(pid, (m.get(pid) ?? 0) + 1);
-    }
-    return m;
-  }, [approvals, sessions]);
-
-  // Manual drag-and-drop order first (sortOrder), then the learnable default
-  // (protocol group, name) for profiles that have never been dragged.
-  const ordered = useMemo(
-    () =>
-      [...profiles].sort((a, b) => {
-        const sa = a.sortOrder ?? Number.MAX_SAFE_INTEGER;
-        const sb = b.sortOrder ?? Number.MAX_SAFE_INTEGER;
-        if (sa !== sb) return sa - sb;
-        const ga = GROUP_ORDER.indexOf(a.protocol);
-        const gb = GROUP_ORDER.indexOf(b.protocol);
-        if (ga !== gb) return ga - gb;
-        return a.name.localeCompare(b.name);
-      }),
-    [profiles]
-  );
+  const ordered = useMemo(() => orderProfiles(profiles), [profiles]);
   // A–Z / Z–A is a view over the custom order, never a rewrite of it.
   const shown = useMemo(() => applySort(ordered, railSort), [ordered, railSort]);
   const sorted = railSort === "az" || railSort === "za";
@@ -411,181 +257,8 @@ export function ServerRail() {
     ).catch(e => toastError(e, "Couldn't save server order"));
   };
 
-  const rowState = (p: ConnectionProfile): RowState => {
-    const isConnected = connectedIds.has(p.id);
-    if (isConnected && p.id === activeProfileId && activeSessionId)
-      return "focused";
-    if (isConnected) return "connected";
-    if (pendingId === p.id && connecting) return "connecting";
-    if (pendingId === p.id && error) return "error";
-    return "idle";
-  };
-
-  const doConnect = (id: string) => {
-    setPendingId(id);
-    connectForFiles({ profileId: id })
-      .then(() => setPendingId((cur) => (cur === id ? null : cur)))
-      .catch(() => {});
-  };
-
-  const openShell = async (id: string) => {
-    if (!connectedIds.has(id)) setPendingId(id);
-    try {
-      await connect(id);
-      setPendingId((cur) => (cur === id ? null : cur));
-      setTerminalOpen(true);
-    } catch {
-      /* surfaced on the bubble */
-    }
-  };
-
-  // The server menu, in the order people reach for things: what this server
-  // can do right now (by connection state), then edit/test, then the rarer
-  // actions folded into Share / Organize / More, and Delete last.
+  /** The server menu, with the rail's own way to move a server around. */
   const bubbleMenuItems = (p: ConnectionProfile): MenuItem[] => {
-    const sid = sidFor(p.id);
-    const connected = connectedIds.has(p.id) && !!sid;
-    const sessionBridged = sid ? enabledSessions.includes(sid) : false;
-    const isSftp = p.protocol === "sftp";
-    const cf = isSftp && p.proxyCommand?.kind === "cloudflare";
-    const items: MenuItem[] = [];
-
-    // A profile with a field missing gets only what fixes it.
-    if (!connected && problemOf(p)) {
-      return [
-        { label: "Edit…", icon: <Pencil size={14} />, onClick: () => setEditing(p) },
-        {
-          label: "Test connection…",
-          icon: <Stethoscope size={14} />,
-          onClick: () => useConnectionCheck.getState().open(p, () => setEditing(p)),
-          separatorAfter: true,
-        },
-        { label: "Delete…", icon: <Trash2 size={14} />, ...keyOf("rail.delete"), destructive: true, onClick: () => setPendingDelete(p) },
-      ];
-    }
-
-    // 1. Now. Clicking a connected server already switches to it.
-    // Global shortcuts act on the active server, so their hint shows only here.
-    const active = !!sid && sid === activeSessionId;
-    if (!connected) {
-      const retry = !!lastFailure(connectFailures[p.id]);
-      items.push({ label: retry ? "Retry connection" : "Connect", icon: <Plug size={14} />, ...keyOf("rail.connect"), onClick: () => doConnect(p.id) });
-    }
-    if (isSftp) {
-      items.push({
-        label: connected ? "Open shell" : "Connect & open shell",
-        icon: <TerminalSquare size={14} />,
-        ...(active ? keyOf("toggle-terminal") : {}),
-        onClick: () => openShell(p.id),
-      });
-    }
-    // AI agents on this computer, opened against this connection. Listed even
-    // when none is installed, so the feature can be found.
-    if (localAgentList.length > 0) {
-      const installed = localAgentList.filter((a) => a.installed);
-      const missing = localAgentList.filter((a) => !a.installed);
-      const agentItems: MenuItem[] = installed.map((a) => ({
-        label: a.name,
-        icon: <Bot size={14} />,
-        onClick: () => void openAgentOnProfile(a.id, p.id),
-      }));
-      if (installed.length === 0) {
-        agentItems.push({ label: "No AI agent found on this computer", icon: <Bot size={14} />, disabled: true, onClick: () => {} });
-      }
-      if (missing.length > 0) {
-        agentItems[agentItems.length - 1].separatorAfter = true;
-        for (const a of missing) {
-          agentItems.push({ label: `Get ${a.name}…`, icon: <ExternalLink size={14} />, onClick: () => openExternal(a.installUrl) });
-        }
-      }
-      agentItems[agentItems.length - 1].separatorAfter = true;
-      agentItems.push({
-        label: "Agent access…",
-        icon: <Radio size={14} />,
-        onClick: () => useLayout.getState().setAgentDrawerOpen(true),
-      });
-      items.push({ label: "AI agents", icon: <Bot size={14} />, submenu: agentItems });
-    }
-    if (connected && sid) {
-      if (isSftp) {
-        items.push({
-          label: "Server view",
-          icon: <Activity size={14} />,
-          onClick: () => {
-            setBrowseLocal(false);
-            setActiveSession(sid);
-            void useServerView.getState().openFor(sid);
-          },
-        });
-      }
-      for (const f of cf ? p.cfForwards ?? [] : []) {
-        if (!f.web) continue;
-        items.push({
-          label: `Open ${f.name} in browser`,
-          icon: <Globe size={14} />,
-          onClick: () => {
-            ipc.cfForwardOpen(p.id, f.name).catch((e) => toastError(e, "Couldn't open the panel"));
-          },
-        });
-      }
-      items.push({
-        label: "Reconnect",
-        icon: <RefreshCw size={14} />,
-        ...(active ? keyOf("reconnect") : {}),
-        onClick: () => {
-          setPendingId(p.id);
-          reconnect(sid)
-            .then(() => setPendingId((cur) => (cur === p.id ? null : cur)))
-            .catch(() => {});
-        },
-      });
-      items.push({
-        label: "Disconnect",
-        icon: <Unplug size={14} />,
-        onClick: () => disconnect(sid),
-      });
-    }
-    items[items.length - 1].separatorAfter = true;
-
-    // 2. This connection
-    items.push(
-      { label: "Rename", icon: <TextCursorInput size={14} />, ...keyOf("focus.rename"), onClick: () => setRenaming({ kind: "server", id: p.id }) },
-      { label: "Edit…", icon: <Pencil size={14} />, onClick: () => setEditing(p) },
-      {
-        label: "Test connection…",
-        icon: <Stethoscope size={14} />,
-        onClick: () => useConnectionCheck.getState().open(p, () => setEditing(p)),
-        separatorAfter: true,
-      }
-    );
-
-    // 3. Folded away
-    const share: MenuItem[] = [];
-    if (canLink(p)) {
-      share.push({
-        label: "Copy link",
-        icon: <Link2 size={14} />,
-        onClick: () => {
-          navigator.clipboard
-            .writeText(connectLink(p))
-            .then(() =>
-              toast.success(
-                "Link copied",
-                "Opening it in Faro prefills a new connection to this server. No password or key is in the link."
-              )
-            )
-            .catch((e) => toastError(e, "Couldn't copy the link"));
-        },
-      });
-    }
-    if (cf) share.push({ label: "Invite…", icon: <UserPlus size={14} />, onClick: () => openInvite([p.id]) });
-    // One entry: the export dialog itself offers the Faro file or OpenSSH config.
-    share.push({
-      label: "Export…",
-      icon: <Upload size={14} />,
-      onClick: () => openExport({ ids: [p.id], format: "faro", label: p.name }),
-    });
-
     const siblings = flatOrder().filter(item => (item.group || undefined) === (p.group || undefined));
     const position = siblings.findIndex(item => item.id === p.id);
     const move = (offset: number) => {
@@ -612,48 +285,8 @@ export function ServerRail() {
       sortItem()
     );
 
-    const more: MenuItem[] = [
-      { label: "Duplicate", icon: <Copy size={14} />, ...keyOf("rail.duplicate"), onClick: () => void duplicateProfile(p) },
-    ];
-    if (isSftp && !p.jumpProfile && !p.proxyCommand && !p.proxy) {
-      more.push({ label: "Move behind Cloudflare…", icon: <Cloud size={14} />, onClick: () => openMoveToCloudflare(p.id) });
-    }
-    more.push({
-      label: p.autoConnect ? "Don't connect on startup" : "Connect on startup",
-      icon: <Power size={14} />,
-      onClick: () => saveProfile({ ...p, autoConnect: !p.autoConnect }),
-    });
-    if (sid) {
-      more.push({
-        label: sessionBridged ? "Turn off Agent Bridge" : "Turn on Agent Bridge",
-        icon: <Radio size={14} />,
-        onClick: () => setSessionAccess(sid, !sessionBridged),
-      });
-    }
-
-    if (useMounts.getState().supported) {
-      items.push({ label: "Mount as folder…", icon: <HardDrive size={14} />, onClick: () => useMounts.getState().open({ profileId: p.id }) });
-    }
-    items.push(
-      { label: "Share", icon: <Link2 size={14} />, submenu: share },
-      { label: "Organize", icon: <Folder size={14} />, submenu: organize },
-      { label: "More", icon: <MoreHorizontal size={14} />, submenu: more, separatorAfter: true },
-      // Delete is always last, and red.
-      { label: "Delete…", icon: <Trash2 size={14} />, ...keyOf("rail.delete"), destructive: true, onClick: () => setPendingDelete(p) }
-    );
-    return items;
+    return serverMenu(p, { label: "Organize", icon: <Folder size={14} />, submenu: organize });
   };
-
-  const problemOf = (p: ConnectionProfile) => profileProblem(p);
-  /** What the rail shows under the name: a missing field, or the last failure. */
-  const noticeOf = (p: ConnectionProfile) => problemOf(p) ?? lastFailure(connectFailures[p.id]);
-
-  // One cycling item; its label names the state it switches to.
-  const sortItem = (): MenuItem => ({
-    label: sortItemLabel(railSort),
-    icon: <ArrowUpDown size={14} />,
-    onClick: () => setRailSort(nextSort(railSort)),
-  });
 
   // ---- Multi-selection ----
 
@@ -728,23 +361,7 @@ export function ServerRail() {
     });
   }, [profiles]);
 
-  const connectAll = async (ps: ConnectionProfile[]) => {
-    // One at a time, so host-key and password prompts queue instead of racing.
-    for (const p of ps) {
-      if (useConnections.getState().sessions.some((s) => s.profileId === p.id)) continue;
-      setPendingId(p.id);
-      try {
-        await connect(p.id, { focus: false });
-      } catch {
-        // connect() already reported it.
-      }
-    }
-    setPendingId(null);
-  };
-
   const bulkMenuItems = (ps: ConnectionProfile[]): MenuItem[] => {
-    const offline = ps.filter((p) => !connectedIds.has(p.id));
-    const live = ps.flatMap((p) => sessions.filter((s) => s.profileId === p.id));
     const moveTo: MenuItem[] = [
       ...groupNames
         .filter((g) => ps.some((p) => p.group !== g))
@@ -758,77 +375,7 @@ export function ServerRail() {
         ? [{ label: "Remove from group", icon: <FolderMinus size={14} />, onClick: () => void saveProfiles(ps.map((p) => ({ ...p, group: undefined }))) }]
         : []),
     ];
-    return [
-      {
-        label: `Connect all (${offline.length})`,
-        icon: <Plug size={14} />,
-        disabled: offline.length === 0,
-        onClick: () => void connectAll(offline),
-      },
-      {
-        label: `Disconnect all (${live.length})`,
-        icon: <Unplug size={14} />,
-        disabled: live.length === 0,
-        onClick: () => {
-          for (const s of live) void disconnect(s.sessionId);
-        },
-        separatorAfter: true,
-      },
-      { label: "Move to group", icon: <Folder size={14} />, submenu: moveTo },
-      {
-        label: "Export…",
-        icon: <Upload size={14} />,
-        onClick: () => openExport({ ids: ps.map((p) => p.id), format: "faro", label: `${ps.length} servers` }),
-        separatorAfter: true,
-      },
-      {
-        label: `Delete (${ps.length})…`,
-        icon: <Trash2 size={14} />,
-        destructive: true,
-        onClick: () => setPendingBulkDelete(ps),
-      },
-    ];
-  };
-
-  const deleteMany = async (ps: ConnectionProfile[]) => {
-    const failed: string[] = [];
-    for (const p of ps) {
-      try {
-        await deleteProfile(p.id);
-      } catch {
-        failed.push(p.name);
-      }
-    }
-    clearSelection();
-    if (failed.length) toast.error(`Couldn't delete ${failed.join(", ")}`);
-    else toast.success(`Deleted ${ps.length} servers`);
-  };
-
-  // One step, no dialog: the copy is saved right away as "X copy" (then
-  // "X copy 2"…), in the same folder. It keeps the original's sortOrder, so
-  // it lands right after it. Edit it afterwards for a sibling login.
-  const duplicateProfile = async (p: ConnectionProfile) => {
-    const oauthAccount =
-      p.protocol === "dropbox" ||
-      p.protocol === "onedrive" ||
-      p.protocol === "gdrive" ||
-      p.protocol === "box" ||
-      p.protocol === "dynamics";
-    const name = copyName(p.name, useConnections.getState().profiles.map((x) => x.name));
-    const copy: ConnectionProfile = {
-      ...p,
-      id: crypto.randomUUID(),
-      name,
-      autoConnect: undefined,
-      // OAuth tokens are keyed by profile id — the copy must sign in anew.
-      account: oauthAccount ? undefined : p.account,
-    };
-    try {
-      await saveProfile(copy);
-      toast.success(`Duplicated as “${name}”`, undefined, undefined, { log: false });
-    } catch (e) {
-      toastError(e, `Couldn't duplicate ${p.name}`);
-    }
+    return bulkMenu(ps, { label: "Move to group", icon: <Folder size={14} />, submenu: moveTo });
   };
 
   // The menu's shortcuts, on the focused server in the rail. Row-level: they
@@ -851,16 +398,6 @@ export function ServerRail() {
     e.stopPropagation();
   };
 
-  const renameServer = async (p: ConnectionProfile, name: string) => {
-    if (profiles.some((x) => x.id !== p.id && x.name.toLowerCase() === name.toLowerCase())) {
-      throw new Error(`A server named “${name}” already exists`);
-    }
-    try {
-      await saveProfile({ ...p, name });
-    } catch (e) {
-      throw new Error(`Couldn't rename ${p.name}: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  };
   const renameGroup = async (from: string, to: string) => {
     await saveGroupName(from, to);
     // Nested groups are renamed too: none of the old names stays listed as closed.
@@ -1017,17 +554,7 @@ export function ServerRail() {
   // ---- Agent Bridge section ----
   const masterBridgeMenu = (e: React.MouseEvent) => {
     e.preventDefault();
-    openMenuAt(e, [
-      {
-        label: "Open bridge panel",
-        icon: <Shield size={14} />,
-        onClick: () => openDialog("agentBridge"),
-        separatorAfter: true,
-      },
-      bridgeRunning
-        ? { label: "Stop bridge", icon: <Power size={14} />, onClick: stopBridge }
-        : { label: "Start bridge", icon: <Power size={14} />, onClick: startBridge },
-    ]);
+    openMenuAt(e, bridgeMenu());
   };
 
   const renderBubble = (p: ConnectionProfile) => (
@@ -1339,25 +866,10 @@ export function ServerRail() {
         )}
       </div>
 
+      {overlays}
       {/* Portaled: the rail's z-dropdown layer is a stacking context, which would
-          otherwise cap these dialogs at z-30 instead of their own z-modal/menu. */}
-      {createPortal(
-        <>
-      {menu && (
-        <ContextMenu
-          x={menu.x}
-          y={menu.y}
-          items={menu.items}
-          onClose={() => setMenu(null)}
-        />
-      )}
-      {editing && (
-        <ProfileEditor
-          profile={editing === "new" ? null : editing}
-          onClose={() => setEditing(null)}
-        />
-      )}
-      {groupPrompt && (
+          otherwise cap this dialog at z-30 instead of its own z-modal. */}
+      {groupPrompt && createPortal(
         <GroupNameDialog
           title={
             groupPrompt.kind === "assign"
@@ -1370,29 +882,7 @@ export function ServerRail() {
           existing={groupNames}
           onSubmit={submitGroupPrompt}
           onClose={() => setGroupPrompt(null)}
-        />
-      )}
-      {pendingBulkDelete && (
-        <ConfirmModal
-          title={`Delete ${pendingBulkDelete.length} connections`}
-          message={`Delete ${pendingBulkDelete.length} connections (${pendingBulkDelete.slice(0, 5).map((p) => p.name).join(", ")}${pendingBulkDelete.length > 5 ? `, and ${pendingBulkDelete.length - 5} more` : ""})? Their saved credentials are removed from the OS keychain too — this can't be undone.`}
-          confirmLabel={`Delete ${pendingBulkDelete.length}`}
-          destructive
-          onClose={() => setPendingBulkDelete(null)}
-          onConfirm={() => void deleteMany(pendingBulkDelete)}
-        />
-      )}
-      {pendingDelete && (
-        <ConfirmModal
-          title="Delete connection"
-          message={`Delete “${pendingDelete.name}” (${profileAddress(pendingDelete)})? Its saved credentials are removed from the OS keychain too — this can't be undone.`}
-          confirmLabel="Delete"
-          destructive
-          onClose={() => setPendingDelete(null)}
-          onConfirm={() => deleteProfile(pendingDelete.id)}
-        />
-      )}
-        </>,
+        />,
         document.body
       )}
       </div>
@@ -2099,15 +1589,7 @@ function RailSearch({
   }, [onClose]);
 
   // Loose match: separators ignored, each word on its own, ranked best first.
-  const results = searchRank(profiles, query, (p) => [
-    { text: p.name, weight: 40 },
-    { text: p.group, weight: 25 },
-    { text: p.host, weight: 20 },
-    { text: p.username, weight: 10 },
-    { text: p.bucket, weight: 10 },
-    { text: p.account, weight: 10 },
-    { text: PROTOCOL_LABEL[p.protocol], weight: 0 },
-  ]);
+  const results = searchRank(profiles, query, searchFields);
 
   return (
     <div

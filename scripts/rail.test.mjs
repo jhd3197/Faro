@@ -58,6 +58,17 @@ test("sort cycles A-Z, Z-A, custom and the label names the next state", () => {
   assert.equal(ops.applySort(items, "custom"), items);
 });
 
+test("dragged servers come first, the rest by protocol and name", () => {
+  const list = [
+    { name: "files", protocol: "s3" },
+    { name: "beta", protocol: "sftp" },
+    { name: "last", protocol: "sftp", sortOrder: 4 },
+    { name: "alpha", protocol: "sftp" },
+    { name: "first", protocol: "s3", sortOrder: 0 },
+  ];
+  assert.deepEqual(ops.orderProfiles(list).map((p) => p.name), ["first", "last", "alpha", "beta", "files"]);
+});
+
 test("shift ranges follow the visible order", () => {
   const v = ["a", "b", "c", "d"];
   assert.deepEqual(ops.rangeBetween(v, "b", "d"), ["b", "c", "d"]);
