@@ -248,6 +248,11 @@ test("the compact server list", { timeout: 300_000 }, (t) => withMockApp(puppete
 
   await t.test("folders: new, production, renamed, removed", async () => {
     await fresh();
+    // Left by folders that are gone. The next ones with these names don't get them.
+    await demo(async () => {
+      const { ipc } = await import("/src/lib/ipc.ts");
+      for (const path of ["Acme/Backups", "Contoso"]) await ipc.setGroupGateway(path, "scratch");
+    });
     await choose("/Acme", "New folder inside");
     await type("Staging");
     await press("Enter");

@@ -281,6 +281,18 @@ test("a folder keeps the gateway it had when it leaves the folder that gave it",
   assert.deepEqual(out(t.moveRows(shop(), ["media"], t.ROOT, null)), gateways);
 });
 
+test("a gateway left by a folder that is gone has no say", () => {
+  const saved = { Acme: "bastion", Globex: "old", "Globex/Staging": "old", Staging: "old" };
+  const out = (tree, change) => t.movedGateways(t.entriesIn(tree, saved), change);
+  assert.deepEqual(out(shop(), t.renameFolder(shop(), "/Acme", "Globex")), { Globex: "bastion" });
+  assert.deepEqual(out(shop(), t.moveRows(shop(), ["/Acme/Staging"], t.ROOT, null)), { Acme: "bastion", Staging: "bastion" });
+  assert.deepEqual(out(shop(), t.removeFolder(shop(), "/Acme")), { Production: "bastion", Staging: "bastion" });
+  // An empty folder is there, so its gateway is no leftover.
+  const empty = t.addFolder(shop(), t.ROOT, "Globex").tree;
+  assert.deepEqual(out(empty, t.renameFolder(empty, "/Acme", "Globex")), { Globex: "old" });
+  assert.deepEqual(t.entriesIn(shop(), { "Acme / Staging": "a", "Acme/Old": "b" }), { "Acme / Staging": "a" });
+});
+
 test("only what changed is sent to be saved", () => {
   const was = { Acme: { production: true }, New: { order: 2 }, Same: { production: false } };
   const is = { Acme: { production: false }, Same: { production: false }, Old: { order: 1 } };

@@ -20,9 +20,10 @@ Renaming a group in the rail also renames the groups nested in it, and their
 gateways move along, so its servers keep connecting the same way. If the new name
 already belongs to a group with its own gateway, that gateway is kept and the
 renamed servers use it. A group without its own takes over the gateway of the
-group renamed into it. When a group's last server is moved, ungrouped or deleted
-in the rail, the group's gateway is removed too, so a new group with the same name
-starts without one.
+group renamed into it. Empty folders from Compact count as groups here. When a
+group's last server is moved, ungrouped or deleted in the rail, the group's
+gateway is removed too, so a new group with the same name starts without one. The
+same goes for a gateway that an older version left under a name no group has.
 
 Group gateways are stored in `profile-groups.json` and included in full backups.
 Connection exports materialize inherited gateways and include their dependencies,

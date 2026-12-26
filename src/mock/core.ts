@@ -109,9 +109,10 @@ function pathStatus() {
 let groupGateways: Record<string, string> = {};
 let profileFolders: FolderMap = {};
 const within = (name: string | undefined, group: string) => name === group || !!name?.startsWith(`${group}/`);
-const inUse = (profiles: typeof data.profiles, group: string) => profiles.some((p) => within(p.group, group));
-/** An empty folder with a place in the list is still there. */
-const kept = (folders: FolderMap, group: string) =>
+/** Is the group there? A server is in it or below it, or it is an empty folder
+ *  with a place in the list, or holds one. */
+const exists = (profiles: typeof data.profiles, folders: FolderMap, group: string) =>
+  profiles.some((p) => within(p.group, group)) ||
   Object.entries(folders).some(([path, f]) => f.order !== undefined && within(path, group));
 const organizationOf = ({ id, group, sortOrder }: ProfileOrganization): ProfileOrganization => ({ id, group, sortOrder });
 function withChanges<T>(saved: Record<string, T>, changes: Record<string, T | null> = {}): Record<string, T> {
@@ -122,14 +123,19 @@ function withChanges<T>(saved: Record<string, T>, changes: Record<string, T | nu
   }
   return out;
 }
+/** The gateways on file, without one that a group that is gone left under a
+ *  name this change uses again. */
+const gatewaysFor = (next: typeof data.profiles, folders: FolderMap) =>
+  Object.fromEntries(
+    Object.entries(groupGateways).filter(([g]) => exists(data.profiles, profileFolders, g) || !exists(next, folders, g)));
 function closestGateway(gateways: Record<string, string>, group: string): string | undefined {
   while (group && !gateways[group]) group = group.slice(0, Math.max(0, group.lastIndexOf("/")));
   return gateways[group];
 }
 function saveOrganization(next: typeof data.profiles, gateways: Record<string, string>, folders: FolderMap) {
-  const existed = (g: string) => inUse(data.profiles, g) || kept(profileFolders, g);
+  const existed = (g: string) => exists(data.profiles, profileFolders, g);
   const all = folders;
-  const stays = (g: string) => inUse(next, g) || kept(all, g);
+  const stays = (g: string) => exists(next, all, g);
   gateways = Object.fromEntries(Object.entries(gateways).filter(([g]) => !existed(g) || stays(g)));
   folders = Object.fromEntries(Object.entries(folders).filter(([path]) => stays(path)));
   const before = { gateways: {} as Arrangement["gateways"], folders: {} as NonNullable<Arrangement["folders"]> };
@@ -165,7 +171,8 @@ function organizeProfiles(changes: Arrangement, expected?: Arrangement): Organiz
     Object.entries(expected?.folders ?? {}).every(([path, f]) => JSON.stringify(profileFolders[path] ?? null) === JSON.stringify(f));
   if (!same) throw new Error("Organization changed since this action");
   const next = data.profiles.map((p) => ({ ...p, ...changes.profiles.find((c) => c.id === p.id) }));
-  const saved = saveOrganization(next, withChanges(groupGateways, changes.gateways), withChanges(profileFolders, changes.folders));
+  const folders = withChanges(profileFolders, changes.folders);
+  const saved = saveOrganization(next, withChanges(gatewaysFor(next, folders), changes.gateways), folders);
   return { before: { profiles: before, ...saved.before }, after: { profiles: changes.profiles, ...saved.after } };
 }
 function renameGroup(from: string, to: string): OrganizationChange {
@@ -175,23 +182,20 @@ function renameGroup(from: string, to: string): OrganizationChange {
   const moved = data.profiles.filter((p) => renamed(p.group));
   if (!moved.length) throw new Error(`The group ${from} has no servers any more`);
   const next = data.profiles.map((p) => ({ ...p, group: renamed(p.group) ?? p.group }));
-  const staying = data.profiles.some((p) => within(p.group, from) && !renamed(p.group));
-  // A name without servers is no group; a gateway still saved for it is a leftover.
-  const isGroup = (g: string) => inUse(data.profiles, g);
-  const gateways = Object.fromEntries(
-    Object.entries(groupGateways).filter(([g]) => (staying || !renamed(g)) && (isGroup(g) || !inUse(next, g))));
-  for (const [g, id] of Object.entries(groupGateways)) {
-    const name = isGroup(g) ? renamed(g) : undefined;
-    if (name) gateways[name] ??= id;
-  }
-  const used = closestGateway(groupGateways, from);
-  if (used && !closestGateway(gateways, to)) gateways[to] = used;
   const folders = intoItself
     ? profileFolders
     : {
         ...Object.fromEntries(Object.entries(profileFolders).flatMap(([path, f]) => (within(path, from) ? [[renamed(path)!, f]] : []))),
         ...Object.fromEntries(Object.entries(profileFolders).filter(([path]) => !within(path, from))),
       };
+  const staying = data.profiles.some((p) => within(p.group, from) && !renamed(p.group)) || (intoItself && exists([], profileFolders, from));
+  const gateways = Object.fromEntries(Object.entries(gatewaysFor(next, folders)).filter(([g]) => staying || !renamed(g)));
+  for (const [g, id] of Object.entries(groupGateways)) {
+    const name = exists(data.profiles, profileFolders, g) ? renamed(g) : undefined;
+    if (name) gateways[name] ??= id;
+  }
+  const used = closestGateway(groupGateways, from);
+  if (used && !closestGateway(gateways, to)) gateways[to] = used;
   const saved = saveOrganization(next, gateways, folders);
   return {
     before: { profiles: moved.map(organizationOf), ...saved.before },

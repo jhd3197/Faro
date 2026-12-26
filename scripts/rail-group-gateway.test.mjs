@@ -87,6 +87,44 @@ test("a group's gateway follows the group in the rail", { timeout: 300_000 }, (t
     assert.deepEqual(await gateways(), { Globex: "p-api" });
   });
 
+  await t.test("nor does it get the servers of a new group", async () => {
+    await demo(async () => (await import("/src/lib/ipc.ts")).ipc.setGroupGateway("Hooli", "p-edge"));
+    await file({ "p-cf": "Hooli" });
+    await page.waitForSelector(header("Hooli"));
+    assert.equal(await shownGateway("p-cf"), NONE);
+    assert.deepEqual(await gateways(), { Globex: "p-api" });
+  });
+
+  await t.test("the empty folders of the compact list count as groups", async () => {
+    const folders = (folders) => demo(async (folders) => {
+      await (await import("/src/lib/ipc.ts")).ipc.organizeProfiles({ profiles: [], gateways: {}, folders });
+    }, folders);
+    const set = (group, id) => demo(async (group, id) => (await import("/src/lib/ipc.ts")).ipc.setGroupGateway(group, id), group, id);
+    await folders({ "Globex/Archive": { order: 90 }, Umbrella: { order: 91 } });
+    await set("Globex/Archive", "p-edge");
+    await set("Umbrella", "p-edge");
+    // One inside the group takes its own gateway along.
+    await rename("Globex", "Initech");
+    await page.waitForSelector(header("Initech"));
+    assert.deepEqual(await gateways(), { Initech: "p-api", "Initech/Archive": "p-edge", Umbrella: "p-edge" });
+    await undo();
+    // One with the new name is there to join, and keeps its own.
+    await rename("Globex", "Umbrella");
+    await page.waitForSelector(header("Umbrella"));
+    assert.deepEqual(await gateways(), { Umbrella: "p-edge", "Umbrella/Archive": "p-edge" });
+    await undo();
+    // One that stays behind goes on using the group's.
+    await set("Globex/Archive", null);
+    await file({ "p-edge": "Globex" });
+    await rename("Globex", "Globex/EU");
+    await page.waitForSelector(header("Globex/EU"));
+    assert.deepEqual(await gateways(), { Globex: "p-api", "Globex/EU": "p-api", Umbrella: "p-edge" });
+    await undo();
+    await undo();
+    await folders({ "Globex/Archive": null, Umbrella: null });
+    assert.deepEqual(await gateways(), { Globex: "p-api" });
+  });
+
   await t.test("a new group with the old name starts without a gateway", async () => {
     await file({ "p-cf": "Acme" });
     await page.waitForSelector(header("Acme"));

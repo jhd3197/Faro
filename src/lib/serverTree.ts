@@ -349,6 +349,13 @@ export function movedEntries<T>(saved: Record<string, T>, { moves, gone }: Pick<
   );
 }
 
+/** What is saved for the folders that are there. A gateway can outlive its
+ *  folder: older versions left it behind on a rename, and it says nothing
+ *  about the next folder with that name. */
+export function entriesIn<T>(tree: ServerTree, saved: Record<string, T>): Record<string, T> {
+  return Object.fromEntries(Object.entries(saved).filter(([path]) => tree.kids.has(folderKey(pathParts(path).join("/")))));
+}
+
 /** Each folder's own gateway after a change. One that a folder got from the
  *  folder it was in goes along, unless there is one where it lands: its
  *  servers may not be reachable without. */

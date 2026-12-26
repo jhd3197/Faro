@@ -607,8 +607,9 @@ impl ProfileStore {
             change.after.profiles.push(c.clone());
         }
         let mut new = old.clone();
-        put_entries(&mut new.gateways, &changes.gateways);
         put_entries(&mut new.folders, &changes.folders);
+        new.drop_leftovers(&next, &old, &g);
+        put_entries(&mut new.gateways, &changes.gateways);
         self.save(&mut g, next, &old, new, change)
     }
 
@@ -619,8 +620,10 @@ impl ProfileStore {
         let to = to.trim();
         anyhow::ensure!(!to.is_empty(), "Choose a group name");
         let mut g = self.inner.lock().await;
-        let gateways = self.group_gateways().context("Group settings could not be read; repair profile-groups.json before renaming a group")?;
-        let folders = self.folders().context("Folder settings could not be read; repair profile-folders.json before renaming a group")?;
+        let old = Groups {
+            gateways: self.group_gateways().context("Group settings could not be read; repair profile-groups.json before renaming a group")?,
+            folders: self.folders().context("Folder settings could not be read; repair profile-folders.json before renaming a group")?,
+        };
         // Renaming into a group of its own ("Acme" to "Acme/EU") moves only the
         // group's own servers; the other groups nested in it stay where they are.
         let into_itself = within(to, from);
@@ -636,38 +639,36 @@ impl ProfileStore {
         }
         anyhow::ensure!(!change.after.profiles.is_empty(), "The group {from} has no servers any more; reload organization");
 
-        // Groups that stay nested under the old name may inherit its gateway.
-        let staying = g.iter().filter_map(|p| p.group.as_deref()).any(|name| within(name, from) && renamed(name).is_none());
-        // A name without servers is no group. A gateway still saved for one is a
-        // leftover, and must not route the servers that get that name now.
-        let is_group = |name: &str| in_use(&g, name);
-        let mut next_gateways = gateways.clone();
-        next_gateways.retain(|name, _| (staying || renamed(name).is_none()) && (is_group(name) || !in_use(&next, name)));
-        for (name, id) in gateways.iter().filter(|(name, _)| is_group(name)) {
-            let Some(name) = renamed(name) else { continue };
-            // Renaming onto an existing group merges the two. If that group has
-            // a gateway of its own it keeps it, and the renamed servers use it.
-            next_gateways.entry(name).or_insert_with(|| id.clone());
-        }
-        // A group that leaves the parent it inherited a gateway from keeps using
-        // that gateway, unless its new name comes with one.
-        if closest_gateway(&next_gateways, to).is_none() {
-            if let Some(id) = closest_gateway(&gateways, from) {
-                next_gateways.insert(to.into(), id.clone());
+        // Folder settings follow. A group renamed into itself stays the parent
+        // of its new name, which goes by the settings it leaves there.
+        let mut new = old.clone();
+        if !into_itself {
+            new.folders.retain(|path, _| !within(path, from));
+            for (path, info) in &old.folders {
+                if let Some(path) = renamed(path) { new.folders.entry(path).or_insert_with(|| info.clone()); }
             }
         }
 
-        // Folder settings follow too. A group renamed into itself stays the
-        // parent of its new name, which goes by the settings it leaves there.
-        let mut next_folders = folders.clone();
-        if !into_itself {
-            next_folders.retain(|path, _| !within(path, from));
-            for (path, info) in &folders {
-                if let Some(path) = renamed(path) { next_folders.entry(path).or_insert_with(|| info.clone()); }
+        // Gateways too, but groups that stay nested under the old name may
+        // inherit the one it has.
+        let staying = into_itself
+            && (old.keeps(from) || g.iter().filter_map(|p| p.group.as_deref()).any(|name| within(name, from) && renamed(name).is_none()));
+        new.drop_leftovers(&next, &old, &g);
+        new.gateways.retain(|name, _| staying || renamed(name).is_none());
+        for (name, id) in old.gateways.iter().filter(|(name, _)| old.has(&g, name)) {
+            let Some(name) = renamed(name) else { continue };
+            // Renaming onto an existing group merges the two. If that group has
+            // a gateway of its own it keeps it, and the renamed servers use it.
+            new.gateways.entry(name).or_insert_with(|| id.clone());
+        }
+        // A group that leaves the parent it inherited a gateway from keeps using
+        // that gateway, unless its new name comes with one.
+        if closest_gateway(&new.gateways, to).is_none() {
+            if let Some(id) = closest_gateway(&old.gateways, from) {
+                new.gateways.insert(to.into(), id.clone());
             }
         }
-        let old = Groups { gateways, folders };
-        self.save(&mut g, next, &old, Groups { gateways: next_gateways, folders: next_folders }, change)
+        self.save(&mut g, next, &old, new, change)
     }
 
     /// Save servers together with what belongs to their groups, and note in
@@ -684,7 +685,7 @@ impl ProfileStore {
     ) -> Result<OrganizationChange> {
         let kept: Vec<String> = new.folders.iter().filter(|(_, info)| info.order.is_some()).map(|(path, _)| path.clone()).collect();
         let stays = |group: &str| in_use(&next, group) || kept.iter().any(|path| within(path, group));
-        new.gateways.retain(|group, _| !(in_use(g, group) || old.keeps(group)) || stays(group));
+        new.gateways.retain(|group, _| !old.has(g, group) || stays(group));
         new.folders.retain(|path, _| stays(path));
         for group in old.gateways.keys().chain(new.gateways.keys()) {
             let (was, is) = (old.gateways.get(group), new.gateways.get(group));
@@ -693,7 +694,7 @@ impl ProfileStore {
             }
             // A group this change creates has nothing to put back: undo empties
             // it, unless servers were added since, and those keep its gateway.
-            if in_use(g, group) || old.keeps(group) {
+            if old.has(g, group) {
                 change.before.gateways.insert(group.clone(), was.cloned());
             }
             change.after.gateways.insert(group.clone(), is.cloned());
@@ -908,6 +909,20 @@ impl Groups {
     /// Whether `group` is a folder that stays without servers, or holds one.
     fn keeps(&self, group: &str) -> bool {
         self.folders.iter().any(|(path, info)| info.order.is_some() && within(path, group))
+    }
+
+    /// Whether `group` is there: with servers, or as a folder that stays.
+    fn has(&self, servers: &[ConnectionProfile], group: &str) -> bool {
+        in_use(servers, group) || self.keeps(group)
+    }
+
+    /// Take out gateways that a group that is gone left under a name in use
+    /// again. Older versions kept them on a rename, and they would route the
+    /// group that has the name now.
+    fn drop_leftovers(&mut self, servers: &[ConnectionProfile], old: &Groups, old_servers: &[ConnectionProfile]) {
+        let mut gateways = std::mem::take(&mut self.gateways);
+        gateways.retain(|group, _| old.has(old_servers, group) || !self.has(servers, group));
+        self.gateways = gateways;
     }
 }
 
@@ -1287,6 +1302,73 @@ mod tests {
         assert!(layout(&store).await.is_empty());
         undo(&store, &change).await.unwrap();
         assert_eq!(layout(&store).await, ["Acme = gw"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rename_counts_the_empty_folders_in_the_list() {
+        // An empty folder, the gateways, the rename and what it should leave.
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], (&'a str, &'a str), &'a [&'a str]);
+        let cases: [Case; 3] = [
+            // One inside the group takes its own gateway along.
+            ("Acme/Archive", &[("Acme", "gw"), ("Acme/Archive", "eu")], ("Acme", "Globex"),
+                &["web: Globex via gw", "Globex = gw", "Globex/Archive = eu"]),
+            // One with the new name is there to merge into: its gateway wins.
+            ("Globex", &[("Acme", "gw"), ("Globex", "eu")], ("Acme", "Globex"),
+                &["web: Globex via eu", "Globex = eu"]),
+            // One that stays behind goes on inheriting.
+            ("Acme/Archive", &[("Acme", "gw")], ("Acme", "Acme/EU"),
+                &["web: Acme/EU via gw", "Acme = gw", "Acme/EU = gw"]),
+        ];
+        let keep = |empty: &str| Arrangement { folders: [(empty.to_string(), Some(mark(None, Some(9))))].into(), ..Default::default() };
+        for (empty, gateways, (from, to), expected) in cases {
+            let (store, dir) = grouped(&[("gw", ""), ("eu", ""), ("web", "Acme")], &[]).await;
+            store.organize(&keep(empty), None).await.unwrap();
+            for (group, id) in gateways {
+                store.set_group_gateway(group.to_string(), Some(id.to_string())).await.unwrap();
+            }
+            let original = layout(&store).await;
+            let change = store.rename_group(from, to).await.unwrap();
+            assert_eq!(layout(&store).await, expected, "{from} to {to}, with an empty {empty}");
+            undo(&store, &change).await.unwrap();
+            assert_eq!(layout(&store).await, original, "{from} to {to} undone, with an empty {empty}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // A gateway left under an unused name doesn't get the empty folder either.
+        let (store, dir) = grouped(&[("gw", ""), ("eu", ""), ("web", "Acme")], &[("Acme", "gw"), ("Globex/Archive", "eu")]).await;
+        store.organize(&keep("Acme/Archive"), None).await.unwrap();
+        store.rename_group("Acme", "Globex").await.unwrap();
+        assert_eq!(layout(&store).await, ["web: Globex via gw", "Globex = gw"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_new_group_never_gets_a_gateway_left_under_its_name() {
+        let (store, dir) = grouped(
+            &[("gw", ""), ("old", ""), ("web", "Acme"), ("db", "")],
+            &[("Acme", "gw"), ("Globex", "old"), ("Hooli", "old"), ("Umbrella", "old")],
+        ).await;
+        let put = |id: &str, group: &str| vec![Organization { id: id.into(), group: Some(group.into()), sort_order: None }];
+        // A server filed into a new group, next to a new empty folder.
+        let new = Arrangement {
+            profiles: put("db", "Globex/EU"),
+            folders: [("Hooli".to_string(), Some(mark(None, Some(4))))].into(),
+            ..Default::default()
+        };
+        let change = store.organize(&new, None).await.unwrap();
+        assert_eq!(layout(&store).await, ["web: Acme via gw", "db: Globex/EU via nothing", "Acme = gw", "Umbrella = old"]);
+        undo(&store, &change).await.unwrap();
+        assert_eq!(layout(&store).await, ["web: Acme via gw", "Acme = gw", "Umbrella = old"]);
+
+        // One that the change asks for is no leftover, even if it is the same.
+        let asked = Arrangement {
+            profiles: put("web", "Umbrella"),
+            gateways: [("Umbrella".to_string(), Some("old".to_string()))].into(),
+            ..Default::default()
+        };
+        store.organize(&asked, None).await.unwrap();
+        assert_eq!(layout(&store).await, ["web: Umbrella via old", "Umbrella = old"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

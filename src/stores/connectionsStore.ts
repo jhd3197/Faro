@@ -7,7 +7,9 @@ import { toast } from "./toastStore";
 import { toastError, messageOf, kindOf } from "@/lib/errors";
 import type { ConnectFailure } from "@/lib/railOps";
 import {
+  buildTree,
   changedEntries,
+  entriesIn,
   layoutOf,
   movedFolders,
   movedGateways,
@@ -153,7 +155,8 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
       await organize(async () => {
         if (!wait) set({ profiles: next, folders: nextFolders });
         const saved = change.moves.length || change.gone !== undefined ? await ipc.groupGateways() : {};
-        const gateways = changedEntries(saved, movedGateways(saved, change));
+        const own = entriesIn(buildTree(profiles, folders), saved);
+        const gateways = changedEntries(own, movedGateways(own, change));
         const now = <T,>(from: Record<string, T>, entries: object) =>
           Object.fromEntries(Object.keys(entries).map((path) => [path, from[path] ?? null]));
         return ipc.organizeProfiles(
