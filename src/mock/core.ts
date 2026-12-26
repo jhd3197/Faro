@@ -9,7 +9,7 @@ import * as docker from "./docker";
 import * as passwords from "./passwords";
 import * as clis from "./clis";
 import { emit } from "./event";
-import type { FolderMap } from "@/lib/serverTree";
+import { pathParts, type FolderMap } from "@/lib/serverTree";
 import type { Arrangement, FileStamp, OrganizationChange, ProfileOrganization } from "@/lib/types";
 
 type Args = Record<string, any>;
@@ -108,7 +108,10 @@ function pathStatus() {
 // names nest with "/", and a gateway moves or goes away with its group.
 let groupGateways: Record<string, string> = {};
 let profileFolders: FolderMap = {};
-const within = (name: string | undefined, group: string) => name === group || !!name?.startsWith(`${group}/`);
+const within = (name: string | undefined, group: string) => {
+  const [names, groups] = [pathParts(name), pathParts(group)];
+  return groups.length > 0 && groups.every((part, i) => part === names[i]);
+};
 /** Is the group there? A server is in it or below it, or it is an empty folder
  *  with a place in the list, or holds one. */
 const exists = (profiles: typeof data.profiles, folders: FolderMap, group: string) =>
@@ -129,8 +132,8 @@ const gatewaysFor = (next: typeof data.profiles, folders: FolderMap) =>
   Object.fromEntries(
     Object.entries(groupGateways).filter(([g]) => exists(data.profiles, profileFolders, g) || !exists(next, folders, g)));
 function closestGateway(gateways: Record<string, string>, group: string): string | undefined {
-  while (group && !gateways[group]) group = group.slice(0, Math.max(0, group.lastIndexOf("/")));
-  return gateways[group];
+  const around = Object.keys(gateways).filter((g) => within(group, g)).sort((a, b) => pathParts(b).length - pathParts(a).length);
+  return gateways[group] ?? gateways[around[0]];
 }
 function saveOrganization(next: typeof data.profiles, gateways: Record<string, string>, folders: FolderMap) {
   const existed = (g: string) => exists(data.profiles, profileFolders, g);
@@ -177,8 +180,10 @@ function organizeProfiles(changes: Arrangement, expected?: Arrangement): Organiz
 }
 function renameGroup(from: string, to: string): OrganizationChange {
   const intoItself = within(to, from);
-  const renamed = (name?: string) =>
-    name !== undefined && (name === from || (!intoItself && within(name, from))) ? to + name.slice(from.length) : undefined;
+  const renamed = (name?: string) => {
+    const inside = pathParts(name).slice(pathParts(from).length);
+    return within(name, from) && (!inside.length || !intoItself) ? [to, ...inside].join("/") : undefined;
+  };
   const moved = data.profiles.filter((p) => renamed(p.group));
   if (!moved.length) throw new Error(`The group ${from} has no servers any more`);
   const next = data.profiles.map((p) => ({ ...p, group: renamed(p.group) ?? p.group }));

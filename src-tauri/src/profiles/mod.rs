@@ -627,7 +627,11 @@ impl ProfileStore {
         // Renaming into a group of its own ("Acme" to "Acme/EU") moves only the
         // group's own servers; the other groups nested in it stay where they are.
         let into_itself = within(to, from);
-        let renamed = |name: &str| (name == from || (!into_itself && within(name, from))).then(|| format!("{to}{}", &name[from.len()..]));
+        let depth = parts(from).count();
+        let renamed = |name: &str| {
+            let names: Vec<_> = std::iter::once(to).chain(parts(name).skip(depth)).collect();
+            (within(name, from) && (names.len() == 1 || !into_itself)).then(|| names.join("/"))
+        };
 
         let mut change = OrganizationChange::default();
         let mut next = g.clone();
@@ -944,10 +948,17 @@ pub struct OrganizationChange {
     pub after: Arrangement,
 }
 
+/// The names in a group path. Spaces around a slash don't count: access grants
+/// name their groups like `Agency / Client X`.
+fn parts(group: &str) -> impl Iterator<Item = &str> {
+    group.split('/').map(str::trim).filter(|part| !part.is_empty())
+}
+
 /// Whether the group `name` is `group` or nested in it: `Acme/Production` is
 /// within `Acme`, `Acme2` isn't.
 fn within(name: &str, group: &str) -> bool {
-    name.strip_prefix(group).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    let (mut name, mut group) = (parts(name), parts(group).peekable());
+    group.peek().is_some() && group.all(|part| name.next() == Some(part))
 }
 
 /// Set each entry to its new value, or take it out.
@@ -966,12 +977,9 @@ fn in_use(profiles: &[ConnectionProfile], group: &str) -> bool {
 }
 
 /// The gateway `group` uses: its own, or else its closest parent's.
-fn closest_gateway<'a>(groups: &'a BTreeMap<String, String>, mut group: &str) -> Option<&'a String> {
-    while !group.is_empty() {
-        if let Some(id) = groups.get(group) { return Some(id); }
-        group = group.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
-    }
-    None
+fn closest_gateway<'a>(groups: &'a BTreeMap<String, String>, group: &str) -> Option<&'a String> {
+    let around = groups.iter().filter(|(name, _)| within(group, name));
+    groups.get(group).or(around.max_by_key(|(name, _)| parts(name).count()).map(|(_, id)| id))
 }
 
 fn inherit_gateway(mut p: ConnectionProfile, groups: &BTreeMap<String, String>) -> ConnectionProfile {
@@ -1191,6 +1199,37 @@ mod tests {
             undo(&store, &change).await.unwrap();
             assert_eq!(layout(&store).await, original, "undo {from} to {to}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn spaces_around_a_slash_dont_count() {
+        let (store, dir) = grouped(
+            &[("gw", ""), ("eu", ""), ("db", "Agency"), ("web", "Agency / Client X"), ("app", "Agency/Client X/EU"), ("lab", "Agency Labs")],
+            &[("Agency", "gw")],
+        ).await;
+        let original = layout(&store).await;
+        assert_eq!(
+            original,
+            ["db: Agency via gw", "web: Agency / Client X via gw", "app: Agency/Client X/EU via gw", "lab: Agency Labs via nothing", "Agency = gw"],
+        );
+        let change = store.rename_group("Agency", "Studio").await.unwrap();
+        assert_eq!(
+            layout(&store).await,
+            ["db: Studio via gw", "web: Studio/Client X via gw", "app: Studio/Client X/EU via gw", "lab: Agency Labs via nothing", "Studio = gw"],
+        );
+        undo(&store, &change).await.unwrap();
+        assert_eq!(layout(&store).await, original);
+
+        // The closest one counts, however it is written.
+        store.set_group_gateway("Agency /Client X".into(), Some("eu".into())).await.unwrap();
+        assert_eq!(layout(&store).await[..3], ["db: Agency via gw", "web: Agency / Client X via eu", "app: Agency/Client X/EU via eu"]);
+        // It goes with the last server in there, and a slash alone holds nobody.
+        store.set_group_gateway("/".into(), Some("eu".into())).await.unwrap();
+        store.delete("web").await.unwrap();
+        assert_eq!(layout(&store).await[1..], ["app: Agency/Client X/EU via eu", "lab: Agency Labs via nothing", "/ = eu", "Agency = gw", "Agency /Client X = eu"]);
+        store.delete("app").await.unwrap();
+        assert_eq!(layout(&store).await, ["db: Agency via gw", "lab: Agency Labs via nothing", "/ = eu", "Agency = gw"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

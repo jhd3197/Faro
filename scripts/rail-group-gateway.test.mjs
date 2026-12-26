@@ -125,6 +125,18 @@ test("a group's gateway follows the group in the rail", { timeout: 300_000 }, (t
     assert.deepEqual(await gateways(), { Globex: "p-api" });
   });
 
+  await t.test("spaces around a slash don't make another group", async () => {
+    await file({ "p-edge": "Globex / Production" });
+    await page.waitForSelector(header("Globex / Production"));
+    await rename("Globex", "Initech");
+    await page.waitForSelector(header("Initech"));
+    assert.deepEqual(await groups(), { "p-db": "Initech", "p-edge": "Initech/Production", "p-cf": "Hooli" });
+    assert.deepEqual(await gateways(), { Initech: "p-api" });
+    await undo();
+    await undo();
+    assert.equal((await groups())["p-edge"], "Globex/Production");
+  });
+
   await t.test("a new group with the old name starts without a gateway", async () => {
     await file({ "p-cf": "Acme" });
     await page.waitForSelector(header("Acme"));

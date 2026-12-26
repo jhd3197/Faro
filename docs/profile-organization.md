@@ -12,7 +12,8 @@ same fields. Deleting connections is not part of this undo history.
 
 For SSH connections, choose a Group gateway in the editor. It is saved immediately
 for the group, independently of saving the connection. A group such as
-`Production/Europe/Web` inherits its closest configured parent gateway. Explicit
+`Production/Europe/Web` inherits its closest configured parent gateway. Spaces
+around a slash don't count, so `Production / Europe` is that same group. Explicit
 connection gateways, proxies and command routes take precedence. A gateway does
 not inherit itself. Normal gateway cycle detection still applies.
 
