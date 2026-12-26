@@ -28,6 +28,35 @@ Group gateways are stored in `profile-groups.json` and included in full backups.
 Connection exports materialize inherited gateways and include their dependencies,
 so the exported connections work without a separate group configuration file.
 
+## Classic and Compact
+
+Settings › Appearance › Server list picks how the connections are shown. Classic
+is the rail, and stays the default. Compact shows one line per server, a filter
+on top and the open servers above the list. Both read and write the same servers,
+groups and order, so switching back and forth loses nothing.
+
+Compact shows a group such as `Production/Europe/Web` as folders inside folders.
+You can drag a server, several selected ones or a whole folder: into a folder,
+between two rows, or out to the top level. The pointer's distance from the left
+edge picks the level when a line could belong to more than one. A folder takes
+its group gateway and its settings along, and one that inherited a gateway from
+the folder it was in keeps using it. Undo in the bottom line and Ctrl+Z take back
+the same actions as the rail's button. While the list is sorted A to Z or Z to A,
+dragging only files servers into folders and leaves your own order alone.
+
+A folder has two settings of its own, stored in `profile-folders.json` and
+included in full backups:
+
+- **Production.** The folder shows "prod", and so do its open servers. The one in
+  front also shows "Production" in the file pane and the status bar. Folders
+  inside it follow, unless one is set to Not production. This is a label: it
+  doesn't restrict anything.
+- **Its place while it is empty.** In Compact a folder stays, with its gateway,
+  when its last server leaves, until you remove it. Classic only shows groups that
+  have servers.
+
+Removing a folder keeps what was in it, one level up.
+
 ## Site folders and synchronized browsing
 
 Each site shortcut remembers its own last local and remote folders. The server

@@ -18,6 +18,7 @@ import { IndexSearchHost } from "./components/IndexSearch";
 import { TagsDialog } from "./components/TagsDialog";
 import { useIndex } from "./stores/indexStore";
 import { ServerRail } from "./components/ServerRail";
+import { ProductionLabel, ServerList } from "./components/ServerList";
 import { DualPaneBrowser } from "./components/DualPaneBrowser";
 import { FileBrowser } from "./components/FileBrowser";
 import { FileUiBridge } from "./components/FileUiBridge";
@@ -124,6 +125,7 @@ export default function App() {
   const agentDrawerOpen = useLayout((s) => s.agentDrawerOpen);
   const zen = useLayout((s) => s.zen);
   const browserLayout = useSettings((s) => s.browserLayout);
+  const serverList = useSettings((s) => s.serverList);
   const dialog = useLayout((s) => s.dialog);
   const diskUsageOpen = useDiskScan((s) => s.open);
   const serverViewCovering = useServerView((s) => s.open);
@@ -282,7 +284,7 @@ export default function App() {
       <KeyboardShortcutsDialog />
       <AgentLaunchConfirm />
       <div className="flex flex-1 overflow-hidden">
-        {!zen && <ServerRail />}
+        {!zen && (serverList === "compact" ? <ServerList /> : <ServerRail />)}
         <div ref={columnRef} className="flex min-w-0 flex-1 flex-col">
           <div ref={workRowRef} className="relative flex min-h-[160px] flex-1 overflow-hidden">
             {/* The Agent Bridge page covers the work area (panes stay mounted
@@ -489,6 +491,7 @@ function StatusBar({
           <span className="shrink-0 rounded-sm bg-bg-subtle px-1 text-[9px] font-medium uppercase tracking-wider text-text-dim">
             {profile.protocol}
           </span>
+          <ProductionLabel profile={profile} />
         </div>
       ) : (
         <div className="flex items-center gap-1.5 pl-1 text-text-dim">

@@ -79,7 +79,7 @@ import { useServerView } from "@/stores/serverViewStore";
 import { TERMINAL_CHORDS, termTabCommandId } from "@/lib/terminalChords";
 import { SETTINGS_SECTIONS, settingsCommandId } from "@/lib/settingsNav";
 import { SETTINGS_REGISTRY } from "@/lib/settingsRegistry";
-import { SETTINGS_DEFAULTS, applySetting, type PersistedSettings } from "@/stores/settingsStore";
+import { SETTINGS_DEFAULTS, applySetting, setSetting, type PersistedSettings } from "@/stores/settingsStore";
 import { COMMAND_COMBOS } from "@/lib/bindingCatalog";
 import { useFocusedItem } from "@/stores/focusStore";
 import { toast } from "@/stores/toastStore";
@@ -135,6 +135,8 @@ export function useCommands(): Command[] {
   const serverViewOpen = useServerView((s) => s.open);
   const railExpanded = useSettings((s) => s.railExpanded);
   const setRailExpanded = useSettings((s) => s.setRailExpanded);
+  const compactList = useSettings((s) => s.serverList === "compact");
+  const listHidden = useSettings((s) => s.serverListHidden);
   const focused = useFocusedItem((s) => s.item);
   const focusedSession = focused?.kind === "file" ? focused.sessionId : null;
   const sessions = useConnections((s) => s.sessions);
@@ -376,12 +378,14 @@ export function useCommands(): Command[] {
     },
     {
       id: "toggle-rail",
-      title: railExpanded ? "Collapse Server Rail" : "Expand Server Rail",
+      title: compactList
+        ? listHidden ? "Show Server List" : "Hide Server List"
+        : railExpanded ? "Collapse Server Rail" : "Expand Server Rail",
       group: "View",
       icon: <PanelLeft size={14} />,
       combo: COMMAND_COMBOS["toggle-rail"],
-      keywords: "rail sidebar servers collapse expand pin",
-      run: () => setRailExpanded(!railExpanded),
+      keywords: "rail sidebar servers collapse expand pin show hide list",
+      run: () => (compactList ? setSetting("serverListHidden", !listHidden) : setRailExpanded(!railExpanded)),
     },
     {
       id: "server-view",

@@ -237,7 +237,10 @@ export const ipc = {
   groupGateways: () => invoke<Record<string, string>>("group_gateways"),
   setGroupGateway: (group: string, gateway: string | null) => invoke<void>("set_group_gateway", { group, gateway }),
   organizeProfiles: (changes: import("./types").Arrangement, expected?: import("./types").Arrangement) => invoke<import("./types").OrganizationChange>("organize_profiles", { changes, expected }),
-  /** Rename a group and the groups nested in it; their gateways move along. */
+  /** What is saved about the folders of the server list, by path. */
+  profileFolders: () => invoke<import("./serverTree").FolderMap>("profile_folders"),
+  /** Rename a group and the groups nested in it; what is saved for them moves
+   *  along. */
   renameGroup: (from: string, to: string) => invoke<import("./types").OrganizationChange>("rename_group", { from, to }),
   reorderProfiles: (ids: string[]) =>
     invoke<void>("reorder_profiles", { ids }),
