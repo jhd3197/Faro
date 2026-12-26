@@ -525,9 +525,27 @@ impl ProfileStore {
     }
 
     fn write_gateways(&self, groups: &BTreeMap<String, String>) -> Result<()> {
-        let path = self.path.with_file_name("profile-groups.json");
-        crate::fsutil::write_atomic(&path, &serde_json::to_vec_pretty(groups)?)
+        self.write_beside("profile-groups.json", groups)
+    }
+
+    fn write_beside(&self, name: &str, value: &impl Serialize) -> Result<()> {
+        let path = self.path.with_file_name(name);
+        crate::fsutil::write_atomic(&path, &serde_json::to_vec_pretty(value)?)
             .with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// What is saved about the folders of the server list, by path.
+    pub fn folders(&self) -> Result<BTreeMap<String, FolderInfo>> {
+        let path = self.path.with_file_name("profile-folders.json");
+        if !path.exists() { return Ok(Default::default()); }
+        serde_json::from_slice(&std::fs::read(&path)?).with_context(|| format!("reading {}", path.display()))
+    }
+
+    /// Write what differs from `old`, so an unreadable file is left alone.
+    fn write_groups(&self, groups: &Groups, old: &Groups) -> Result<()> {
+        if groups.gateways != old.gateways { self.write_gateways(&groups.gateways)?; }
+        if groups.folders != old.folders { self.write_beside("profile-folders.json", &groups.folders)?; }
+        Ok(())
     }
 
     fn resolve_group_jump(&self, all: &[ConnectionProfile], mut original: ConnectionProfile) -> ConnectionProfile {
@@ -561,14 +579,22 @@ impl ProfileStore {
     pub async fn organize(&self, changes: &Arrangement, expected: Option<&Arrangement>) -> Result<OrganizationChange> {
         let mut g = self.inner.lock().await;
         // Servers can still move while the gateway file is unreadable (it is left
-        // alone, and connecting reports it). Putting gateways back needs it.
-        let gateways = match self.group_gateways() {
-            Err(e) if !changes.gateways.is_empty() => return Err(e),
-            read => read.unwrap_or_default(),
+        // alone, and connecting reports it). Putting gateways back needs it. The
+        // same goes for the folder file.
+        let old = Groups {
+            gateways: match self.group_gateways() {
+                Err(e) if !changes.gateways.is_empty() => return Err(e),
+                read => read.unwrap_or_default(),
+            },
+            folders: match self.folders() {
+                Err(e) if !changes.folders.is_empty() => return Err(e),
+                read => read.unwrap_or_default(),
+            },
         };
         if let Some(expected) = expected {
             let unchanged = expected.profiles.iter().all(|old| g.iter().find(|p| p.id == old.id).map(Organization::from).as_ref() == Some(old))
-                && expected.gateways.iter().all(|(group, id)| gateways.get(group) == id.as_ref());
+                && expected.gateways.iter().all(|(group, id)| old.gateways.get(group) == id.as_ref())
+                && expected.folders.iter().all(|(path, info)| old.folders.get(path) == info.as_ref());
             anyhow::ensure!(unchanged, "Organization changed since this action; reload before undoing");
         }
         let mut change = OrganizationChange::default();
@@ -580,14 +606,10 @@ impl ProfileStore {
             p.sort_order = c.sort_order;
             change.after.profiles.push(c.clone());
         }
-        let mut next_gateways = gateways.clone();
-        for (group, id) in &changes.gateways {
-            match id {
-                Some(id) => next_gateways.insert(group.clone(), id.clone()),
-                None => next_gateways.remove(group),
-            };
-        }
-        self.save(&mut g, next, &gateways, next_gateways, change)
+        let mut new = old.clone();
+        put_entries(&mut new.gateways, &changes.gateways);
+        put_entries(&mut new.folders, &changes.folders);
+        self.save(&mut g, next, &old, new, change)
     }
 
     /// Rename a group and the groups nested in it, gateways included. Gateways
@@ -598,6 +620,7 @@ impl ProfileStore {
         anyhow::ensure!(!to.is_empty(), "Choose a group name");
         let mut g = self.inner.lock().await;
         let gateways = self.group_gateways().context("Group settings could not be read; repair profile-groups.json before renaming a group")?;
+        let folders = self.folders().context("Folder settings could not be read; repair profile-folders.json before renaming a group")?;
         // Renaming into a group of its own ("Acme" to "Acme/EU") moves only the
         // group's own servers; the other groups nested in it stay where they are.
         let into_itself = within(to, from);
@@ -633,42 +656,59 @@ impl ProfileStore {
                 next_gateways.insert(to.into(), id.clone());
             }
         }
-        self.save(&mut g, next, &gateways, next_gateways, change)
+
+        // Folder settings follow too. A group renamed into itself stays the
+        // parent of its new name, which goes by the settings it leaves there.
+        let mut next_folders = folders.clone();
+        if !into_itself {
+            next_folders.retain(|path, _| !within(path, from));
+            for (path, info) in &folders {
+                if let Some(path) = renamed(path) { next_folders.entry(path).or_insert_with(|| info.clone()); }
+            }
+        }
+        let old = Groups { gateways, folders };
+        self.save(&mut g, next, &old, Groups { gateways: next_gateways, folders: next_folders }, change)
     }
 
-    /// Save servers together with their groups' gateways, and note in `change`
-    /// which gateways that touched. A group's gateway goes with its last server:
-    /// kept, it would route the next group with that name.
+    /// Save servers together with what belongs to their groups, and note in
+    /// `change` what that touched. A group's gateway and settings go with its
+    /// last server: kept, they would apply to the next group with that name. An
+    /// empty folder that has a place in the list is still there, and keeps them.
     fn save(
         &self,
         g: &mut Vec<ConnectionProfile>,
         next: Vec<ConnectionProfile>,
-        gateways: &BTreeMap<String, String>,
-        mut next_gateways: BTreeMap<String, String>,
+        old: &Groups,
+        mut new: Groups,
         mut change: OrganizationChange,
     ) -> Result<OrganizationChange> {
-        next_gateways.retain(|group, _| !in_use(g, group) || in_use(&next, group));
-        for group in gateways.keys().chain(next_gateways.keys()) {
-            let (old, new) = (gateways.get(group), next_gateways.get(group));
-            if old == new {
+        let kept: Vec<String> = new.folders.iter().filter(|(_, info)| info.order.is_some()).map(|(path, _)| path.clone()).collect();
+        let stays = |group: &str| in_use(&next, group) || kept.iter().any(|path| within(path, group));
+        new.gateways.retain(|group, _| !(in_use(g, group) || old.keeps(group)) || stays(group));
+        new.folders.retain(|path, _| stays(path));
+        for group in old.gateways.keys().chain(new.gateways.keys()) {
+            let (was, is) = (old.gateways.get(group), new.gateways.get(group));
+            if was == is {
                 continue;
             }
             // A group this change creates has nothing to put back: undo empties
             // it, unless servers were added since, and those keep its gateway.
-            if in_use(g, group) {
-                change.before.gateways.insert(group.clone(), old.cloned());
+            if in_use(g, group) || old.keeps(group) {
+                change.before.gateways.insert(group.clone(), was.cloned());
             }
-            change.after.gateways.insert(group.clone(), new.cloned());
+            change.after.gateways.insert(group.clone(), is.cloned());
         }
-        let moved_gateways = !change.after.gateways.is_empty();
-        if moved_gateways {
-            self.write_gateways(&next_gateways)?;
-        }
-        if let Err(e) = self.write(&next) {
-            // The servers stay where they were, so their gateways have to as well.
-            if moved_gateways {
-                self.write_gateways(gateways)?;
+        for path in old.folders.keys().chain(new.folders.keys()) {
+            let (was, is) = (old.folders.get(path), new.folders.get(path));
+            if was != is {
+                change.before.folders.insert(path.clone(), was.cloned());
+                change.after.folders.insert(path.clone(), is.cloned());
             }
+        }
+        if let Err(e) = self.write_groups(&new, old).and_then(|_| self.write(&next)) {
+            // The servers stay where they were, so what belongs to their groups
+            // has to as well.
+            self.write_groups(old, &new)?;
             return Err(e);
         }
         *g = next;
@@ -691,8 +731,8 @@ impl ProfileStore {
     pub async fn delete(&self, id: &str) -> Result<()> {
         let mut g = self.inner.lock().await;
         let next = g.iter().filter(|p| p.id != id).cloned().collect();
-        let gateways = self.group_gateways().unwrap_or_default();
-        self.save(&mut g, next, &gateways, gateways.clone(), OrganizationChange::default())?;
+        let old = Groups { gateways: self.group_gateways().unwrap_or_default(), folders: self.folders().unwrap_or_default() };
+        self.save(&mut g, next, &old, old.clone(), OrganizationChange::default())?;
         Ok(())
     }
 
@@ -843,13 +883,43 @@ impl From<&ConnectionProfile> for Organization {
     fn from(p: &ConnectionProfile) -> Self { Self { id: p.id.clone(), group: p.group.clone(), sort_order: p.sort_order } }
 }
 
-/// One side of a rail change: where servers sit, and the gateway of each group
-/// it touched (`None` = none of its own).
+/// What the server list saves about a folder itself. Servers only name the
+/// folder they are in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderInfo {
+    /// Its servers are production. Unset = whatever the folder above says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub production: Option<bool>,
+    /// The place of an empty folder among the servers' `sort_order`. A folder
+    /// that has one stays in the list without servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<u32>,
+}
+
+/// What is saved per group, beside the servers in it.
+#[derive(Clone, Debug, Default)]
+struct Groups {
+    gateways: BTreeMap<String, String>,
+    folders: BTreeMap<String, FolderInfo>,
+}
+
+impl Groups {
+    /// Whether `group` is a folder that stays without servers, or holds one.
+    fn keeps(&self, group: &str) -> bool {
+        self.folders.iter().any(|(path, info)| info.order.is_some() && within(path, group))
+    }
+}
+
+/// One side of a server list change: where servers sit, and the gateway and
+/// settings of each group it touched (`None` = none of its own).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Arrangement {
     pub profiles: Vec<Organization>,
     #[serde(default)]
     pub gateways: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    pub folders: BTreeMap<String, Option<FolderInfo>>,
 }
 
 /// A saved rail change. Undo puts `before` back while `after` still holds.
@@ -863,6 +933,16 @@ pub struct OrganizationChange {
 /// within `Acme`, `Acme2` isn't.
 fn within(name: &str, group: &str) -> bool {
     name.strip_prefix(group).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Set each entry to its new value, or take it out.
+fn put_entries<T: Clone>(saved: &mut BTreeMap<String, T>, changes: &BTreeMap<String, Option<T>>) {
+    for (group, value) in changes {
+        match value {
+            Some(value) => saved.insert(group.clone(), value.clone()),
+            None => saved.remove(group),
+        };
+    }
 }
 
 /// Whether any server is in `group` or in a group nested in it.
@@ -1123,9 +1203,98 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn mark(production: Option<bool>, order: Option<u32>) -> FolderInfo {
+        FolderInfo { production, order }
+    }
+
+    /// The folder file as "path: production order".
+    fn marks(store: &ProfileStore) -> Vec<String> {
+        store.folders().unwrap().iter().map(|(path, m)| format!("{path}: {:?} {:?}", m.production, m.order)).collect()
+    }
+
+    #[tokio::test]
+    async fn folder_settings_follow_a_rename_and_go_with_the_last_server() {
+        let (store, dir) = grouped(&[("web", "Acme"), ("db", "Acme/Production"), ("lab", "Acme2")], &[]).await;
+        let set = Arrangement {
+            folders: [
+                ("Acme/Production".to_string(), Some(mark(Some(true), None))),
+                ("Acme/Archive".to_string(), Some(mark(None, Some(3)))),
+                ("Acme2".to_string(), Some(mark(Some(true), None))),
+                // Neither servers nor a place in the list: there is no such folder.
+                ("Nowhere".to_string(), Some(mark(Some(true), None))),
+            ].into(),
+            ..Default::default()
+        };
+        store.organize(&set, None).await.unwrap();
+        let original = marks(&store);
+        assert_eq!(original, ["Acme/Archive: None Some(3)", "Acme/Production: Some(true) None", "Acme2: Some(true) None"]);
+
+        let change = store.rename_group("Acme", "Globex").await.unwrap();
+        let renamed = ["Acme2: Some(true) None", "Globex/Archive: None Some(3)", "Globex/Production: Some(true) None"];
+        assert_eq!(marks(&store), renamed);
+        assert_eq!(marks(&ProfileStore::from_dir(&dir, false).unwrap()), renamed, "after a restart");
+        undo(&store, &change).await.unwrap();
+        assert_eq!(marks(&store), original);
+
+        // Renamed into itself, the settings stay with the parent.
+        let change = store.rename_group("Acme/Production", "Acme/Production/EU").await.unwrap();
+        assert_eq!(marks(&store), original);
+        undo(&store, &change).await.unwrap();
+
+        // Ungrouping the last server takes the mark along, and undo brings it back.
+        let ungroup = Arrangement { profiles: vec![Organization { id: "db".into(), group: None, sort_order: None }], ..Default::default() };
+        let change = store.organize(&ungroup, None).await.unwrap();
+        assert_eq!(marks(&store), ["Acme/Archive: None Some(3)", "Acme2: Some(true) None"]);
+        undo(&store, &change).await.unwrap();
+        assert_eq!(marks(&store), original);
+        store.delete("lab").await.unwrap();
+        assert_eq!(marks(&store), original[..2]);
+
+        // Undo never overwrites a mark that changed since.
+        let change = store.rename_group("Acme", "Globex").await.unwrap();
+        let off = Arrangement { folders: [("Globex/Production".to_string(), Some(mark(Some(false), None)))].into(), ..Default::default() };
+        store.organize(&off, None).await.unwrap();
+        assert!(undo(&store, &change).await.is_err());
+
+        // A file that can't be read is left for repair. Servers can still move.
+        std::fs::write(dir.join("profile-folders.json"), "{broken").unwrap();
+        store.organize(&ungroup, None).await.unwrap();
+        assert!(store.organize(&off, None).await.is_err());
+        assert!(store.rename_group("Globex", "Acme").await.unwrap_err().to_string().contains("repair profile-folders.json"));
+        assert_eq!(std::fs::read_to_string(dir.join("profile-folders.json")).unwrap(), "{broken");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_empty_folder_with_a_place_keeps_its_gateway() {
+        let (store, dir) = grouped(&[("gw", ""), ("web", "Acme/Production")], &[("Acme", "gw")]).await;
+        // The compact list keeps the folder a drag empties.
+        let out = Arrangement {
+            profiles: vec![Organization { id: "web".into(), group: None, sort_order: Some(0) }],
+            folders: [("Acme/Production".to_string(), Some(mark(None, Some(1))))].into(),
+            ..Default::default()
+        };
+        let change = store.organize(&out, None).await.unwrap();
+        assert_eq!(layout(&store).await, ["Acme = gw"]);
+        undo(&store, &change).await.unwrap();
+        assert_eq!(layout(&store).await, ["web: Acme/Production via gw", "Acme = gw"]);
+        assert!(marks(&store).is_empty());
+
+        store.organize(&out, None).await.unwrap();
+        // Removing the folder takes its parent's gateway: nothing is left in it.
+        let gone = Arrangement { folders: [("Acme/Production".to_string(), None)].into(), ..Default::default() };
+        let change = store.organize(&gone, None).await.unwrap();
+        assert!(layout(&store).await.is_empty());
+        undo(&store, &change).await.unwrap();
+        assert_eq!(layout(&store).await, ["Acme = gw"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_rename_that_cannot_be_saved_changes_nothing() {
         let (store, dir) = grouped(&[("gw", ""), ("web", "Acme")], &[("Acme", "gw")]).await;
+        let production = Arrangement { folders: [("Acme".to_string(), Some(mark(Some(true), None)))].into(), ..Default::default() };
+        store.organize(&production, None).await.unwrap();
         let original = layout(&store).await;
         // A folder in the way of profiles.json: the gateways save, the servers don't.
         let profiles = dir.join("profiles.json");
@@ -1133,6 +1302,7 @@ mod tests {
         std::fs::create_dir(&profiles).unwrap();
         assert!(store.rename_group("Acme", "Globex").await.is_err());
         assert_eq!(layout(&store).await, original);
+        assert_eq!(marks(&store), ["Acme: Some(true) None"]);
         std::fs::remove_dir(&profiles).unwrap();
 
         // Unreadable gateways can't follow a rename. They stay on disk for
