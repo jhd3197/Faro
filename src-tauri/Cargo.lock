@@ -1834,7 +1834,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "faro"
-version = "1.4.34"
+version = "1.4.35"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "faro-agent-proto"
-version = "1.4.34"
+version = "1.4.35"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1923,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "faro-agentd"
-version = "1.4.34"
+version = "1.4.35"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1942,7 +1942,7 @@ dependencies = [
 
 [[package]]
 name = "faro-cli"
-version = "1.4.34"
+version = "1.4.35"
 dependencies = [
  "anyhow",
  "async-trait",
