@@ -192,6 +192,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    # Checking faro-cli without Windows error popups (proc.rs).
+    "Win32_System_Diagnostics_Debug",
 ] }
 # cloud-filter drives the hard part (connect + placeholders + hydration
 # callbacks over cldapi). The `windows` crate (same 0.58 cloud-filter pulls) is

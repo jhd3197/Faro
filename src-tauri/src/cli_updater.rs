@@ -10,7 +10,7 @@
 //! like `agent_host.rs`: load / persist / auto_start_if_enabled / status, JSON
 //! config under the app data dir, `"cli-updater://status"` events via `Emitter`.
 
-use crate::proc::NoConsoleWindow;
+use crate::proc::{output_without_error_popups, NoConsoleWindow};
 use anyhow::{Context, Result};
 use minisign_verify::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
@@ -45,8 +45,8 @@ struct Settings {
 pub struct CliUpdater {
     settings_path: PathBuf,
     settings: Mutex<Settings>,
-    /// Last computed status, so the Settings UI and the status-bar pill can read
-    /// it without re-running a check.
+    /// Last computed status. Held locked during a check, so the app and the UI
+    /// starting at the same time share one check instead of each running the CLI.
     last: Mutex<Option<CliStatus>>,
 }
 
@@ -95,7 +95,7 @@ impl CliUpdater {
         if self.settings.lock().await.mode == CliUpdateMode::Off {
             return;
         }
-        let status = self.check().await;
+        let status = self.status().await;
         tracing::info!(
             installed = status.installed,
             cli_version = ?status.cli_version,
@@ -111,15 +111,34 @@ impl CliUpdater {
         }
     }
 
-    /// Locate + version-check the installed CLI; store and return the status.
-    /// Purely local (no network) so it's cheap to run on every launch.
+    /// The last status, checking only if there is none yet.
+    pub async fn status(&self) -> CliStatus {
+        let mut last = self.last.lock().await;
+        if let Some(status) = &*last {
+            return status.clone();
+        }
+        let status = self.run_check().await;
+        *last = Some(status.clone());
+        status
+    }
+
+    /// Check again; store and return the status.
     pub async fn check(&self) -> CliStatus {
+        let mut last = self.last.lock().await;
+        let status = self.run_check().await;
+        *last = Some(status.clone());
+        status
+    }
+
+    /// Locate + version-check the installed CLI. Purely local (no network) so
+    /// it's cheap to run on every launch.
+    async fn run_check(&self) -> CliStatus {
         let mode = self.settings.lock().await.mode;
         let app_version = env!("CARGO_PKG_VERSION").to_string();
         let cli_path = locate_cli();
         let cli_version = cli_path.as_ref().and_then(|p| read_cli_version(p));
         let stale = cli_path.is_some() && needs_update(cli_version.as_deref(), &app_version);
-        let status = CliStatus {
+        CliStatus {
             mode,
             installed: cli_path.is_some(),
             cli_path: cli_path.map(|p| p.to_string_lossy().to_string()),
@@ -127,9 +146,7 @@ impl CliUpdater {
             app_version,
             stale,
             message: None,
-        };
-        *self.last.lock().await = Some(status.clone());
-        status
+        }
     }
 
     /// Bring the CLI up to date: replace the installed binary, or put one in an
@@ -160,7 +177,7 @@ impl CliUpdater {
 }
 
 /// Whether an installed CLI should be replaced. One that can't report a version
-/// doesn't start (the Windows CLI in 1.4.28 to 1.4.33), so it needs a new copy.
+/// doesn't start (the Windows CLI in 1.4.26 to 1.4.33), so it needs a new copy.
 fn needs_update(cli_version: Option<&str>, app_version: &str) -> bool {
     match (cli_version, parse_semver(app_version)) {
         (None, _) => true,
@@ -169,12 +186,12 @@ fn needs_update(cli_version: Option<&str>, app_version: &str) -> bool {
     }
 }
 
-/// Run `faro-cli --version` and pull the `X.Y.Z` out of `faro-cli X.Y.Z`.
+/// Run `faro-cli --version` and pull the `X.Y.Z` out of `faro-cli X.Y.Z`. A CLI
+/// that can't start gives `None`, and Faro's own prompt covers it.
 fn read_cli_version(path: &std::path::Path) -> Option<String> {
-    let out = std::process::Command::new(path)
-        .arg("--version")
-        .no_console_window()
-        .output().ok()?;
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("--version").no_console_window();
+    let out = output_without_error_popups(&mut cmd).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -392,8 +409,9 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 
 #[tauri::command]
 pub async fn cli_updater_status(state: State<'_, AppState>) -> Result<CliStatus, String> {
-    // Prefer a fresh check so the UI reflects reality when it opens.
-    Ok(state.cli_updater.check().await)
+    // The UI asks as it starts, alongside the launch check. Settings runs
+    // `cli_updater_check` when it opens, so that one is always fresh.
+    Ok(state.cli_updater.status().await)
 }
 
 #[tauri::command]
@@ -436,7 +454,8 @@ pub async fn cli_updater_set_mode(
 mod tests {
     use super::{
         locate_cli, needs_update, parse_semver, read_cli_version, release_public_key,
-        swap_binary_at, verify_release_asset, verify_with_key, PublicKey,
+        swap_binary_at, verify_release_asset, verify_with_key, CliStatus, CliUpdateMode, CliUpdater,
+        PublicKey,
     };
 
     // Made with `tauri signer sign`, as the release workflow does, using a
@@ -452,6 +471,25 @@ mod tests {
         assert!(needs_update(None, "1.4.33"));
         assert!(!needs_update(Some("1.4.33"), "1.4.33"));
         assert!(!needs_update(Some("1.5.0"), "1.4.33"));
+    }
+
+    #[tokio::test]
+    async fn status_reuses_the_last_check() {
+        let updater = CliUpdater {
+            settings_path: Default::default(),
+            settings: Default::default(),
+            // A version no real check would report.
+            last: tokio::sync::Mutex::new(Some(CliStatus {
+                mode: CliUpdateMode::Ask,
+                installed: true,
+                cli_path: None,
+                cli_version: Some("0.0.1".into()),
+                app_version: "0.0.2".into(),
+                stale: true,
+                message: None,
+            })),
+        };
+        assert_eq!(updater.status().await.cli_version.as_deref(), Some("0.0.1"));
     }
 
     #[test]
