@@ -25,7 +25,7 @@ a warning each time it runs.
 
 ## Cloud sign-ins without a keychain
 
-Sign-in tokens for Dropbox, OneDrive, Google Drive and Box also go to the
+Sign-in tokens for Dropbox, OneDrive, Google Drive, Box and Dynamics also go to the
 keychain. On a computer without one, Faro keeps them in the `oauth-tokens` folder
 inside its data folder, in files only your user account can read. They are not
 encrypted. Deleting the connection in Faro deletes them.
