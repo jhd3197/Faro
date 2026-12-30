@@ -253,8 +253,6 @@ interface SettingsState {
 
   // Connections
   defaultPort: number;
-  /** Keep saved connection passwords in the OS keychain instead of profiles.json. */
-  storePasswordsInKeychain: boolean;
   /** On launch, reconnect the server that was focused and connected at quit. */
   restoreLastSession: boolean;
 
@@ -305,8 +303,6 @@ interface SettingsState {
   setTerminalSuggestions: (v: boolean) => void;
   setAgentOwnWindow: (v: boolean) => void;
   setDefaultPort: (n: number) => void;
-  /** Resolves once the passwords have moved; rejects (value unchanged) if the keychain refuses. */
-  setStorePasswordsInKeychain: (v: boolean) => Promise<void>;
   setNotifications: (v: NotificationSettings) => void;
   setRestoreLastSession: (v: boolean) => void;
 }
@@ -440,7 +436,6 @@ const DEFAULTS: Persisted = {
   editorAutoSave: false,
   transferTarFolders: "auto",
   defaultPort: 22,
-  storePasswordsInKeychain: false,
   restoreLastSession: true,
   notifications: { enabled: true, unfocusedOnly: true },
 };
@@ -703,10 +698,6 @@ export const useSettings = create<SettingsState>((set, get) => ({
     mutate(set, get, "terminalSuggestions", v),
   setAgentOwnWindow: (v) => mutate(set, get, "agentOwnWindow", v),
   setDefaultPort: (n) => mutate(set, get, "defaultPort", n),
-  setStorePasswordsInKeychain: async (v) => {
-    await ipc.setProfilePasswordKeychain(v);
-    mutate(set, get, "storePasswordsInKeychain", v);
-  },
   setNotifications: (v) => mutate(set, get, "notifications", v),
   setRestoreLastSession: (v) => mutate(set, get, "restoreLastSession", v),
 }));

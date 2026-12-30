@@ -257,15 +257,8 @@ pub fn run() {
                 std::fs::create_dir_all(&dir).ok();
                 Arc::new(db::Db::open(&dir.join("faro.db")).expect("failed to open faro.db"))
             };
-            let keychain = {
-                let dir = handle
-                    .path()
-                    .app_data_dir()
-                    .expect("resolving app_data_dir for keychain setting");
-                profiles::resolve_keychain_setting(&db, &dir)
-            };
             let profile_store = Arc::new(
-                profiles::ProfileStore::load_or_create(&handle, keychain)
+                profiles::ProfileStore::load_or_create(&handle, &db)
                     .expect("failed to initialise profile store"),
             );
             // Linux builds before 1.3.48 kept keychain entries in keyutils
@@ -510,7 +503,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::list_profiles,
             commands::save_profile,
-            commands::set_profile_password_keychain,
+            commands::profile_password_storage,
+            commands::remove_exposed_passwords,
             commands::profile_keychain_warnings,
             commands::reorder_profiles,
             commands::organize_profiles,

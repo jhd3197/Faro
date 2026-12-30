@@ -241,7 +241,7 @@ export interface ProxyCommandConfig {
   /** Cloudflare Access hostname; absent = the connection's host. */
   hostname?: string;
   serviceTokenId?: string;
-  /** Kept in the keychain when keychain mode is on. */
+  /** Kept in the OS keychain. */
   serviceTokenSecret?: string;
   /** awsSsm: the EC2 instance id; gcpIap: the VM name. Absent = the host. */
   target?: string;

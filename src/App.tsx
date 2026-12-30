@@ -30,6 +30,7 @@ import { ResizablePanel } from "./components/ResizablePanel";
 import { Settings } from "./components/Settings";
 import { HostKeyModal } from "./components/HostKeyModal";
 import { AuthPromptModal } from "./components/AuthPromptModal";
+import { ExposedPasswordsDialog } from "./components/ExposedPasswordsDialog";
 import { TitleBar } from "./components/TitleBar";
 import { ProfileEditor } from "./components/ProfileEditor";
 import { CloudflareConnectSheet, useCfConnect } from "./components/CloudflareConnectSheet";
@@ -43,6 +44,7 @@ import { AboutDialog } from "./components/AboutDialog";
 import { useConnections } from "./stores/connectionsStore";
 import { useTransfers } from "./stores/transfersStore";
 import { useLayout } from "./stores/layoutStore";
+import { usePasswordStorage } from "./stores/passwordStorageStore";
 import { SETTINGS_ENTRY_POINTS } from "./lib/settingsNav";
 import {
   TerminalSquare,
@@ -214,6 +216,10 @@ export default function App() {
     void runSettingsMigration().then(runDefaultBumps);
   }, []);
 
+  useEffect(() => {
+    void usePasswordStorage.getState().load().catch(() => {});
+  }, []);
+
   // Saved passwords/passphrases the keychain refused at launch: those profiles
   // run without their secret until restart, so say which ones.
   useEffect(() => {
@@ -270,6 +276,7 @@ export default function App() {
       <ConnectionCheckDialog />
       <HostKeyModal />
       <AuthPromptModal />
+      <ExposedPasswordsDialog />
       <Toaster />
       <QuitGate />
       <AgentBridgeHost />

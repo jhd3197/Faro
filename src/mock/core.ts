@@ -335,7 +335,12 @@ async function dispatch(cmd: string, a: Args): Promise<unknown> {
       return null;
     case "settings_set_all":
     case "set_api_key":
-    case "set_profile_password_keychain":
+      return null;
+    // `faro-mock-passwords` plays a computer without a keychain.
+    case "profile_password_storage":
+      return JSON.parse(sessionStorage.getItem("faro-mock-passwords") ?? '{"keychain":true,"exposed":[]}');
+    case "remove_exposed_passwords":
+      sessionStorage.setItem("faro-mock-passwords", '{"keychain":false,"exposed":[]}');
       return null;
     case "profile_keychain_warnings":
       return [];

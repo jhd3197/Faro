@@ -741,7 +741,7 @@ async fn async_main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let store = open_store()?;
+    let store = open_store().await?;
     // The tools picked in the app (custom or Faro-managed copies).
     faro_lib::managed_tools::configure_all(&default_data_dir()?);
     // No browser here: Cloudflare routes without a token of their own use
@@ -1052,13 +1052,20 @@ async fn cmd_tools(store: &ProfileStore, only: Option<&str>, json: bool) -> Resu
     Ok(())
 }
 
-fn open_store() -> Result<ProfileStore> {
+async fn open_store() -> Result<ProfileStore> {
     let dir = default_data_dir()?;
     let db = faro_lib::db::Db::open(&dir.join("faro.db"))?;
-    let keychain = faro_lib::profiles::resolve_keychain_setting(&db, &dir);
-    ProfileStore::from_dir(&dir, keychain)
+    let store = ProfileStore::from_dir(&dir, &db)?;
+    let exposed = store.exposed().await;
+    if !exposed.is_empty() {
+        eprintln!(
+            "warning: the saved passwords of {} are readable in {}, and couldn't be moved to a keychain. Open Faro to remove them.",
+            exposed.join(", "),
+            dir.join("profiles.json").display()
+        );
+    }
+    Ok(store)
 }
-
 
 // ---- Agent Bridge governance for direct subcommands (issue #81) ----------
 //

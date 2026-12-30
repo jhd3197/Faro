@@ -190,8 +190,8 @@ try {
   const onDisk = readFileSync(path.join(FARO_E2E_DATA, "profiles.json"), "utf8");
   const keychain = (await invoke("settings_get_all"))?.storePasswordsInKeychain;
   check(
-    "token secret kept out of profiles.json in keychain mode",
-    String(keychain) !== "true" || !onDisk.includes("e2e-token-secret-value"),
+    "token secret kept out of profiles.json",
+    !onDisk.includes("e2e-token-secret-value"),
     `keychain=${keychain}`
   );
 

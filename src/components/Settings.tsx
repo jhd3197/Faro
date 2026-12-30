@@ -59,6 +59,7 @@ import {
 import { SERVER_LIST_VOTE_URL } from "@/lib/feedback";
 import { openExternal } from "@/lib/openExternal";
 import { useLayout } from "@/stores/layoutStore";
+import { usePasswordStorage } from "@/stores/passwordStorageStore";
 import { useSession } from "@/stores/sessionStore";
 import {
   SETTINGS_FOCUS,
@@ -134,7 +135,7 @@ const SECTION_SETTING_KEYS: Partial<Record<SettingsSectionId, (keyof PersistedSe
     "terminalHighlight",
     "terminalHighlightRules",
   ],
-  connections: ["defaultPort", "storePasswordsInKeychain", "restoreLastSession"],
+  connections: ["defaultPort", "restoreLastSession"],
   agents: ["agentOwnWindow", "agentStartArgs"],
   about: ["notifications"],
 };
@@ -794,15 +795,7 @@ export function Settings({ onClose }: Props) {
             <Row label="Default port" keywords="ssh sftp 22 new profiles" help="Used for new connection profiles.">
               <NumberInput label="Default port" min={1} max={65535} value={s.defaultPort} onChange={s.setDefaultPort} />
             </Row>
-            <CheckRow
-              label="Save passwords in the OS keychain"
-              keywords="credential manager passphrase secrets"
-              help="Keeps passwords and key passphrases in Windows Credential Manager or macOS Keychain instead of profiles.json. Changing this moves them right away."
-              checked={s.storePasswordsInKeychain}
-              onChange={(v) =>
-                s.setStorePasswordsInKeychain(v).catch((e) => toastError(e, "Couldn't change where passwords are stored"))
-              }
-            />
+            <SavedPasswordsRow />
             <CheckRow
               label="Restore last session"
               keywords="reconnect startup"
@@ -1134,6 +1127,36 @@ function ResetButton({ label, onClick, ...rest }: { label: string; onClick: () =
     >
       <RotateCcw size={13} />
     </button>
+  );
+}
+
+/** Where saved passwords go on this computer. Nothing to choose: the keychain
+ *  when there is one, otherwise memory only. */
+function SavedPasswordsRow() {
+  const { keychain, exposed, removeExposed } = usePasswordStorage();
+  return (
+    <Row
+      label="Saved passwords"
+      keywords="keychain credential manager passphrase secrets"
+      help="Passwords and key passphrases are kept in Windows Credential Manager, macOS Keychain, or Secret Service on Linux, never in Faro's own files."
+      note={
+        keychain
+          ? undefined
+          : "Faro found no keychain on this computer. On Linux, set up GNOME Keyring or KWallet, then restart Faro."
+      }
+    >
+      <span className="text-sm">{keychain ? "Kept in your system's keychain" : "Kept until you close Faro"}</span>
+      {exposed.length > 0 && (
+        <>
+          <Note tone="warning">
+            Still saved without encryption by an older version: {exposed.join(", ")}.
+          </Note>
+          <Btn onClick={() => removeExposed().catch((e) => toastError(e, "Couldn't remove the passwords"))}>
+            Remove from the file
+          </Btn>
+        </>
+      )}
+    </Row>
   );
 }
 
