@@ -24,7 +24,8 @@
 //! header) fails the GCM tag cleanly — the archive never partially decrypts.
 //!
 //! ## Contents
-//! - `profiles.json` — connection profiles (secrets already live in the keychain)
+//! - `profiles.json` — connection profiles (their secrets are in the keychain,
+//!   except any an older version left in the file; see `ProfileStore::exposed`)
 //! - `faro.db` — a WAL-safe snapshot of the state DB (settings, sync index, …)
 //! - `bridge.json`, `foldersync.json` — subsystem configs
 //! - every keychain credential — the app's service keys (via the `faro.db`
@@ -49,6 +50,7 @@ use base64::Engine as _;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
+use crate::credentials::{keychain_get, keychain_put, CHUNK_MARK};
 use crate::db::Db;
 
 const MAGIC: &[u8; 8] = b"FAROBAK\x01";
@@ -193,8 +195,10 @@ pub fn import(dir: &Path, password: &str, src: &Path, defer: bool) -> Result<Bac
     // Inject credentials into the keychain now — never written to disk in the
     // clear. (The restored faro.db already carries the matching manifest.)
     for c in &archive.credentials {
-        if let Ok(entry) = keyring::Entry::new(&c.service, &c.account) {
-            let _ = entry.set_password(&c.secret);
+        // Backups from before 1.4.36 hold a long secret's piece count, not the
+        // secret. Writing it would drop the pieces this machine may have.
+        if !c.secret.starts_with(CHUNK_MARK) {
+            let _ = keychain_put(&c.service, &c.account, &c.secret);
         }
     }
 
@@ -339,14 +343,12 @@ fn collect_credentials(dir: &Path, db: &Db) -> Vec<Cred> {
         if !seen.insert((service.to_string(), account.to_string())) {
             return;
         }
-        if let Ok(entry) = keyring::Entry::new(service, account) {
-            if let Ok(secret) = entry.get_password() {
-                out.push(Cred {
-                    service: service.to_string(),
-                    account: account.to_string(),
-                    secret,
-                });
-            }
+        if let Ok(Some(secret)) = keychain_get(service, account) {
+            out.push(Cred {
+                service: service.to_string(),
+                account: account.to_string(),
+                secret,
+            });
         }
     };
 
@@ -379,6 +381,31 @@ mod tests {
 
     fn write(dir: &Path, name: &str, content: &str) {
         std::fs::write(dir.join(name), content).unwrap();
+    }
+
+    /// A secret kept in several keychain entries is backed up and restored whole.
+    #[test]
+    #[ignore = "touches the OS keychain"]
+    fn long_secrets_survive_a_backup() {
+        use crate::credentials::{delete_secret, get_secret, set_secret, SERVICE};
+        let dir = std::env::temp_dir().join(format!("faro_bak_long_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write(&dir, "profiles.json", "[]");
+        let db = Db::open(&dir.join("faro.db")).unwrap();
+        let purpose = format!("faro-backup-test-long-{}", std::process::id());
+        let long = "0123456789".repeat(300);
+        set_secret(&purpose, &long).unwrap();
+        db.record_keychain(SERVICE, &purpose).unwrap();
+        let file = dir.join("b.farobak");
+        let made = export(&dir, &db, "correct horse", &file);
+        delete_secret(&purpose);
+        let restored = import(&dir, "correct horse", &file, true);
+        let back = get_secret(&purpose).unwrap();
+        delete_secret(&purpose);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(made.is_ok() && restored.is_ok());
+        assert_eq!(back, Some(long));
     }
 
     #[test]

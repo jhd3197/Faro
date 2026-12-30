@@ -16,6 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
+use crate::credentials::{keychain_delete, keychain_get, keychain_put};
+
 /// Fixed loopback redirect port. Deterministic so the maintainer registers
 /// exactly `http://localhost:53682/` as the app's redirect URI (the same port
 /// rclone uses, for the same reason). See the provider app-setup notes.
@@ -316,12 +318,6 @@ pub fn is_expired(tokens: &TokenSet) -> bool {
 
 // ---- Token storage (OS keychain, private file where there is none) ----
 
-/// Windows Credential Manager caps one secret at 2560 bytes of UTF-16 (1280
-/// units), and a Microsoft token pair alone runs past that. Longer values are
-/// split over numbered entries, with the count kept in the main one.
-const CHUNK_UNITS: usize = 1200;
-const CHUNK_MARK: &str = "faro-chunks:";
-
 static FALLBACK_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Where tokens go on a machine whose keychain stores nothing (a Linux box
@@ -329,93 +325,6 @@ static FALLBACK_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLo
 /// Set once at startup; without it a failed keychain write is an error.
 pub fn set_fallback_dir(dir: std::path::PathBuf) {
     let _ = FALLBACK_DIR.set(dir);
-}
-
-/// Split `s` into pieces of at most `max` UTF-16 units, on char boundaries.
-fn split_units(s: &str, max: usize) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let (mut start, mut units) = (0, 0);
-    for (i, c) in s.char_indices() {
-        if units + c.len_utf16() > max {
-            parts.push(&s[start..i]);
-            start = i;
-            units = 0;
-        }
-        units += c.len_utf16();
-    }
-    parts.push(&s[start..]);
-    parts
-}
-
-fn chunk_account(account: &str, i: usize) -> String {
-    format!("{account}#{i}")
-}
-
-fn entry(service: &str, account: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(service, account).context("open keychain entry")
-}
-
-fn keychain_raw(service: &str, account: &str) -> Result<Option<String>> {
-    match entry(service, account)?.get_password() {
-        Ok(v) => Ok(Some(v)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(e) => Err(anyhow!("read tokens from keychain: {e}")),
-    }
-}
-
-/// How many numbered entries the value under `account` is split over.
-fn chunk_count(service: &str, account: &str) -> usize {
-    match keychain_raw(service, account) {
-        Ok(Some(head)) => head.strip_prefix(CHUNK_MARK).and_then(|n| n.parse().ok()).unwrap_or(0),
-        _ => 0,
-    }
-}
-
-fn keychain_put(service: &str, account: &str, value: &str) -> Result<()> {
-    let before = chunk_count(service, account);
-    let parts = split_units(value, CHUNK_UNITS);
-    let now = if parts.len() == 1 { 0 } else { parts.len() };
-    if now == 0 {
-        entry(service, account)?.set_password(value)?;
-    } else {
-        for (i, part) in parts.iter().enumerate() {
-            entry(service, &chunk_account(account, i + 1))?.set_password(part)?;
-        }
-        entry(service, account)?.set_password(&format!("{CHUNK_MARK}{now}"))?;
-    }
-    for i in now + 1..=before {
-        if let Ok(e) = entry(service, &chunk_account(account, i)) {
-            let _ = e.delete_credential();
-        }
-    }
-    Ok(())
-}
-
-fn keychain_get(service: &str, account: &str) -> Result<Option<String>> {
-    let Some(head) = keychain_raw(service, account)? else {
-        return Ok(None);
-    };
-    let Some(n) = head.strip_prefix(CHUNK_MARK).and_then(|n| n.parse::<usize>().ok()) else {
-        return Ok(Some(head));
-    };
-    let mut value = String::new();
-    for i in 1..=n {
-        let part = keychain_raw(service, &chunk_account(account, i))?
-            .ok_or_else(|| anyhow!("stored tokens are incomplete; re-authorize this connection"))?;
-        value.push_str(&part);
-    }
-    Ok(Some(value))
-}
-
-fn keychain_delete(service: &str, account: &str) {
-    for i in 1..=chunk_count(service, account) {
-        if let Ok(e) = entry(service, &chunk_account(account, i)) {
-            let _ = e.delete_credential();
-        }
-    }
-    if let Ok(e) = entry(service, account) {
-        let _ = e.delete_credential();
-    }
 }
 
 fn fallback_file(dir: &std::path::Path, service: &str, profile_id: &str) -> std::path::PathBuf {
@@ -548,6 +457,7 @@ impl RefreshingToken {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::{chunk_account, raw_entry};
 
     #[test]
     fn pkce_challenge_is_s256_base64url() {
@@ -557,17 +467,6 @@ mod tests {
             pkce_challenge(verifier),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
-    }
-
-    #[test]
-    fn split_units_keeps_every_piece_under_the_cap() {
-        assert_eq!(split_units("short", 1200), vec!["short"]);
-        assert_eq!(split_units("", 4), vec![""]);
-        assert_eq!(split_units("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
-        // A surrogate pair is two units and never straddles a piece.
-        let parts = split_units("ab😀cd", 3);
-        assert_eq!(parts, vec!["ab", "😀c", "d"]);
-        assert!(parts.iter().all(|p| p.encode_utf16().count() <= 3));
     }
 
     #[test]
@@ -601,19 +500,18 @@ mod tests {
             expires_at: 42,
         };
         store_tokens(service, &pid, &long).unwrap();
-        assert_eq!(chunk_count(service, &pid), 4);
+        assert_eq!(raw_entry(service, &pid).as_deref(), Some("faro-chunks:4"));
         assert_eq!(load_tokens(service, &pid).unwrap().as_ref(), Some(&long));
 
         let short = TokenSet { access_token: "a".into(), refresh_token: None, expires_at: 7 };
         store_tokens(service, &pid, &short).unwrap();
-        assert_eq!(chunk_count(service, &pid), 0);
-        assert!(keychain_raw(service, &chunk_account(&pid, 1)).unwrap().is_none());
+        assert!(raw_entry(service, &chunk_account(&pid, 1)).is_none());
         assert_eq!(load_tokens(service, &pid).unwrap().as_ref(), Some(&short));
 
         store_tokens(service, &pid, &long).unwrap();
         delete_tokens(service, &pid);
         assert!(load_tokens(service, &pid).unwrap().is_none());
-        assert!(keychain_raw(service, &chunk_account(&pid, 4)).unwrap().is_none());
+        assert!(raw_entry(service, &chunk_account(&pid, 4)).is_none());
     }
 
     #[test]
