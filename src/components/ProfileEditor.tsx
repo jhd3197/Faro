@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type 
 import { useConnections } from "@/stores/connectionsStore";
 import { useSettings } from "@/stores/settingsStore";
 import { useLayout } from "@/stores/layoutStore";
+import { usePasswordStorage } from "@/stores/passwordStorageStore";
 import { SETTINGS_ENTRY_POINTS, type SettingsEntryPointId } from "@/lib/settingsNav";
 import { useDialog } from "@/hooks/useDialog";
 import {
@@ -284,6 +285,7 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
   const [proxyHost, setProxyHost] = useState(seed?.proxy?.host ?? "");
   const [proxyPort, setProxyPort] = useState(seed?.proxy?.port ?? 1080);
   const [proxyUser, setProxyUser] = useState(seed?.proxy?.username ?? "");
+  const keychain = usePasswordStorage((s) => s.keychain);
   const [proxyPass, setProxyPass] = useState(seed?.proxy?.password ?? "");
   const [proxyCmd, setProxyCmd] = useState(() => proxyCmdDraft(seed?.proxyCommand, seed?.host));
   const [forwards, setForwards] = useState<ForwardDraft[]>(() =>
@@ -1701,6 +1703,12 @@ export function ProfileEditor({ profile, prefill, onClose }: Props) {
           </details>}
 
           <ConnectionNotices />
+
+          {!keychain && (password || passphrase || proxyPass) && (
+            <p className="shrink-0 border-t border-border px-5 py-2.5 text-[11.5px] leading-relaxed text-text-muted" data-password-not-saved>
+              Faro found no keychain on this computer, so passwords last only until you close Faro.
+            </p>
+          )}
 
           <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border px-5 py-3">
             {!canSave ? (

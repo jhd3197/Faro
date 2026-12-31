@@ -82,19 +82,29 @@ pub fn profile_keychain_warnings(state: State<'_, AppState>) -> Vec<String> {
     state.profiles.keychain_warnings()
 }
 
-/// Turn the "store passwords in keychain" setting on or off, moving the saved
-/// passwords between `profiles.json` and the OS keychain.
+/// Where saved connection passwords go on this machine.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordStorage {
+    /// Saved in the OS keychain. When false, kept only until Faro closes.
+    keychain: bool,
+    /// Connections whose password an older version left readable in
+    /// `profiles.json`, and that Faro couldn't move to the keychain.
+    exposed: Vec<String>,
+}
+
 #[tauri::command]
-pub async fn set_profile_password_keychain(
-    on: bool,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    state.profiles.set_keychain(on, &state.db).await.map_err(err)?;
-    let value = if on { "true" } else { "false" };
-    state
-        .db
-        .settings_set(crate::profiles::KEYCHAIN_SETTING, value)
-        .map_err(err)
+pub async fn profile_password_storage(state: State<'_, AppState>) -> Result<PasswordStorage, String> {
+    Ok(PasswordStorage {
+        keychain: state.profiles.keychain_enabled(),
+        exposed: state.profiles.exposed().await,
+    })
+}
+
+/// Take the passwords an older version left in `profiles.json` out of it.
+#[tauri::command]
+pub async fn remove_exposed_passwords(state: State<'_, AppState>) -> Result<(), String> {
+    state.profiles.remove_exposed().await.map_err(err)
 }
 
 /// Persist the rail's drag-and-drop order: `ids` is every profile id in the
@@ -2412,9 +2422,7 @@ fn missing_setup(profile: &ConnectionProfile) -> Vec<String> {
             // WordPress and a Dynamics client login keep a key.
             has_secret(&format!("{}:{}", profile.protocol, profile.id))
                 || crate::session::oauth_token_service(&profile.protocol).is_some_and(|service| {
-                    keyring::Entry::new(service, &profile.id)
-                        .and_then(|entry| entry.get_password())
-                        .is_ok()
+                    matches!(crate::credentials::keychain_get(service, &profile.id), Ok(Some(_)))
                 })
         }
     };

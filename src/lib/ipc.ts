@@ -882,9 +882,11 @@ export const ipc = {
   /** Bulk-upsert (the one-time localStorage import). */
   settingsSetAll: (values: Record<string, string>) =>
     invoke<void>("settings_set_all", { values }),
-  /** Move saved connection passwords between profiles.json and the OS keychain. */
-  setProfilePasswordKeychain: (on: boolean) =>
-    invoke<void>("set_profile_password_keychain", { on }),
+  /** Whether saved passwords go to the OS keychain here, and which ones an
+   *  older version left readable in profiles.json. */
+  profilePasswordStorage: () =>
+    invoke<{ keychain: boolean; exposed: string[] }>("profile_password_storage"),
+  removeExposedPasswords: () => invoke<void>("remove_exposed_passwords"),
   /** Profiles whose keychain secret couldn't be read at launch. */
   profileKeychainWarnings: () => invoke<string[]>("profile_keychain_warnings"),
 

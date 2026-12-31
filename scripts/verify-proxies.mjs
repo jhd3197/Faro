@@ -166,8 +166,8 @@ try {
   const onDisk = readFileSync(path.join(FARO_E2E_DATA, "profiles.json"), "utf8");
   const keychain = (await invoke("settings_get_all"))?.storePasswordsInKeychain;
   check(
-    "proxy password kept out of profiles.json in keychain mode",
-    String(keychain) !== "true" || !onDisk.includes("p@ss:word"),
+    "proxy password kept out of profiles.json",
+    !onDisk.includes("p@ss:word"),
     `keychain=${keychain}`
   );
   // Connect without blocking the page on the host-key prompt, accept it, then
