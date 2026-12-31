@@ -259,7 +259,6 @@ export const SETTINGS_REGISTRY: readonly SettingEntry[] = [
 
   // ---- Connections ----
   { key: "defaultPort", section: "connections", label: "Default port", keywords: "ssh sftp 22", kind: "number" },
-  onOff("storePasswordsInKeychain", "connections", "Save passwords in the OS keychain", "credential manager secrets"),
   onOff("restoreLastSession", "connections", "Restore last session", "reconnect startup"),
 
   // ---- Appearance: time ----

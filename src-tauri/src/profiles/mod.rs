@@ -1,41 +1,18 @@
-use crate::credentials;
+use crate::credentials::{self, SecretStore};
 use crate::db::Db;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex;
 
-/// faro.db setting (JSON `"true"`/`"false"`) that keeps saved profile passwords
-/// in the OS keychain instead of `profiles.json`.
+/// faro.db setting (JSON `"true"`/`"false"`): this install keeps saved secrets in
+/// the OS keychain. It used to be a choice, with plain text in `profiles.json`
+/// as the other side. Now Faro only records what it found, so that versions
+/// from before look for the passwords in the right place.
 pub const KEYCHAIN_SETTING: &str = "storePasswordsInKeychain";
-
-/// Whether saved secrets live in the keychain. An explicit setting wins. With
-/// no setting yet, a fresh install (no `profiles.json` in `dir`) starts in the
-/// keychain if one actually works here; an existing install keeps its
-/// plain-text file. The resolved value is written back so the UI and the
-/// backend always read the same answer.
-pub fn resolve_keychain_setting(db: &Db, dir: &std::path::Path) -> bool {
-    resolve_keychain_setting_with(db, dir, credentials::keychain_works)
-}
-
-fn resolve_keychain_setting_with(
-    db: &Db,
-    dir: &std::path::Path,
-    keychain_works: impl FnOnce() -> bool,
-) -> bool {
-    if let Some(v) = db.settings_get(KEYCHAIN_SETTING).ok().flatten() {
-        return v == "true";
-    }
-    // A machine with no usable keychain (headless Linux without Secret
-    // Service) would fail every profile save, so it keeps the file.
-    let on = !dir.join("profiles.json").exists() && keychain_works();
-    let _ = db.settings_set(KEYCHAIN_SETTING, if on { "true" } else { "false" });
-    on
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -83,7 +60,7 @@ pub struct ProxyConfig {
     pub port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
-    // Kept in the keychain (and blanked from profiles.json) in keychain mode.
+    // Kept in the keychain, never in profiles.json.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
 }
@@ -120,7 +97,7 @@ pub struct ProxyCommandConfig {
     /// Access service token, for logins with no browser (CLI, Agent Bridge).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_token_id: Option<String>,
-    // Kept in the keychain (and blanked from profiles.json) in keychain mode.
+    // Kept in the keychain, never in profiles.json.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_token_secret: Option<String>,
     /// The instance (`kind = awsSsm`: `i-…`; `kind = gcpIap`: the VM name).
@@ -352,12 +329,60 @@ fn jump_chain(
     Some(JumpVia::Profile(Box::new(bastion)))
 }
 
-// Plain JSON file in the app data dir. With the keychain setting on, saved
-// passwords and key passphrases live in the OS keychain and are left out of
-// this file.
+/// The secrets a profile carries itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Secrets {
+    /// The saved password or key passphrase.
+    auth: Option<String>,
+    proxy: Option<String>,
+    /// Cloudflare Access service-token secret.
+    token: Option<String>,
+}
+
+impl Secrets {
+    fn of(p: &ConnectionProfile) -> Self {
+        let filled = |v: Option<&str>| v.filter(|v| !v.is_empty()).map(str::to_string);
+        Self {
+            auth: match &p.auth {
+                AuthMethod::Password { password } => filled(Some(password)),
+                AuthMethod::Key { passphrase, .. } => filled(passphrase.as_deref()),
+                _ => None,
+            },
+            proxy: filled(p.proxy.as_ref().and_then(|x| x.password.as_deref())),
+            token: filled(p.proxy_command.as_ref().and_then(|c| c.service_token_secret.as_deref())),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Each secret with the keychain purpose it is stored under.
+    fn by_purpose(&self, p: &ConnectionProfile) -> Vec<(String, &str)> {
+        let mut out = Vec::new();
+        if let (Some(v), Some(purpose)) = (&self.auth, secret_purpose(p)) {
+            out.push((purpose, v.as_str()));
+        }
+        if let Some(v) = &self.proxy {
+            out.push((credentials::profile_proxy_password_purpose(&p.id), v));
+        }
+        if let Some(v) = &self.token {
+            out.push((credentials::profile_cf_token_secret_purpose(&p.id), v));
+        }
+        out
+    }
+}
+
+// JSON file in the app data dir, without the saved secrets: those live in the
+// OS keychain. On a machine that has none they are kept in memory only, until
+// Faro closes.
 pub struct ProfileStore {
     path: PathBuf,
-    keychain: AtomicBool,
+    keychain: bool,
+    /// Secrets an older version wrote to `profiles.json` that couldn't move to
+    /// the keychain, by profile id. They stay in the file until the user says to
+    /// remove them, because it may be the only copy.
+    exposed: std::sync::Mutex<BTreeMap<String, Secrets>>,
     /// Profiles whose keychain secret could not be read at launch, as
     /// `(id, name)`. They run with an empty secret, and nothing is ever written
     /// to or deleted from their keychain entry until the app restarts, so a
@@ -367,74 +392,139 @@ pub struct ProfileStore {
 }
 
 impl ProfileStore {
-    pub fn load_or_create(app: &AppHandle, keychain: bool) -> Result<Self> {
+    pub fn load_or_create(app: &AppHandle, db: &Db) -> Result<Self> {
         let dir = app
             .path()
             .app_data_dir()
             .context("resolving app_data_dir")?;
-        Self::from_dir(&dir, keychain)
+        Self::from_dir(&dir, db)
     }
 
     /// Load (or initialise) the profile store from a known directory. Used by
     /// the CLI binary, which doesn't have a Tauri AppHandle. Resolves to the
     /// same on-disk path the GUI uses — see `default_data_dir`.
-    pub fn from_dir(dir: &std::path::Path, keychain: bool) -> Result<Self> {
+    pub fn from_dir(dir: &std::path::Path, db: &Db) -> Result<Self> {
+        Self::open(dir, db, &credentials::OsKeychain)
+    }
+
+    fn open(dir: &std::path::Path, db: &Db, secrets: &dyn SecretStore) -> Result<Self> {
         std::fs::create_dir_all(dir).ok();
         let path = dir.join("profiles.json");
         // An unparseable file is moved aside rather than read as "no
         // profiles" — otherwise the next save would replace it for good.
         let mut profiles: Vec<ConnectionProfile> = crate::fsutil::read_json_or_quarantine(&path);
+        profiles.iter_mut().for_each(crate::credential_refs::clear_embedded_secret);
+
+        let in_file = profiles.iter().any(|p| !Secrets::of(p).is_empty());
+        let was_on = db.settings_get(KEYCHAIN_SETTING).ok().flatten().as_deref() == Some("true");
+        // Trying the keychain writes to it, so only when the answer matters.
+        let works = if was_on && !in_file { true } else { secrets.works() };
+        let keychain = was_on || works;
+        if keychain != was_on {
+            let _ = db.settings_set(KEYCHAIN_SETTING, "true");
+        }
+
         let mut unresolved = Vec::new();
         if keychain {
             for p in profiles.iter_mut() {
-                if let Some(proxy) = p.proxy.as_mut().filter(|x| x.password.is_none()) {
-                    let purpose = credentials::profile_proxy_password_purpose(&p.id);
-                    match credentials::get_secret(&purpose) {
-                        Ok(v) => proxy.password = v,
-                        Err(e) => {
-                            eprintln!("keychain read failed for profile {} proxy: {e:#}", p.name);
-                            unresolved.push((p.id.clone(), p.name.clone()));
-                        }
-                    }
-                }
-                if let Some(cmd) = p.proxy_command.as_mut().filter(|c| {
-                    c.service_token_id.is_some() && c.service_token_secret.is_none()
-                }) {
-                    let purpose = credentials::profile_cf_token_secret_purpose(&p.id);
-                    match credentials::get_secret(&purpose) {
-                        Ok(v) => cmd.service_token_secret = v,
-                        Err(e) => {
-                            eprintln!("keychain read failed for profile {} Access token: {e:#}", p.name);
-                            unresolved.push((p.id.clone(), p.name.clone()));
-                        }
-                    }
-                }
-                let purpose = match secret_purpose(p) {
-                    Some(purpose) if secret_is_empty(&p.auth) => purpose,
-                    _ => continue,
-                };
-                match credentials::get_secret(&purpose) {
-                    Ok(Some(v)) => set_secret_value(&mut p.auth, v),
-                    Ok(None) => {}
-                    Err(e) => {
-                        eprintln!("keychain read failed for profile {}: {e:#}", p.name);
-                        unresolved.push((p.id.clone(), p.name.clone()));
-                    }
+                // One entry per profile, however many of its secrets failed.
+                if let Err(e) = fill_from_keychain(p, secrets) {
+                    eprintln!("keychain read failed for profile {}: {e:#}", p.name);
+                    unresolved.push((p.id.clone(), p.name.clone()));
                 }
             }
-            // A profile whose proxy and auth secrets both failed is listed once.
-            unresolved.dedup();
         }
-        Ok(Self {
-            path: path.clone(),
-            keychain: AtomicBool::new(keychain),
+
+        let store = Self {
+            path,
+            keychain,
+            exposed: Default::default(),
             unresolved,
-            inner: Arc::new(Mutex::new(profiles)),
-        })
+            inner: Arc::new(Mutex::new(Vec::new())),
+        };
+        if in_file {
+            store.move_out_of_file(&profiles, db, works.then_some(secrets));
+        }
+        Ok(Self { inner: Arc::new(Mutex::new(profiles)), ..store })
+    }
+
+    /// Move secrets that are readable in `profiles.json` to the keychain. A
+    /// secret leaves the file only once the keychain has given it back.
+    fn move_out_of_file(&self, profiles: &[ConnectionProfile], db: &Db, secrets: Option<&dyn SecretStore>) {
+        // The file again: `profiles` also holds what the keychain already had.
+        let on_disk: Vec<ConnectionProfile> = crate::fsutil::read_json_or_quarantine(&self.path);
+        let mut copied = Vec::new();
+        for mut p in on_disk {
+            crate::credential_refs::clear_embedded_secret(&mut p);
+            let found = Secrets::of(&p);
+            if found.is_empty() {
+                continue;
+            }
+            let done = match secrets {
+                Some(keychain) => found.by_purpose(&p).into_iter().try_for_each(|(purpose, value)| {
+                    keychain.set(&purpose, value)?;
+                    db.record_keychain(credentials::SERVICE, &purpose)
+                }),
+                None => Err(anyhow::anyhow!("no keychain on this machine")),
+            };
+            copied.push((p, found, done));
+        }
+        // Read back only after all the writes: on Windows another program using
+        // the keychain at the same moment can undo one.
+        let mut exposed = BTreeMap::new();
+        let mut any_moved = false;
+        for (p, found, done) in copied {
+            let kept = done.and_then(|()| {
+                found.by_purpose(&p).into_iter().try_for_each(|(purpose, value)| {
+                    let stored = secrets.map_or(Ok(None), |keychain| keychain.get(&purpose))?;
+                    anyhow::ensure!(stored.as_deref() == Some(value), "the keychain didn't keep it");
+                    Ok(())
+                })
+            });
+            match kept {
+                Ok(()) => any_moved = true,
+                Err(e) => {
+                    eprintln!("saved secrets of profile {} stay in profiles.json: {e:#}", p.name);
+                    exposed.insert(p.id.clone(), found);
+                }
+            }
+        }
+        *self.exposed.lock().unwrap() = exposed;
+        // Nothing to take out, so don't write over what the app or the CLI,
+        // whichever else is running, may be saving right now.
+        if !any_moved {
+            return;
+        }
+        if let Err(e) = self.write(profiles) {
+            // Nothing left the file, so everything in it is still readable.
+            eprintln!("couldn't take saved secrets out of profiles.json: {e:#}");
+            let on_disk: Vec<ConnectionProfile> = crate::fsutil::read_json_or_quarantine(&self.path);
+            *self.exposed.lock().unwrap() =
+                on_disk.iter().map(|p| (p.id.clone(), Secrets::of(p))).filter(|(_, s)| !s.is_empty()).collect();
+        }
     }
 
     pub fn keychain_enabled(&self) -> bool {
-        self.keychain.load(Ordering::SeqCst)
+        self.keychain
+    }
+
+    /// Names of profiles with a secret an older version left in `profiles.json`.
+    pub async fn exposed(&self) -> Vec<String> {
+        let g = self.inner.lock().await;
+        let exposed = self.exposed.lock().unwrap();
+        g.iter().filter(|p| exposed.contains_key(&p.id)).map(|p| p.name.clone()).collect()
+    }
+
+    /// Take those secrets out of `profiles.json`. They keep working until Faro
+    /// closes.
+    pub async fn remove_exposed(&self) -> Result<()> {
+        let g = self.inner.lock().await;
+        let old = std::mem::take(&mut *self.exposed.lock().unwrap());
+        if let Err(e) = self.write(&g) {
+            *self.exposed.lock().unwrap() = old;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Names of profiles whose saved secret couldn't be read from the keychain.
@@ -445,50 +535,6 @@ impl ProfileStore {
     /// Whether a profile's keychain entry must be left alone on an empty save.
     pub fn is_unresolved(&self, id: &str) -> bool {
         self.unresolved.iter().any(|(uid, _)| uid == id)
-    }
-
-    /// Switch where saved secrets live. Turning it on moves each secret into the
-    /// keychain before the file drops it; turning it off writes them back to the
-    /// file before the keychain entries are removed.
-    pub async fn set_keychain(&self, on: bool, db: &Db) -> Result<()> {
-        let g = self.inner.lock().await;
-        if on {
-            for p in g.iter() {
-                sync_profile_secret(p, db, false)?;
-            }
-            self.keychain.store(true, Ordering::SeqCst);
-            if let Err(e) = self.write(&g) {
-                self.keychain.store(false, Ordering::SeqCst);
-                return Err(e);
-            }
-        } else {
-            // Turning off writes secrets back to the file; a secret that never
-            // loaded would be written back empty and then lost with its entry.
-            if !self.unresolved.is_empty() {
-                anyhow::bail!(
-                    "couldn't read the saved passwords for {} from the keychain at launch; restart Faro with keychain access before turning this off",
-                    self.keychain_warnings().join(", ")
-                );
-            }
-            self.keychain.store(false, Ordering::SeqCst);
-            if let Err(e) = self.write(&g) {
-                self.keychain.store(true, Ordering::SeqCst);
-                return Err(e);
-            }
-            for p in g.iter() {
-                for purpose in all_secret_purposes(&p.id)
-                    .into_iter()
-                    .chain([
-                        credentials::profile_proxy_password_purpose(&p.id),
-                        credentials::profile_cf_token_secret_purpose(&p.id),
-                    ])
-                {
-                    credentials::delete_secret(&purpose);
-                    let _ = db.forget_keychain(credentials::SERVICE, &purpose);
-                }
-            }
-        }
-        Ok(())
     }
 
     pub async fn list(&self) -> Result<Vec<ConnectionProfile>> {
@@ -566,6 +612,10 @@ impl ProfileStore {
 
     pub async fn upsert(&self, profile: ConnectionProfile) -> Result<()> {
         let mut g = self.inner.lock().await;
+        // Callers put the secret in the keychain first, so the file can let go.
+        if self.keychain {
+            self.exposed.lock().unwrap().remove(&profile.id);
+        }
         if let Some(existing) = g.iter_mut().find(|p| p.id == profile.id) {
             *existing = profile;
         } else {
@@ -742,7 +792,7 @@ impl ProfileStore {
     }
 
     fn write(&self, profiles: &[ConnectionProfile]) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(&for_disk(profiles, self.keychain_enabled()))?;
+        let bytes = serde_json::to_vec_pretty(&for_disk(profiles, &self.exposed.lock().unwrap()))?;
         crate::fsutil::write_atomic(&self.path, &bytes)
             .with_context(|| format!("writing {}", self.path.display()))?;
         Ok(())
@@ -851,26 +901,57 @@ fn sync_optional_secret(purpose: &str, value: Option<&str>, db: &Db, keep_unreso
     }
 }
 
-/// What lands in `profiles.json`: with the keychain on, secrets are blanked so
-/// they never reach the file.
-fn for_disk(profiles: &[ConnectionProfile], keychain: bool) -> Vec<ConnectionProfile> {
+/// Fill in the secrets of `p` that the file doesn't have. Goes through all of
+/// them, and reports the first that couldn't be read.
+fn fill_from_keychain(p: &mut ConnectionProfile, secrets: &dyn SecretStore) -> Result<()> {
+    let mut failed = Ok(());
+    let mut read = |purpose: String| match secrets.get(&purpose) {
+        Ok(v) => v,
+        Err(e) => {
+            if failed.is_ok() {
+                failed = Err(e);
+            }
+            None
+        }
+    };
+    if let Some(proxy) = p.proxy.as_mut().filter(|x| x.password.is_none()) {
+        proxy.password = read(credentials::profile_proxy_password_purpose(&p.id));
+    }
+    if let Some(cmd) = p.proxy_command.as_mut().filter(|c| c.service_token_id.is_some() && c.service_token_secret.is_none()) {
+        cmd.service_token_secret = read(credentials::profile_cf_token_secret_purpose(&p.id));
+    }
+    if let Some(purpose) = secret_purpose(p).filter(|_| secret_is_empty(&p.auth)) {
+        if let Some(v) = read(purpose) {
+            set_secret_value(&mut p.auth, v);
+        }
+    }
+    failed
+}
+
+/// What lands in `profiles.json`: everything but the secrets. The exception is
+/// a secret an older version left there that has nowhere else to go
+/// (`exposed`), for as long as it hasn't changed.
+fn for_disk(profiles: &[ConnectionProfile], exposed: &BTreeMap<String, Secrets>) -> Vec<ConnectionProfile> {
+    let nothing = Secrets::default();
     profiles
         .iter()
         .cloned()
         .map(|mut p| {
             crate::credential_refs::clear_embedded_secret(&mut p);
-            if keychain {
-                match &mut p.auth {
-                    AuthMethod::Password { password } => password.clear(),
-                    AuthMethod::Key { passphrase, .. } => *passphrase = None,
-                    _ => {}
-                }
-                if let Some(proxy) = p.proxy.as_mut() {
-                    proxy.password = None;
-                }
-                if let Some(cmd) = p.proxy_command.as_mut() {
-                    cmd.service_token_secret = None;
-                }
+            let now = Secrets::of(&p);
+            let old = exposed.get(&p.id).unwrap_or(&nothing);
+            let keep = |now: Option<String>, old: &Option<String>| now.filter(|v| old.as_ref() == Some(v));
+            let auth = keep(now.auth, &old.auth);
+            match &mut p.auth {
+                AuthMethod::Password { password } => *password = auth.unwrap_or_default(),
+                AuthMethod::Key { passphrase, .. } => *passphrase = auth,
+                _ => {}
+            }
+            if let Some(proxy) = p.proxy.as_mut() {
+                proxy.password = keep(now.proxy, &old.proxy);
+            }
+            if let Some(cmd) = p.proxy_command.as_mut() {
+                cmd.service_token_secret = keep(now.token, &old.token);
             }
             p
         })
@@ -1023,7 +1104,7 @@ mod tests {
     #[tokio::test]
     async fn organization_undo_preserves_profile_edits_and_refuses_stale_state() {
         let dir = std::env::temp_dir().join(format!("faro-organization-{}", uuid::Uuid::new_v4()));
-        let store = ProfileStore::from_dir(&dir, false).unwrap();
+        let store = bare_store(&dir);
         let mut p = profile(serde_json::json!({"kind": "agent"}));
         store.upsert(p.clone()).await.unwrap();
         let after = Organization { id: p.id.clone(), group: Some("Production".into()), sort_order: Some(1) };
@@ -1036,7 +1117,7 @@ mod tests {
         assert_eq!(restored.notes.as_deref(), Some("Updated runbook"));
         assert_eq!(restored.group, None);
         assert!(store.organize(&change.before, Some(&change.after)).await.is_err());
-        assert_eq!(ProfileStore::from_dir(&dir, false).unwrap().get(&p.id).await.unwrap().unwrap().notes, restored.notes);
+        assert_eq!(bare_store(&dir).get(&p.id).await.unwrap().unwrap().notes, restored.notes);
         std::fs::remove_file(dir.join("profiles.json")).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
@@ -1045,7 +1126,7 @@ mod tests {
     /// ungrouped, and group gateways as (group, id).
     async fn grouped(servers: &[(&str, &str)], gateways: &[(&str, &str)]) -> (ProfileStore, PathBuf) {
         let dir = std::env::temp_dir().join(format!("faro-groups-{}", uuid::Uuid::new_v4()));
-        let store = ProfileStore::from_dir(&dir, false).unwrap();
+        let store = bare_store(&dir);
         for (id, group) in servers {
             let mut p = ssh(id, None);
             p.group = Some(group.to_string()).filter(|g| !g.is_empty());
@@ -1088,7 +1169,7 @@ mod tests {
 
         let change = store.rename_group("Acme", " Globex ").await.unwrap();
         assert_eq!(layout(&store).await, renamed);
-        assert_eq!(layout(&ProfileStore::from_dir(&dir, false).unwrap()).await, renamed, "after a restart");
+        assert_eq!(layout(&bare_store(&dir)).await, renamed, "after a restart");
         undo(&store, &change).await.unwrap();
         assert_eq!(layout(&store).await, original);
 
@@ -1286,7 +1367,7 @@ mod tests {
         let change = store.rename_group("Acme", "Globex").await.unwrap();
         let renamed = ["Acme2: Some(true) None", "Globex/Archive: None Some(3)", "Globex/Production: Some(true) None"];
         assert_eq!(marks(&store), renamed);
-        assert_eq!(marks(&ProfileStore::from_dir(&dir, false).unwrap()), renamed, "after a restart");
+        assert_eq!(marks(&bare_store(&dir)), renamed, "after a restart");
         undo(&store, &change).await.unwrap();
         assert_eq!(marks(&store), original);
 
@@ -1443,65 +1524,179 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn keychain_mode_keeps_password_out_of_file() {
-        let profiles = [profile(serde_json::json!({ "kind": "password", "password": "hunter2" }))];
-        let on = serde_json::to_string(&for_disk(&profiles, true)).unwrap();
-        assert!(!on.contains("hunter2"));
-        let off = serde_json::to_string(&for_disk(&profiles, false)).unwrap();
-        assert!(off.contains("hunter2"));
-        // The in-memory profile is untouched either way.
-        assert!(matches!(&profiles[0].auth, AuthMethod::Password { password } if password == "hunter2"));
+    /// A keychain in memory. `refuses` names a secret it won't take.
+    struct TestKeychain {
+        works: bool,
+        refuses: &'static str,
+        entries: std::sync::Mutex<BTreeMap<String, String>>,
     }
 
-    #[test]
-    fn keychain_mode_keeps_key_passphrase_out_of_file() {
-        let profiles = [profile(serde_json::json!({
-            "kind": "key", "path": "~/.ssh/id_ed25519", "passphrase": "s3cret"
-        }))];
-        let on = serde_json::to_string(&for_disk(&profiles, true)).unwrap();
-        assert!(!on.contains("s3cret"));
-        assert!(on.contains("id_ed25519"));
-        let off = serde_json::to_string(&for_disk(&profiles, false)).unwrap();
-        assert!(off.contains("s3cret"));
+    impl TestKeychain {
+        fn new(works: bool) -> Self {
+            Self { works, refuses: "-", entries: Default::default() }
+        }
     }
 
-    #[test]
-    fn keychain_mode_keeps_proxy_password_out_of_file() {
-        let mut p = profile(serde_json::json!({ "kind": "agent" }));
-        p.proxy = Some(ProxyConfig {
+    impl SecretStore for TestKeychain {
+        fn get(&self, purpose: &str) -> Result<Option<String>> {
+            anyhow::ensure!(self.works, "locked");
+            Ok(self.entries.lock().unwrap().get(purpose).cloned())
+        }
+        fn set(&self, purpose: &str, value: &str) -> Result<()> {
+            anyhow::ensure!(self.works && value != self.refuses, "refused");
+            self.entries.lock().unwrap().insert(purpose.into(), value.into());
+            Ok(())
+        }
+        fn works(&self) -> bool {
+            self.works
+        }
+    }
+
+    fn bare_store(dir: &std::path::Path) -> ProfileStore {
+        ProfileStore::open(dir, &Db::open_in_memory().unwrap(), &TestKeychain::new(false)).unwrap()
+    }
+
+    const OLD_SECRETS: [&str; 4] = ["old-password", "old-passphrase", "old-proxy-pw", "old-cf-secret"];
+
+    /// Two connections as a version that kept secrets in the file wrote them.
+    fn old_install(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("faro-secrets-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = profile(serde_json::json!({ "kind": "password", "password": OLD_SECRETS[0] }));
+        a.id = "a".into();
+        a.name = "Web".into();
+        a.proxy = Some(ProxyConfig {
             kind: ProxyKind::Socks5,
             host: "proxy.test".into(),
             port: 1080,
             username: Some("u".into()),
-            password: Some("proxy-pw".into()),
+            password: Some(OLD_SECRETS[2].into()),
         });
-        let on = serde_json::to_string(&for_disk(&[p.clone()], true)).unwrap();
-        assert!(!on.contains("proxy-pw") && on.contains("proxy.test"));
-        let off = serde_json::to_string(&for_disk(&[p], false)).unwrap();
-        assert!(off.contains("proxy-pw") && off.contains(r#""kind":"socks5""#));
-    }
-
-    #[test]
-    fn keychain_mode_keeps_access_token_secret_out_of_file() {
-        let mut p = profile(serde_json::json!({ "kind": "agent" }));
-        p.proxy_command = Some(ProxyCommandConfig {
+        let mut b = profile(serde_json::json!({ "kind": "key", "path": "~/.ssh/id_ed25519", "passphrase": OLD_SECRETS[1] }));
+        b.id = "b".into();
+        b.name = "Db".into();
+        b.proxy_command = Some(ProxyCommandConfig {
             kind: ProxyCommandKind::Cloudflare,
             command: String::new(),
             hostname: Some("ssh.example.com".into()),
             service_token_id: Some("tok.access".into()),
-            service_token_secret: Some("cf-secret".into()),
+            service_token_secret: Some(OLD_SECRETS[3].into()),
             target: None,
             cli_account: None,
             region: None,
             project: None,
         });
-        let on = serde_json::to_string(&for_disk(&[p.clone()], true)).unwrap();
-        assert!(!on.contains("cf-secret"), "{on}");
-        // The id stays: it's what tells the loader to fetch the secret.
-        assert!(on.contains("tok.access") && on.contains("ssh.example.com"));
-        let off = serde_json::to_string(&for_disk(&[p], false)).unwrap();
-        assert!(off.contains("cf-secret"));
+        std::fs::write(dir.join("profiles.json"), serde_json::to_vec_pretty(&[a, b]).unwrap()).unwrap();
+        dir
+    }
+
+    /// Which of the old secrets can be read in the file.
+    fn readable(dir: &std::path::Path) -> Vec<&'static str> {
+        let file = std::fs::read_to_string(dir.join("profiles.json")).unwrap();
+        OLD_SECRETS.into_iter().filter(|s| file.contains(s)).collect()
+    }
+
+    async fn loaded(store: &ProfileStore) -> Vec<Secrets> {
+        store.list().await.unwrap().iter().map(Secrets::of).collect()
+    }
+
+    fn old_secrets() -> Vec<Secrets> {
+        let some = |i: usize| Some(OLD_SECRETS[i].to_string());
+        vec![
+            Secrets { auth: some(0), proxy: some(2), token: None },
+            Secrets { auth: some(1), proxy: None, token: some(3) },
+        ]
+    }
+
+    #[tokio::test]
+    async fn old_plain_text_secrets_move_to_the_keychain() {
+        // Never asked, turned off by hand, and on but restored from an old backup.
+        for setting in [None, Some("false"), Some("true")] {
+            let dir = old_install("move");
+            let db = Db::open_in_memory().unwrap();
+            if let Some(v) = setting {
+                db.settings_set(KEYCHAIN_SETTING, v).unwrap();
+            }
+            let keychain = TestKeychain::new(true);
+            let store = ProfileStore::open(&dir, &db, &keychain).unwrap();
+            assert!(readable(&dir).is_empty(), "{setting:?}: {:?}", readable(&dir));
+            assert_eq!(loaded(&store).await, old_secrets());
+            assert!(store.keychain_enabled() && store.exposed().await.is_empty());
+            // Backups find them, and versions from before look in the keychain.
+            assert_eq!(db.list_keychain().unwrap().len(), 4);
+            assert_eq!(db.settings_get(KEYCHAIN_SETTING).unwrap().as_deref(), Some("true"));
+            // What isn't secret stays, and a restart finds everything again.
+            assert!(std::fs::read_to_string(dir.join("profiles.json")).unwrap().contains("tok.access"));
+            assert_eq!(loaded(&ProfileStore::open(&dir, &db, &keychain).unwrap()).await, old_secrets());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_secret_the_keychain_refuses_stays_until_removed() {
+        let dir = old_install("refuse");
+        let db = Db::open_in_memory().unwrap();
+        let keychain = TestKeychain { refuses: OLD_SECRETS[1], ..TestKeychain::new(true) };
+        let store = ProfileStore::open(&dir, &db, &keychain).unwrap();
+        assert_eq!(readable(&dir), [OLD_SECRETS[1], OLD_SECRETS[3]]);
+        assert_eq!(store.exposed().await, ["Db"]);
+        assert_eq!(loaded(&store).await, old_secrets());
+
+        // Saving it again goes through the keychain first, which settles it.
+        let p = store.get("b").await.unwrap().unwrap();
+        store.upsert(p).await.unwrap();
+        assert!(readable(&dir).is_empty() && store.exposed().await.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_keychain_secrets_last_until_faro_closes() {
+        let dir = std::env::temp_dir().join(format!("faro-secrets-none-{}", uuid::Uuid::new_v4()));
+        let store = bare_store(&dir);
+        assert!(!store.keychain_enabled());
+        store.upsert(profile(serde_json::json!({ "kind": "password", "password": OLD_SECRETS[0] }))).await.unwrap();
+        assert!(readable(&dir).is_empty());
+        assert_eq!(loaded(&store).await[0].auth.as_deref(), Some(OLD_SECRETS[0]));
+        assert!(loaded(&bare_store(&dir)).await[0].is_empty(), "after a restart");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_keychain_old_secrets_wait_for_the_user() {
+        let dir = old_install("wait");
+        let store = bare_store(&dir);
+        assert_eq!(store.exposed().await, ["Web", "Db"]);
+        assert_eq!(loaded(&store).await, old_secrets());
+
+        // Other saves must not lose the only copy, nor write a new password.
+        store.reorder(&["b".into(), "a".into()]).await.unwrap();
+        assert_eq!(readable(&dir), OLD_SECRETS);
+        let mut web = store.get("a").await.unwrap().unwrap();
+        web.auth = AuthMethod::Password { password: "typed-later".into() };
+        store.upsert(web).await.unwrap();
+        assert!(!readable(&dir).contains(&OLD_SECRETS[0]));
+        assert!(!std::fs::read_to_string(dir.join("profiles.json")).unwrap().contains("typed-later"));
+        assert_eq!(bare_store(&dir).exposed().await, ["Web", "Db"], "the proxy password is still there");
+
+        store.remove_exposed().await.unwrap();
+        assert!(readable(&dir).is_empty() && store.exposed().await.is_empty());
+        assert_eq!(loaded(&store).await[0].auth.as_deref(), Some("typed-later"), "still works until Faro closes");
+        assert!(bare_store(&dir).exposed().await.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_keychain_is_reported_and_left_alone() {
+        let dir = old_install("locked");
+        let db = Db::open_in_memory().unwrap();
+        let mut keychain = TestKeychain::new(true);
+        ProfileStore::open(&dir, &db, &keychain).unwrap();
+        keychain.works = false;
+        let store = ProfileStore::open(&dir, &db, &keychain).unwrap();
+        assert_eq!(store.keychain_warnings(), ["Web", "Db"]);
+        assert!(store.is_unresolved("a") && store.keychain_enabled());
+        assert_eq!(keychain.entries.lock().unwrap().len(), 4);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn ssh(id: &str, jump: Option<&str>) -> ConnectionProfile {
@@ -1518,7 +1713,7 @@ mod tests {
         assert!(p.default_local_path.is_none());
         assert!(serde_json::to_value(&p).unwrap().get("defaultLocalPath").is_none());
         p.default_local_path = Some(r"C:\Users\Juan\Project files".into());
-        let saved = serde_json::to_value(for_disk(&[p.clone()], false)).unwrap();
+        let saved = serde_json::to_value(for_disk(&[p.clone()], &BTreeMap::new())).unwrap();
         let loaded: Vec<ConnectionProfile> = serde_json::from_value(saved).unwrap();
         assert_eq!(loaded[0].default_local_path, p.default_local_path);
     }
@@ -1570,38 +1765,6 @@ mod tests {
     }
 
     #[test]
-    fn keychain_default_depends_on_install_age() {
-        let base = std::env::temp_dir().join(format!("faro-kc-default-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let db = Db::open_in_memory().unwrap();
-
-        // Fresh install: no profiles.json yet, so keychain by default, and recorded.
-        assert!(resolve_keychain_setting_with(&db, &base, || true));
-        assert_eq!(db.settings_get(KEYCHAIN_SETTING).unwrap().as_deref(), Some("true"));
-
-        // Fresh install on a machine with no usable keychain keeps the file.
-        let no_kc_db = Db::open_in_memory().unwrap();
-        assert!(!resolve_keychain_setting_with(&no_kc_db, &base, || false));
-        assert_eq!(no_kc_db.settings_get(KEYCHAIN_SETTING).unwrap().as_deref(), Some("false"));
-
-        // Existing install without a setting row keeps plain text, and the
-        // keychain isn't even probed.
-        let old_db = Db::open_in_memory().unwrap();
-        std::fs::write(base.join("profiles.json"), "[]").unwrap();
-        assert!(!resolve_keychain_setting_with(&old_db, &base, || panic!("probed")));
-        assert_eq!(old_db.settings_get(KEYCHAIN_SETTING).unwrap().as_deref(), Some("false"));
-
-        // An explicit setting always wins over the install-age default.
-        let off_db = Db::open_in_memory().unwrap();
-        off_db.settings_set(KEYCHAIN_SETTING, "false").unwrap();
-        let _ = std::fs::remove_file(base.join("profiles.json"));
-        assert!(!resolve_keychain_setting_with(&off_db, &base, || panic!("probed")));
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
     fn secret_purpose_covers_password_and_passphrase() {
         let pw = profile(serde_json::json!({ "kind": "password", "password": "" }));
         assert_eq!(secret_purpose(&pw).as_deref(), Some("profile-password:p1"));
@@ -1611,48 +1774,27 @@ mod tests {
         assert_eq!(secret_purpose(&agent), None);
     }
 
-    fn keychain_test_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("faro-kc-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// Toggling moves secrets file -> keychain -> file, and a relaunch in
-    /// keychain mode loads them back. Run with
+    /// The same move with this machine's real keychain. Run with
     /// `cargo test -p faro --lib profiles -- --ignored`.
     #[tokio::test]
     #[ignore = "touches the OS keychain"]
-    async fn keychain_toggle_moves_secrets_both_ways() {
-        let dir = keychain_test_dir("toggle");
-        let db = Db::open_in_memory().unwrap();
-        let mut pw = profile(serde_json::json!({ "kind": "password", "password": "pw-test-1" }));
-        pw.id = format!("kc-test-pw-{}", std::process::id());
-        let mut key = profile(serde_json::json!({
-            "kind": "key", "path": "k", "passphrase": "pp-test-1"
-        }));
-        key.id = format!("kc-test-key-{}", std::process::id());
+    async fn old_secrets_move_to_the_real_keychain() {
+        let dir = old_install("real");
         let file = dir.join("profiles.json");
-        std::fs::write(&file, serde_json::to_vec(&[&pw, &key]).unwrap()).unwrap();
-        let on_disk = || std::fs::read_to_string(&file).unwrap();
-        let stored = |p: &ConnectionProfile| credentials::get_secret(&secret_purpose(p).unwrap()).unwrap();
+        let ids = [format!("kc-test-a-{}", std::process::id()), format!("kc-test-b-{}", std::process::id())];
+        let mut old: Vec<ConnectionProfile> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        old.iter_mut().zip(&ids).for_each(|(p, id)| p.id = id.clone());
+        std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
 
-        let store = ProfileStore::from_dir(&dir, false).unwrap();
-        store.set_keychain(true, &db).await.unwrap();
-        assert!(!on_disk().contains("pw-test-1") && !on_disk().contains("pp-test-1"));
-        assert_eq!(stored(&pw).as_deref(), Some("pw-test-1"));
-        assert_eq!(stored(&key).as_deref(), Some("pp-test-1"));
-
-        let relaunched = ProfileStore::from_dir(&dir, true).unwrap();
-        let loaded = relaunched.list().await.unwrap();
-        assert!(matches!(&loaded[0].auth, AuthMethod::Password { password } if password == "pw-test-1"));
-        assert!(matches!(&loaded[1].auth, AuthMethod::Key { passphrase: Some(p), .. } if p == "pp-test-1"));
-        assert!(relaunched.keychain_warnings().is_empty());
-
-        relaunched.set_keychain(false, &db).await.unwrap();
-        assert!(on_disk().contains("pw-test-1") && on_disk().contains("pp-test-1"));
-        assert_eq!(stored(&pw), None);
-        assert_eq!(stored(&key), None);
+        let db = Db::open_in_memory().unwrap();
+        let store = ProfileStore::from_dir(&dir, &db).unwrap();
+        let (left, first) = (readable(&dir), loaded(&store).await);
+        let again = loaded(&ProfileStore::from_dir(&dir, &db).unwrap()).await;
+        for (_, purpose) in db.list_keychain().unwrap() {
+            credentials::delete_secret(&purpose);
+        }
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!((first, again), (old_secrets(), old_secrets()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
