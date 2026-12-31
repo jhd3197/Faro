@@ -105,6 +105,7 @@ export const SETTINGS_REGISTRY: readonly SettingEntry[] = [
       { value: "overwrite", label: "Overwrite" },
       { value: "skip", label: "Skip" },
       { value: "rename", label: "Keep both" },
+      { value: "update", label: "Only changed" },
     ],
   },
   onOff("promptOnOverwrite", "transfers", "Ask before overwriting", "confirm prompt conflict"),

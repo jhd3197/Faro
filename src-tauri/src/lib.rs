@@ -228,6 +228,7 @@ pub fn run() {
                         Ok(path) => tracing::info!("logging to {}", path.display()),
                         Err(e) => tracing::warn!("couldn't open the log file: {e}"),
                     }
+                    transfer::unchanged::set_dir(&dir);
                     oauth::set_fallback_dir(dir);
                 }
                 Err(e) => tracing::warn!("no app data dir for the log file: {e}"),

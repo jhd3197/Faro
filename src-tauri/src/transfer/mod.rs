@@ -25,6 +25,7 @@ mod retry;
 mod sources;
 mod speed;
 pub(crate) mod tarstream;
+pub mod unchanged;
 mod verify;
 pub mod manifest;
 
@@ -39,6 +40,9 @@ pub enum OverwritePolicy {
     Overwrite,
     Skip,
     Rename,
+    /// Overwrite only what differs: a file whose content is already on the
+    /// server is skipped (see [`unchanged`]). Downloads treat it as Overwrite.
+    Update,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -842,7 +846,8 @@ impl TransferManager {
         let Session::Ssh(ssh) = &**session else {
             return None;
         };
-        if policy == OverwritePolicy::Rename {
+        // Tar can't tell which files are unchanged, so "update" goes per file.
+        if matches!(policy, OverwritePolicy::Rename | OverwritePolicy::Update) {
             return None;
         }
         let support = self.tar_support_for(ssh).await?;
@@ -1972,7 +1977,7 @@ impl TransferManager {
         // free one at rename time; Overwrite only replaces the existing file
         // once the new one is complete.
         let (final_path, skip) = match policy {
-            OverwritePolicy::Overwrite => (initial, false),
+            OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial, false),
             OverwritePolicy::Skip => {
                 let exists = initial.exists();
                 (initial, exists)
@@ -2062,7 +2067,12 @@ impl TransferManager {
         // message and audit line, and the mixed form trips path comparisons.
         let initial_remote = join_remote(&remote_dir, &basename(&local_path));
 
-        let (final_remote, skip) = remote_resolve(&session, &initial_remote, policy).await?;
+        let (final_remote, skip) = if policy == OverwritePolicy::Update {
+            let same = unchanged::is_unchanged(&session, &initial_remote, &local, size).await;
+            (initial_remote.clone(), same)
+        } else {
+            remote_resolve(&session, &initial_remote, policy).await?
+        };
 
         let id = Uuid::new_v4().to_string();
         let transfer = Transfer {
@@ -4092,7 +4102,7 @@ async fn remote_resolve(
             let cell = ssh.ensure_sftp().await?;
             let sftp = cell.lock().await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => {
                     let exists = sftp_exists(&sftp, initial_remote).await?;
                     (initial_remote.to_string(), exists)
@@ -4104,10 +4114,10 @@ async fn remote_resolve(
             })
         }
         Session::Ftp(ftp) => {
-            if policy == OverwritePolicy::Overwrite { return Ok((initial_remote.to_string(), false)); }
+            if matches!(policy, OverwritePolicy::Overwrite | OverwritePolicy::Update) { return Ok((initial_remote.to_string(), false)); }
             let exists = ftp_exists(ftp, initial_remote).await?;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4125,7 +4135,7 @@ async fn remote_resolve(
         Session::Object(obj) => {
             let key = initial_remote.trim_start_matches('/').to_string();
             let probe = object_store::path::Path::parse(key.as_str())?;
-            if matches!(policy, OverwritePolicy::Overwrite) {
+            if matches!(policy, OverwritePolicy::Overwrite | OverwritePolicy::Update) {
                 return Ok((initial_remote.to_string(), false));
             }
             let exists = match obj.store.head(&probe).await {
@@ -4134,7 +4144,7 @@ async fn remote_resolve(
                 Err(e) => return Err(e.into()),
             };
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4156,7 +4166,7 @@ async fn remote_resolve(
         Session::Webdav(dav) => {
             let (_, exists) = webdav_head(dav, initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4181,7 +4191,7 @@ async fn remote_resolve(
             let dbx_path = crate::remotefs::dropbox::dropbox_api_path(initial_remote);
             let exists = dbx.exists(&dbx_path).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4201,7 +4211,7 @@ async fn remote_resolve(
         Session::OneDrive(od) => {
             let exists = od.exists(&crate::remotefs::onedrive::item_ref(initial_remote)).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4223,7 +4233,7 @@ async fn remote_resolve(
         Session::GDrive(gd) => {
             let exists = gd.exists(initial_remote).await?;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4241,7 +4251,7 @@ async fn remote_resolve(
         Session::Box(bx) => {
             let exists = bx.exists(initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4260,7 +4270,7 @@ async fn remote_resolve(
         Session::Shopify(sh) => {
             let exists = crate::remotefs::shopify::asset_exists(sh, initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4279,7 +4289,7 @@ async fn remote_resolve(
         Session::HubSpot(hs) => {
             let exists = crate::remotefs::hubspot::file_exists(hs, initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4298,7 +4308,7 @@ async fn remote_resolve(
         Session::Dynamics(dynm) => {
             let exists = crate::remotefs::dynamics::file_exists(dynm, initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4317,7 +4327,7 @@ async fn remote_resolve(
         Session::WordPress(wp) => {
             let exists = crate::remotefs::wordpress::file_exists(wp, initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4336,7 +4346,7 @@ async fn remote_resolve(
         Session::Agent(agent) => {
             let (_, exists) = agent_stat(agent, initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4563,6 +4573,7 @@ async fn dispatch_upload(
     }
     let checksum = mgr.verify_upload(id, session, local, final_remote).await?;
     mgr.update(id, |t| t.verified = Some(if checksum { UploadCheck::Checksum } else { UploadCheck::Size })).await;
+    unchanged::remember(session, final_remote, local, expected).await;
     Ok(n)
 }
 

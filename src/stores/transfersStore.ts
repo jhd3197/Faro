@@ -194,7 +194,9 @@ async function runBatch(
 
   // "Don't ask" mode (the user ticked "remember" before, or turned prompts off
   // in Settings): apply the saved default silently — the original behaviour.
-  if (!settings.promptOnOverwrite) {
+  // "Only changed" decides per file on the backend (identical content is
+  // skipped), so there is nothing to ask about either.
+  if (!settings.promptOnOverwrite || defaultPolicy === "update") {
     for (const item of items) await launch(item, defaultPolicy);
     return outcome;
   }
@@ -218,7 +220,7 @@ async function runBatch(
     const item = items[i];
     const name = baseName(item.path);
     const hit = existing.get(name);
-    let policy = defaultPolicy;
+    let policy: OverwritePolicy = defaultPolicy;
 
     if (hit || unchecked) {
       const decision: ConflictDecision =

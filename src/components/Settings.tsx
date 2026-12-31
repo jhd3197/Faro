@@ -496,6 +496,7 @@ export function Settings({ onClose }: Props) {
                     {s.overwritePolicy === "overwrite" && "Overwrite replaces the file in place."}
                     {s.overwritePolicy === "skip" && "Skip leaves the file alone."}
                     {s.overwritePolicy === "rename" && "Rename adds _1, _2, … until a name is free."}
+                    {s.overwritePolicy === "update" && "Only changed uploads what differs and skips files already identical on the server, never asking. Downloads overwrite."}
                   </>
                 }
               >
@@ -507,6 +508,7 @@ export function Settings({ onClose }: Props) {
                     { value: "overwrite", label: "Overwrite" },
                     { value: "skip", label: "Skip" },
                     { value: "rename", label: "Rename" },
+                    { value: "update", label: "Only changed" },
                   ]}
                 />
               </Row>
