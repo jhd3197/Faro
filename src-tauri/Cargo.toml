@@ -153,7 +153,7 @@ trash = "5"
 # no dbus/secret-service build dependency.
 # Linux: keyutils alone is cleared on reboot; the persistent combo also writes
 # to Secret Service (GNOME Keyring / KWallet) so saved secrets survive.
-keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native-sync-persistent", "crypto-rust"] }
+keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native-sync-persistent"] }
 
 # Encrypted backup/restore container (Plan 12 Phase 4): an Argon2id-derived key
 # over a user password, AES-256-GCM over a gzipped archive of profiles + faro.db
@@ -192,6 +192,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    # Checking faro-cli without Windows error popups (proc.rs).
+    "Win32_System_Diagnostics_Debug",
 ] }
 # cloud-filter drives the hard part (connect + placeholders + hydration
 # callbacks over cldapi). The `windows` crate (same 0.58 cloud-filter pulls) is
@@ -213,6 +215,10 @@ libc = "0.2"
 # libssl.so.3 — Ubuntu 26.10 ships OpenSSL 4 only (#97).
 [target.'cfg(target_os = "linux")'.dependencies]
 openssl = { version = "0.10", features = ["vendored"] }
+# Encrypts what keyring sends to Secret Service. Set here, not through keyring's
+# own `crypto-rust`: that also locks its unused async client and an old zbus
+# with open RustSec advisories.
+dbus-secret-service = { version = "4", features = ["crypto-rust"] }
 
 [dev-dependencies]
 # Paused-clock tokio tests for the transfer token bucket (Plan 17).
