@@ -4,7 +4,7 @@ import type { UiLanguage } from "@/lib/i18n";
 import type { RailSort } from "@/lib/railOps";
 import { DEFAULT_HIGHLIGHT_RULES, type HighlightRule } from "@/lib/terminalHighlight";
 
-export type OverwritePolicy = "overwrite" | "skip" | "rename";
+export type OverwritePolicy = "overwrite" | "skip" | "rename" | "update";
 export type SortField = "name" | "size" | "modified";
 export type SortDirection = "asc" | "desc";
 export type PaneViewMode = "list" | "details" | "grid";

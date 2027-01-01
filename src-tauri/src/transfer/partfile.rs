@@ -460,7 +460,7 @@ pub async fn place(
 ) -> Result<Placed> {
     use super::OverwritePolicy;
     let dest = match policy {
-        OverwritePolicy::Overwrite => target.to_path_buf(),
+        OverwritePolicy::Overwrite | OverwritePolicy::Update => target.to_path_buf(),
         OverwritePolicy::Skip if target.exists() => {
             let _ = tokio::fs::remove_file(part).await;
             return Ok(Placed::Skipped);

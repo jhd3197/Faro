@@ -274,6 +274,7 @@ async fn upload(mgr: &Arc<TransferManager>, session: &Arc<Session>, local: &Path
         session: Arc::clone(session),
         local: local.into(),
         final_remote: remote.into(),
+        only_changed: false,
     };
     run(mgr, t, job).await
 }
@@ -1316,4 +1317,52 @@ async fn live_tar_folder_round_trip_and_skip() {
     assert!(matches!(t.status, TransferStatus::Error), "a missing folder fails: {:?}", t.status);
 
     let _ = ssh.exec(&format!("rm -rf '{remote_parent}'")).await;
+}
+
+/// "Only changed" against every server given: also set
+/// `FARO_LIVE_WEBDAV=http://host:port:user:password`.
+#[tokio::test]
+#[ignore]
+async fn live_only_changed_uploads() {
+    let mut sessions = vec![("sftp", "/home/faro", sftp_session().await), ("ftp", "/home/faro", ftp_session().await)];
+    sessions.push(("s3", "", object_session("FARO_LIVE_S3").await));
+    if let Some(v) = env("FARO_LIVE_WEBDAV") {
+        let mut p = profile("webdav", "", 0, &v[1], &v[2]);
+        p.endpoint = Some(v[0].clone());
+        let dav = crate::session::webdav::webdav_connect(&p).await.expect("webdav connect");
+        sessions.push(("webdav", "", Some(Arc::new(Session::Webdav(Arc::new(dav))))));
+    }
+    let dir = scratch("only-changed");
+    let (file, edited) = (dir.join("it's a.js"), dir.join("edited.js"));
+    for (name, root, session) in sessions {
+        let Some(session) = session else { continue };
+        let remote = format!("{root}/only-{}'s.js", Uuid::new_v4().simple());
+        std::fs::write(&edited, b"v=9").unwrap();
+        for (what, local, server, want) in [
+            ("new", "v=1", None, TransferStatus::Done),
+            ("same", "v=1", None, TransferStatus::Skipped),
+            ("edited on the server", "v=1", Some(&edited), TransferStatus::Done),
+            ("same again", "v=1", None, TransferStatus::Skipped),
+            ("changed here", "v=2", None, TransferStatus::Done),
+            ("same after the change", "v=2", None, TransferStatus::Skipped),
+        ] {
+            std::fs::write(&file, local).unwrap();
+            if let Some(edited) = server {
+                // Past the one second a modified time can't see.
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                crate::editor::upload_from(&session, &edited.to_string_lossy(), &remote).await.unwrap();
+            }
+            let t = row(&Uuid::new_v4().to_string(), TransferKind::Upload, &file.to_string_lossy(), &remote, 3);
+            let job = RetryInfo::Upload {
+                session: Arc::clone(&session),
+                local: file.clone(),
+                final_remote: remote.clone(),
+                only_changed: true,
+            };
+            let (t, _, _) = run(&Arc::new(TransferManager::new()), t, job).await;
+            assert_eq!(t.status, want, "{name}: {what}: {:?}", t.error);
+        }
+        println!("{name}: ok");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

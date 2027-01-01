@@ -489,13 +489,14 @@ export function Settings({ onClose }: Props) {
             <Group title="Conflicts">
               <Row
                 label="If the file exists"
-                keywords="overwrite skip rename destination"
+                keywords="overwrite skip rename only changed identical destination"
                 help={
                   <>
                     Used after “apply to all”, or for every transfer when the prompt is off.{" "}
                     {s.overwritePolicy === "overwrite" && "Overwrite replaces the file in place."}
                     {s.overwritePolicy === "skip" && "Skip leaves the file alone."}
                     {s.overwritePolicy === "rename" && "Rename adds _1, _2, … until a name is free."}
+                    {s.overwritePolicy === "update" && "Only changed skips uploads the server already has, without asking. Cloud services such as Dropbox can't be compared, so they get every file. Downloads overwrite."}
                   </>
                 }
               >
@@ -507,6 +508,7 @@ export function Settings({ onClose }: Props) {
                     { value: "overwrite", label: "Overwrite" },
                     { value: "skip", label: "Skip" },
                     { value: "rename", label: "Rename" },
+                    { value: "update", label: "Only changed" },
                   ]}
                 />
               </Row>

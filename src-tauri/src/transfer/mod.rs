@@ -25,6 +25,7 @@ mod retry;
 mod sources;
 mod speed;
 pub(crate) mod tarstream;
+pub mod unchanged;
 mod verify;
 pub mod manifest;
 
@@ -39,6 +40,9 @@ pub enum OverwritePolicy {
     Overwrite,
     Skip,
     Rename,
+    /// Overwrite only what differs: a file whose content is already on the
+    /// server is skipped (see [`unchanged`]). Downloads treat it as Overwrite.
+    Update,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -380,6 +384,8 @@ enum RetryInfo {
         session: Arc<Session>,
         local: PathBuf,
         final_remote: String,
+        /// The Update policy: skip the file if the server already has it.
+        only_changed: bool,
     },
     SyncReplacement {
         session: Arc<Session>,
@@ -541,8 +547,9 @@ struct ObjectStash {
     part_md5s: Vec<[u8; 16]>,
 }
 
-/// The Skip policy found the target already there when the download was
-/// ready to move into place: the row ends as Skipped, not Done.
+/// Nothing to write: the Skip policy found the target already there when the
+/// download was ready to move into place, or the Update policy found the same
+/// file on the server. The row ends as Skipped, not Done.
 #[derive(Debug)]
 struct SkippedAtPlace;
 
@@ -842,7 +849,8 @@ impl TransferManager {
         let Session::Ssh(ssh) = &**session else {
             return None;
         };
-        if policy == OverwritePolicy::Rename {
+        // Tar can't tell which files are unchanged, so "update" goes per file.
+        if matches!(policy, OverwritePolicy::Rename | OverwritePolicy::Update) {
             return None;
         }
         let support = self.tar_support_for(ssh).await?;
@@ -1075,6 +1083,8 @@ impl TransferManager {
                 session,
                 local: PathBuf::from(&row.source),
                 final_remote: row.destination.clone(),
+                // Only a started upload is restored, so it was already checked.
+                only_changed: false,
             }
         };
         self.retry.lock().await.insert(id.to_string(), job.clone());
@@ -1972,7 +1982,7 @@ impl TransferManager {
         // free one at rename time; Overwrite only replaces the existing file
         // once the new one is complete.
         let (final_path, skip) = match policy {
-            OverwritePolicy::Overwrite => (initial, false),
+            OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial, false),
             OverwritePolicy::Skip => {
                 let exists = initial.exists();
                 (initial, exists)
@@ -2107,6 +2117,7 @@ impl TransferManager {
                 session: Arc::clone(&session),
                 local: local.clone(),
                 final_remote: final_remote.clone(),
+                only_changed: policy == OverwritePolicy::Update,
             },
         );
         self.waiting.lock().await.push_back(id.clone());
@@ -4092,7 +4103,7 @@ async fn remote_resolve(
             let cell = ssh.ensure_sftp().await?;
             let sftp = cell.lock().await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => {
                     let exists = sftp_exists(&sftp, initial_remote).await?;
                     (initial_remote.to_string(), exists)
@@ -4104,10 +4115,10 @@ async fn remote_resolve(
             })
         }
         Session::Ftp(ftp) => {
-            if policy == OverwritePolicy::Overwrite { return Ok((initial_remote.to_string(), false)); }
+            if matches!(policy, OverwritePolicy::Overwrite | OverwritePolicy::Update) { return Ok((initial_remote.to_string(), false)); }
             let exists = ftp_exists(ftp, initial_remote).await?;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4125,7 +4136,7 @@ async fn remote_resolve(
         Session::Object(obj) => {
             let key = initial_remote.trim_start_matches('/').to_string();
             let probe = object_store::path::Path::parse(key.as_str())?;
-            if matches!(policy, OverwritePolicy::Overwrite) {
+            if matches!(policy, OverwritePolicy::Overwrite | OverwritePolicy::Update) {
                 return Ok((initial_remote.to_string(), false));
             }
             let exists = match obj.store.head(&probe).await {
@@ -4134,7 +4145,7 @@ async fn remote_resolve(
                 Err(e) => return Err(e.into()),
             };
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4156,7 +4167,7 @@ async fn remote_resolve(
         Session::Webdav(dav) => {
             let (_, exists) = webdav_head(dav, initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4181,7 +4192,7 @@ async fn remote_resolve(
             let dbx_path = crate::remotefs::dropbox::dropbox_api_path(initial_remote);
             let exists = dbx.exists(&dbx_path).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4201,7 +4212,7 @@ async fn remote_resolve(
         Session::OneDrive(od) => {
             let exists = od.exists(&crate::remotefs::onedrive::item_ref(initial_remote)).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4223,7 +4234,7 @@ async fn remote_resolve(
         Session::GDrive(gd) => {
             let exists = gd.exists(initial_remote).await?;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4241,7 +4252,7 @@ async fn remote_resolve(
         Session::Box(bx) => {
             let exists = bx.exists(initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4260,7 +4271,7 @@ async fn remote_resolve(
         Session::Shopify(sh) => {
             let exists = crate::remotefs::shopify::asset_exists(sh, initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4279,7 +4290,7 @@ async fn remote_resolve(
         Session::HubSpot(hs) => {
             let exists = crate::remotefs::hubspot::file_exists(hs, initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4298,7 +4309,7 @@ async fn remote_resolve(
         Session::Dynamics(dynm) => {
             let exists = crate::remotefs::dynamics::file_exists(dynm, initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4317,7 +4328,7 @@ async fn remote_resolve(
         Session::WordPress(wp) => {
             let exists = crate::remotefs::wordpress::file_exists(wp, initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4336,7 +4347,7 @@ async fn remote_resolve(
         Session::Agent(agent) => {
             let (_, exists) = agent_stat(agent, initial_remote).await;
             Ok(match policy {
-                OverwritePolicy::Overwrite => (initial_remote.to_string(), false),
+                OverwritePolicy::Overwrite | OverwritePolicy::Update => (initial_remote.to_string(), false),
                 OverwritePolicy::Skip => (initial_remote.to_string(), exists),
                 OverwritePolicy::Rename if !exists => (initial_remote.to_string(), false),
                 OverwritePolicy::Rename => {
@@ -4370,6 +4381,8 @@ fn split_ext(path: &str) -> (&str, &str) {
 /// trouble (connecting, stat).
 async fn run_job(mgr: Arc<TransferManager>, id: String, job: RetryInfo) {
     let mut budget = retry::Budget::new();
+    // What an "only changed" upload looked like when this job first ran.
+    let mut checked: Option<Option<unchanged::LocalState>> = None;
     let res = 'admit: loop {
         let Some(permit) = mgr.admit(&id).await else {
             return;
@@ -4391,7 +4404,11 @@ async fn run_job(mgr: Arc<TransferManager>, id: String, job: RetryInfo) {
                     session,
                     local,
                     final_remote,
+                    only_changed: false,
                 } => dispatch_upload(&mgr, &id, session, local, final_remote).await,
+                RetryInfo::Upload { session, local, final_remote, only_changed: true } => {
+                    upload_if_changed(&mgr, &id, session, local, final_remote, &mut checked).await
+                }
                 RetryInfo::SyncReplacement { session, source, direction, stage } =>
                     run_sync_replacement(&mgr, &id, session, source, *direction, stage).await,
                 RetryInfo::TarFolder {
@@ -4514,6 +4531,30 @@ async fn run_sync_replacement(
 }
 
 /// Backend dispatch for a single-file upload.
+/// Upload for the Update policy. The server is asked once per job: after a pause
+/// or a retry, the file there is the one this job was sending.
+async fn upload_if_changed(
+    mgr: &Arc<TransferManager>,
+    id: &str,
+    session: &Arc<Session>,
+    local: &Path,
+    final_remote: &str,
+    checked: &mut Option<Option<unchanged::LocalState>>,
+) -> Result<u64> {
+    let before = match checked {
+        Some(before) => before.clone(),
+        None => {
+            if unchanged::is_unchanged(session, final_remote, local).await {
+                return Err(SkippedAtPlace.into());
+            }
+            checked.insert(unchanged::local_state(local).await).clone()
+        }
+    };
+    let n = dispatch_upload(mgr, id, session, local, final_remote).await?;
+    unchanged::remember(session, final_remote, local, before).await;
+    Ok(n)
+}
+
 async fn dispatch_upload(
     mgr: &Arc<TransferManager>,
     id: &str,
@@ -5738,6 +5779,135 @@ mod tests {
         let row = mgr.get("up").await.unwrap();
         assert_eq!(row.status, TransferStatus::Done, "{:?}", row.error);
         assert_eq!(row.verified, Some(UploadCheck::Size));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run one "only changed" upload the way `start_upload` queues it.
+    async fn upload_only_changed(session: &Arc<Session>, source: &Path, remote: &str) -> TransferStatus {
+        let mgr = Arc::new(TransferManager::new());
+        let size = std::fs::metadata(source).unwrap().len();
+        queue_download(&mgr, "up", session, remote, source, size).await;
+        mgr.update("up", |t| t.kind = TransferKind::Upload).await;
+        let job = RetryInfo::Upload {
+            session: Arc::clone(session),
+            local: source.to_path_buf(),
+            final_remote: remote.into(),
+            only_changed: true,
+        };
+        mgr.retry.lock().await.insert("up".into(), job.clone());
+        run_job(Arc::clone(&mgr), "up".into(), job).await;
+        let row = mgr.get("up").await.unwrap();
+        assert!(row.error.is_none(), "{:?}", row.error);
+        row.status
+    }
+
+    async fn object_bytes(store: &object_store::memory::InMemory, key: &str) -> Vec<u8> {
+        let key = object_store::path::Path::parse(key).unwrap();
+        store.get(&key).await.unwrap().bytes().await.unwrap().to_vec()
+    }
+
+    #[tokio::test]
+    async fn only_changed_skips_what_the_server_already_has() {
+        let dir = test_dirs("only-changed");
+        let (file, edited) = (dir.join("local/a.js"), dir.join("local/edited.js"));
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let session = memory_session(store.clone());
+        // Each test uses its own paths: they share one upload memory.
+        let remote = "/only-changed/a.js";
+        std::fs::write(&file, b"v=1").unwrap();
+        assert_eq!(upload_only_changed(&session, &file, remote).await, TransferStatus::Done, "new");
+        assert_eq!(upload_only_changed(&session, &file, remote).await, TransferStatus::Skipped, "same");
+
+        std::fs::write(&file, b"v=2").unwrap();
+        assert_eq!(upload_only_changed(&session, &file, remote).await, TransferStatus::Done, "changed here");
+        assert_eq!(object_bytes(&store, "only-changed/a.js").await, b"v=2");
+
+        // Saved over in the editor, with the same size.
+        std::fs::write(&edited, b"v=9").unwrap();
+        crate::editor::upload_from(&session, &edited.to_string_lossy(), remote).await.unwrap();
+        assert_eq!(upload_only_changed(&session, &file, remote).await, TransferStatus::Done, "changed there");
+        assert_eq!(object_bytes(&store, "only-changed/a.js").await, b"v=2");
+
+        store.delete(&object_store::path::Path::parse("only-changed/a.js").unwrap()).await.unwrap();
+        assert_eq!(upload_only_changed(&session, &file, remote).await, TransferStatus::Done, "deleted there");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn only_changed_forgets_when_a_connection_points_elsewhere_or_goes() {
+        let dir = test_dirs("only-changed-moved");
+        let file = dir.join("local/a.js");
+        std::fs::write(&file, b"v=1").unwrap();
+        let remote = "/only-changed-moved/a.js";
+        let at = |bucket: &str, store: &Arc<object_store::memory::InMemory>| {
+            let mut profile = delta_gate_profile("s3");
+            profile.id = "only-changed-moved".into();
+            profile.bucket = Some(bucket.into());
+            Arc::new(Session::Object(Arc::new(crate::session::ObjectSession {
+                namespace: Default::default(),
+                id: "mem".into(),
+                profile,
+                container: bucket.into(),
+                store: store.clone(),
+            })))
+        };
+        // Both stores number their versions alike, so only the place differs.
+        let (first, other) = (Arc::default(), Arc::default());
+        assert_eq!(upload_only_changed(&at("one", &first), &file, remote).await, TransferStatus::Done);
+        put_object(&other, "only-changed-moved/a.js", b"v=0").await;
+        assert_eq!(upload_only_changed(&at("two", &other), &file, remote).await, TransferStatus::Done);
+        assert_eq!(object_bytes(&other, "only-changed-moved/a.js").await, b"v=1");
+
+        assert_eq!(upload_only_changed(&at("one", &first), &file, remote).await, TransferStatus::Skipped);
+        unchanged::forget_connection("only-changed-moved");
+        assert_eq!(upload_only_changed(&at("one", &first), &file, remote).await, TransferStatus::Done);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_file_rebuilt_during_its_upload_is_not_remembered() {
+        let dir = test_dirs("only-changed-rebuilt");
+        let file = dir.join("local/a.js");
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let session = memory_session(store.clone());
+        let remote = "/only-changed-rebuilt/a.js";
+        std::fs::write(&file, b"v=1").unwrap();
+        let before = unchanged::local_state(&file).await;
+        put_object(&store, "only-changed-rebuilt/a.js", b"v=1").await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        std::fs::write(&file, b"v=2").unwrap();
+        unchanged::remember(&session, remote, &file, before).await;
+        assert!(!unchanged::is_unchanged(&session, remote, &file).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The daemon hashes its own files, so nothing has to be remembered.
+    #[tokio::test]
+    async fn only_changed_compares_hashes_on_a_faro_agent() {
+        let dir = test_dirs("only-changed-agent");
+        let (file, remote) = (dir.join("local/a.js"), dir.join("remote/a.js"));
+        let session = Arc::new(Session::Agent(delta_test_session(false).await));
+        let remote_s = remote.to_string_lossy().into_owned();
+        std::fs::write(&file, b"v=1").unwrap();
+        assert!(!unchanged::is_unchanged(&session, &remote_s, &file).await, "missing there");
+        std::fs::write(&remote, b"v=1").unwrap();
+        assert!(unchanged::is_unchanged(&session, &remote_s, &file).await, "same");
+        std::fs::write(&remote, b"v=9").unwrap();
+        assert!(!unchanged::is_unchanged(&session, &remote_s, &file).await, "changed there");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An ordinary upload isn't hashed or remembered.
+    #[tokio::test]
+    async fn other_policies_leave_the_upload_memory_alone() {
+        let dir = test_dirs("only-changed-off");
+        let file = dir.join("local/a.js");
+        std::fs::write(&file, b"v=1").unwrap();
+        let session = memory_session(Arc::new(object_store::memory::InMemory::new()));
+        let mgr = Arc::new(TransferManager::new());
+        queue_download(&mgr, "up", &session, "/only-changed-off/a.js", &file, 3).await;
+        dispatch_upload(&mgr, "up", &session, &file, "/only-changed-off/a.js").await.unwrap();
+        assert!(!unchanged::is_unchanged(&session, "/only-changed-off/a.js", &file).await);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1694,7 +1694,7 @@ export type TransferStatus =
   | "skipped"
   | "error"
   | "canceled";
-export type OverwritePolicy = "overwrite" | "skip" | "rename";
+export type OverwritePolicy = "overwrite" | "skip" | "rename" | "update";
 
 export interface Transfer {
   id: string;
