@@ -194,9 +194,9 @@ async function runBatch(
 
   // "Don't ask" mode (the user ticked "remember" before, or turned prompts off
   // in Settings): apply the saved default silently — the original behaviour.
-  // "Only changed" decides per file on the backend (identical content is
-  // skipped), so there is nothing to ask about either.
-  if (!settings.promptOnOverwrite || defaultPolicy === "update") {
+  // "Only changed" compares each upload with the server's file, so there is
+  // nothing to ask about either. Downloads just overwrite, so those still ask.
+  if (!settings.promptOnOverwrite || (side === "remote" && defaultPolicy === "update")) {
     for (const item of items) await launch(item, defaultPolicy);
     return outcome;
   }

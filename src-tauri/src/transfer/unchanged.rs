@@ -1,21 +1,23 @@
 //! "Update" overwrite policy: skip an upload whose content is already on the
 //! server, so re-pushing a whole `dist/` only sends what really changed.
 //!
-//! How "already there" is decided, strongest evidence first:
-//! - The remote size must equal the local size, or the file changed.
-//! - SFTP: the server's own `sha256sum` against the local SHA-256.
-//! - Everything else (FTP, object stores, WebDAV, …) has no server-side hash.
-//!   For those we remember what *we* last uploaded to that path (size, SHA-256
-//!   and, on FTP, the modified time the server reported afterwards). The file
-//!   is unchanged when the server still shows that size and time and the local
-//!   file still has that SHA-256. A path we never uploaded is always sent.
+//! The remote size must equal the local size. After that:
+//! - SFTP and the Faro Agent hash the file on the server, which settles it.
+//! - FTP, object stores, WebDAV and SFTP hosts without `sha256sum` can't. For
+//!   those we remember what *we* last uploaded to that path: its SHA-256 and
+//!   the version the server showed right afterwards (ETag or modified time).
+//!   The file is unchanged when the server still shows that version and the
+//!   local file still has that SHA-256.
+//! - Cloud services (Dropbox, WordPress, …) may convert or rename what they
+//!   store, so their files are always sent.
 //!
-//! Any doubt (a failed stat, an unreadable cache, a changed remote time) means
-//! "changed": the cost of a wrong answer is one redundant upload, never a
-//! stale file left on the server.
+//! Any doubt (a failed stat, an unreadable memory, no version to compare) means
+//! "changed". One gap is left: a modified time in whole seconds can't show a
+//! same-size edit made in the same second as our upload.
 
 use super::verify;
 use crate::session::Session;
+use object_store::ObjectStoreExt as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -28,9 +30,8 @@ const MAX_ENTRIES: usize = 50_000;
 struct Entry {
     size: u64,
     sha256: String,
-    /// The server's modified time (unix seconds) right after our upload, when
-    /// the backend can tell us one.
-    remote_mtime: Option<i64>,
+    /// The server's ETag or modified time right after our upload.
+    version: String,
     /// Insertion order, for trimming.
     seq: u64,
 }
@@ -79,38 +80,81 @@ fn save(c: &Cache) {
     }
 }
 
+/// The connection's ID, where it points and the path. A connection edited to use
+/// another server or bucket must not inherit what the old one holds.
 fn key(session: &Session, remote: &str) -> String {
-    format!("{}\u{0}{}", session.profile().id, remote)
+    let p = session.profile();
+    let place = serde_json::json!([
+        p.protocol, p.host, p.port, p.username, p.bucket, p.endpoint, p.account,
+        p.jump_host, p.jump_port, p.jump_profile,
+    ]);
+    let place = verify::hex(&verify::md5(place.to_string().as_bytes()));
+    format!("{}\u{0}{place}\u{0}{remote}", p.id)
 }
 
-async fn remote_mtime(session: &Arc<Session>, remote: &str) -> Option<i64> {
+/// Size and version of a remote file, or `None` when it is missing or the
+/// backend can't tell two versions of a file apart.
+async fn remote_version(session: &Arc<Session>, remote: &str) -> Option<(u64, String)> {
     match &**session {
+        Session::Ssh(ssh) => {
+            let cell = ssh.ensure_sftp().await.ok()?;
+            let meta = cell.lock().await.metadata(remote).await.ok()?;
+            Some((meta.size?, format!("mtime:{}", meta.mtime?)))
+        }
         Session::Ftp(ftp) => {
             let path = remote.to_string();
-            ftp.with_stream(move |s| s.mdtm_secs(&path)).await.ok()
+            ftp.with_stream(move |s| Ok((s.size(&path)? as u64, format!("mtime:{}", s.mdtm_secs(&path)?))))
+                .await
+                .ok()
+        }
+        Session::Object(obj) => {
+            let key = object_store::path::Path::parse(remote.trim_start_matches('/')).ok()?;
+            let meta = obj.store.head(&key).await.ok()?;
+            let version = match meta.e_tag {
+                Some(tag) => format!("etag:{tag}"),
+                None => format!("mtime:{}", meta.last_modified.timestamp_micros()),
+            };
+            Some((meta.size as u64, version))
+        }
+        Session::Webdav(dav) => {
+            use reqwest::header::{CONTENT_LENGTH, ETAG, LAST_MODIFIED};
+            let url = dav.url_for(remote, false);
+            let resp = dav.request(reqwest::Method::HEAD, url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let header = |name| resp.headers().get(name).and_then(|v| v.to_str().ok());
+            let version = match (header(ETAG), header(LAST_MODIFIED)) {
+                (Some(tag), _) => format!("etag:{tag}"),
+                (None, Some(time)) => format!("mtime:{time}"),
+                (None, None) => return None,
+            };
+            Some((header(CONTENT_LENGTH)?.parse().ok()?, version))
         }
         _ => None,
     }
 }
 
 /// True when `remote` already holds exactly the bytes of `local`.
-pub async fn is_unchanged(
-    session: &Arc<Session>,
-    remote: &str,
-    local: &Path,
-    local_size: u64,
-) -> bool {
-    // Missing, unreadable or different size: send it.
-    match super::remote_size(session, remote).await {
-        Ok(size) if size == local_size => {}
-        _ => return false,
-    }
-    let Ok(local_hash) = verify::local_sha256(local).await else {
+pub async fn is_unchanged(session: &Arc<Session>, remote: &str, local: &Path) -> bool {
+    let Ok(local_size) = tokio::fs::metadata(local).await.map(|m| m.len()) else {
         return false;
     };
+    if let Session::Agent(agent) = &**session {
+        return super::agent_stat(agent, remote).await == (local_size, true)
+            && matches!(
+                (verify::agent_hash(agent, remote).await, verify::local_agent_hash(local).await),
+                (Ok(theirs), Ok(ours)) if theirs == ours
+            );
+    }
+    // Ask about the size first: it rules out most files without reading them.
+    let version = match remote_version(session, remote).await {
+        Some((size, version)) if size == local_size => version,
+        _ => return false,
+    };
     if let Session::Ssh(ssh) = &**session {
-        if let Some(remote_hash) = verify::remote_sha256(ssh, remote).await {
-            return remote_hash == local_hash;
+        if let Some(theirs) = verify::remote_sha256(ssh, remote).await {
+            return verify::local_sha256(local).await.is_ok_and(|ours| ours == theirs);
         }
     }
     let entry = {
@@ -118,30 +162,48 @@ pub async fn is_unchanged(
         load_if_needed(&mut c);
         c.entries.get(&key(session, remote)).cloned()
     };
-    let Some(entry) = entry else { return false };
-    if entry.size != local_size || entry.sha256 != local_hash {
-        return false;
-    }
-    // If the server reported a time after our upload and now says another, someone
-    // else wrote the file since.
-    match (entry.remote_mtime, remote_mtime(session, remote).await) {
-        (Some(then), Some(now)) => then == now,
-        (Some(_), None) => false,
-        (None, _) => true,
+    match entry {
+        Some(e) if e.size == local_size && e.version == version => {
+            verify::local_sha256(local).await.is_ok_and(|ours| ours == e.sha256)
+        }
+        _ => false,
     }
 }
 
-/// Remember that `remote` now holds `local`. Best effort: failing to
-/// remember only costs a re-upload next time.
-pub async fn remember(session: &Arc<Session>, remote: &str, local: &Path, size: u64) {
+/// A local file as it was before its upload, to notice a build rewriting it
+/// while it is being sent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalState {
+    size: u64,
+    modified: std::time::SystemTime,
+}
+
+pub async fn local_state(path: &Path) -> Option<LocalState> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    Some(LocalState { size: meta.len(), modified: meta.modified().ok()? })
+}
+
+/// Remember that `remote` now holds `local`, which looked like `before` when
+/// its upload started. Best effort: not remembering only costs a re-upload.
+pub async fn remember(
+    session: &Arc<Session>,
+    remote: &str,
+    local: &Path,
+    before: Option<LocalState>,
+) {
+    let Some(before) = before else { return };
+    let Some((size, version)) = remote_version(session, remote).await else { return };
     let Ok(sha256) = verify::local_sha256(local).await else { return };
-    let remote_mtime = remote_mtime(session, remote).await;
+    // Hashed bytes are only the sent bytes if the file stayed the same.
+    if size != before.size || local_state(local).await.as_ref() != Some(&before) {
+        return;
+    }
     let k = key(session, remote);
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     load_if_needed(&mut c);
     let seq = c.next_seq;
     c.next_seq += 1;
-    c.entries.insert(k, Entry { size, sha256, remote_mtime, seq });
+    c.entries.insert(k, Entry { size, sha256, version, seq });
     if c.entries.len() > MAX_ENTRIES {
         let mut by_age: Vec<(u64, String)> =
             c.entries.iter().map(|(k, e)| (e.seq, k.clone())).collect();
@@ -153,6 +215,18 @@ pub async fn remember(session: &Arc<Session>, remote: &str, local: &Path, size: 
     }
     drop(c);
     schedule_save();
+}
+
+/// Drop what we remember about a deleted connection.
+pub fn forget_connection(id: &str) {
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    load_if_needed(&mut c);
+    let before = c.entries.len();
+    let prefix = format!("{id}\u{0}");
+    c.entries.retain(|k, _| !k.starts_with(&prefix));
+    if c.entries.len() != before {
+        save(&c);
+    }
 }
 
 /// Write the memory out shortly after the last change, not once per file:
@@ -178,11 +252,10 @@ mod tests {
     fn memory_survives_a_restart_and_ignores_a_corrupt_file() {
         let dir = std::env::temp_dir().join(format!("faro-unchanged-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut c = Cache::default();
-        c.path = Some(dir.join("upload-memory.json"));
+        let mut c = Cache { path: Some(dir.join("upload-memory.json")), ..Cache::default() };
         c.entries.insert(
             "p\u{0}/a.js".into(),
-            Entry { size: 3, sha256: "ab".into(), remote_mtime: Some(7), seq: 4 },
+            Entry { size: 3, sha256: "ab".into(), version: "mtime:7".into(), seq: 4 },
         );
         save(&c);
 

@@ -135,6 +135,7 @@ pub async fn delete_profile(
     id: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    crate::transfer::unchanged::forget_connection(&id);
     // Clean up any keychain-stored OAuth tokens for this profile.
     if let Ok(Some(p)) = state.profiles.get(&id).await {
         match p.protocol.as_str() {

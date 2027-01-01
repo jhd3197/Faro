@@ -474,3 +474,18 @@ test('overlapping validation passes publish each ready stage once', async () => 
   assert.equal(targets.length, 2);
   assert.equal(new Set(targets).size, 2);
 });
+
+test('"Only changed" never asks about uploads, and downloads still ask', async () => {
+  const existing = [{ name: 'index.html', size: 4 }];
+  const up = await harness({ prompt: true, existing });
+  up.settings.overwritePolicy = 'update';
+  await up.store.getState().enqueueUploads('server', [up.single], '/target');
+  assert.deepEqual(up.calls.filter(c => c[0] === 'prompt'), []);
+  assert.ok(up.calls.find(c => c[0] === 'file').includes('update'));
+
+  const down = await harness({ prompt: true, existing, decision: { action: 'skip' } });
+  down.settings.overwritePolicy = 'update';
+  await down.store.getState().enqueueDownloads('server', [{ path: '/site/index.html', kind: 'file', size: 4 }], 'C:/site');
+  assert.equal(down.calls.filter(c => c[0] === 'prompt').length, 1, 'a local file is never replaced silently');
+  assert.ok(!down.calls.some(c => c[0] === 'download'));
+});
